@@ -101,6 +101,16 @@ int max96724_reset_control(struct device *dev, struct device *s_dev);
 int max96724_recover_link(struct device *dev, struct device *ser_dev, u32 link);
 
 /**
+ * @brief Read a GMSL link's lock state.
+ *
+ * @param [in]  dev   The deserializer device handle.
+ * @param [in]  link  GMSL link index (0..3).
+ *
+ * @return  1 if locked, 0 if not, or negative error code.
+ */
+int max96724_link_locked(struct device *dev, u32 link);
+
+/**
  * @brief  Registers a source sensor device with the deserializer.
  *
  * @param  [in]  dev          The deserializer device handle.

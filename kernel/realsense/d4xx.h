@@ -231,6 +231,8 @@ struct ds5_dfu_dev {
 	struct class *ds5_class;
 	int device_open_count;
 	enum dfu_state dfu_state_flag;
+	/* Probe skipped V4L2 setup; dfu_state_flag can reach RECOVERY later too. */
+	bool recovery_at_probe;
 	enum dfu_fw_state manifest_state;
 	bool manifest_complete;
 	unsigned char *dfu_msg;
