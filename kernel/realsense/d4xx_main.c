@@ -121,9 +121,9 @@ struct ser_interface {
 	/* GPIO tunneling (external frame sync) */
 	int (*enable_gpio_tunneling)(struct device *dev);
 	int (*disable_gpio_tunneling)(struct device *dev);
-	/* D585 prototype sync pin layout, set before the two calls above.
-	 * Optional - NULL if the serializer has a single layout. */
-	void (*set_d585_proto)(struct device *dev, bool proto);
+	/* External-sync input MFPs (-1 = none), set before the two calls above.
+	 * Optional - NULL if the serializer has fixed sync pins. */
+	int (*set_sync_mfps)(struct device *dev, int mfp_a, int mfp_b);
 
 	/* Identification */
 	const char *name;
@@ -174,6 +174,12 @@ struct ser_interface {
 #define D585_GVD_PID_OFFSET		18
 #define D585_2C_PROTO_PID		0x0C07
 #define D585_3C_PROTO_PID		0x0C08
+
+/* max96717 MFPs that receive the external sync */
+#define SER_SYNC_MFP_NONE		(-1)
+#define D585_PROTO_SYNC_MFP		0	/* HKR GP_40 */
+#define D585_SYNC_MFP_A			3	/* HKR GP_52 */
+#define D585_SYNC_MFP_B			4	/* HKR GP_75 */
 
 #define DS5_MIPI_LANE_NUMS		0x0400
 #define DS5_MIPI_LANE_DATARATE		0x0402
@@ -620,7 +626,7 @@ static const struct ser_interface max96717_interface = {
 	.sdev_unpair = max96717_sdev_unpair,
 	.enable_gpio_tunneling = max96717_enable_gpio_tunneling,
 	.disable_gpio_tunneling = max96717_disable_gpio_tunneling,
-	.set_d585_proto = max96717_set_d585_proto,
+	.set_sync_mfps = max96717_set_sync_mfps,
 	.name = "max96717",
 };
 /* Max96717 only has one pipe, and its ID is 2 */
@@ -4038,13 +4044,16 @@ static int ds5_set_ser_esync_tunneling(struct ds5 *state, bool enable)
 		"%s(): serializer ESYNC %s requested\n",
 		__func__, enable ? "enable" : "disable");
 
-	if (state->ser_ops->set_d585_proto) {
+	if (state->ser_ops->set_sync_mfps) {
 		u16 pid = state->ds5_dev ?
 			  READ_ONCE(state->ds5_dev->d585_product_id) : 0;
+		bool proto = pid == D585_2C_PROTO_PID || pid == D585_3C_PROTO_PID;
 
-		state->ser_ops->set_d585_proto(state->ser_dev,
-					       pid == D585_2C_PROTO_PID ||
-					       pid == D585_3C_PROTO_PID);
+		ret = state->ser_ops->set_sync_mfps(state->ser_dev,
+				proto ? D585_PROTO_SYNC_MFP : D585_SYNC_MFP_A,
+				proto ? SER_SYNC_MFP_NONE : D585_SYNC_MFP_B);
+		if (ret)
+			return ret;
 	}
 
 	if (enable)

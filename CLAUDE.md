@@ -220,13 +220,16 @@ both drive it.
   serializers receive it there (`max9295` GPIO0 `RX_ID` `0x17`; `max96717` MFP3 + MFP4 on a
   D585, MFP0 on a D585 prototype), and `ds5_set_ser_esync_tunneling()` arms that on the
   serializer before touching the deserializer.
-- **The max96717 sync pins depend on the camera, so d4xx tells the serializer which one it is.**
-  The D585's two sync inputs (HKR GP_52 / GP_4, FW selects one via `gmsl.sync.gpio`) sit on
-  MFP3/MFP4; the prototype takes it on MFP0 (HKR GP_40) and MFP1 is held low on its board
-  (HW-proven, RSDEV-16913). `ds5_set_ser_esync_tunneling()` derives "prototype" from the
-  cached PID (`D585_2C/3C_PROTO_PID`) and calls the optional `ser_interface.set_d585_proto`
-  before every enable/disable. Prototype support is slated for removal, so keep all of it in
-  that op, its one call and the `d585_proto` branch in `max96717_{en,dis}able_gpio_tunneling()`.
+- **The max96717 sync pins depend on the camera, and d4xx chooses them: max96717 knows no camera
+  model.** The optional `ser_interface.set_sync_mfps(dev, a, b)` (`-1` = unused; MFP6, the strobe
+  return, is refused) selects the MFPs that `max96717_enable_gpio_tunneling()` arms as receivers
+  and `..._disable_...()` releases to their power-on state (high-Z, 1 MΩ pull-down, IDs = n).
+  `ds5_set_ser_esync_tunneling()` calls it before every enable/disable from the cached PID: a
+  prototype (`D585_2C/3C_PROTO_PID`) gets MFP0 (HKR GP_40; MFP1 is held low on its board,
+  HW-proven RSDEV-16913), a D585 gets MFP3 + MFP4. MFP3 reaches HKR GP_52; MFP4 reaches
+  HKR **GP_75**, not the GP_4 that FW's `gmsl.sync.gpio=4` listens on, and HKR drives GP_75 low on
+  D585 boards (RSDEV-16477), so only MFP3 delivers sync today. Removing prototype support is
+  that one call's MFP0 choice, nothing in max96717.
 - **max96724 and max96712 both generate the pulse themselves by default**, from the 25 MHz
   crystal, at the depth stream's rate (`setup_fsync`/`disable_fsync` in `dser_interface`).
   **One generator feeds every link of its deserializer**, so both ops take the GMSL link:
