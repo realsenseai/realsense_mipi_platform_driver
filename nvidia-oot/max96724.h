@@ -49,6 +49,8 @@ int max96724_release_pipe(struct device *dev, int pipe_id);
 void max96724_reset_oneshot(struct device *dev);
 /* Pixel mode: flush one link's line buffer. No-op in tunnel mode. */
 void max96724_reset_oneshot_link(struct device *dev, u32 link);
+/* RSDEV-16879: 1 while the pipe receives video, 0 if not, negative on error. */
+int max96724_get_pipe_video_lock(struct device *dev, int pipe_id);
 /* Serializer VC that arrives on the CSI output as dser_vc. */
 int max96724_get_ser_vc_id(struct device *dev, u32 link, u32 dser_vc);
 void max96724_retrigger_datapath(struct device *dev);

@@ -72,6 +72,9 @@ struct dser_interface {
 	 * Must not be called while the link has live streams.
 	 */
 	void (*reset_oneshot_link)(struct device *dev, u32 link);
+	/* 1 while the pipe receives video, 0 if not, negative on error.
+	 * Optional - NULL if the deserializer cannot report it. */
+	int (*get_pipe_video_lock)(struct device *dev, int pipe_id);
 	void (*retrigger_datapath)(struct device *dev);
 
 	/* Setup and control */
@@ -321,6 +324,12 @@ struct ser_interface {
 #define DS5_START_MAX_COUNT	(DS5_START_MAX_TIME / DS5_START_POLL_TIME)
 /* Existing SDK Prepare Flash Download command; SET has no paired GET. */
 #define DS5_HWMC_PFD_OPCODE	0x3b
+/* RSDEV-16879: HWMC H264_KEY_FRAME - encode the next colour H.264 frame as IDR. */
+#define DS5_HWMC_H264_KEY_FRAME_OPCODE	0xc1
+/* The one-shot link flush drops the pipe's video lock; the camera's own video
+ * restores it within ~300 ms. Poll it, then ask for one key frame. */
+#define DS5_KEY_FRAME_POLL_MS		10
+#define DS5_KEY_FRAME_LOCK_TIMEOUT_MS	1000
 /*
  * RSDEV-12089: max wall-clock to wait for an HWMC command to complete. Must cover
  * a worst-case low-fps stream re-arm (ds5_mux_s_stream, bounded by
@@ -400,6 +409,12 @@ static const struct hwm_cmd gvd = {
 	.header = 0x14,
 	.magic_word = 0xCDAB,
 	.opcode = 0x10,
+};
+
+static const struct hwm_cmd h264_key_frame = {
+	.header = 0x14,
+	.magic_word = 0xCDAB,
+	.opcode = DS5_HWMC_H264_KEY_FRAME_OPCODE,
 };
 
 static const struct hwm_cmd set_ae_roi = {
@@ -556,6 +571,7 @@ static const struct dser_interface max96712_interface = {
 	.release_pipe = max96712_release_pipe,
 	.reset_oneshot = max96712_reset_oneshot,
 	.reset_oneshot_link = max96712_reset_oneshot_link,
+	.get_pipe_video_lock = max96712_get_pipe_video_lock,
 	.setup_link = max96712_setup_link,
 	.setup_control = max96712_setup_control,
 	.reset_control = max96712_reset_control,
@@ -579,6 +595,7 @@ static const struct dser_interface max96724_interface = {
 	.release_pipe = max96724_release_pipe,
 	.reset_oneshot = max96724_reset_oneshot,
 	.reset_oneshot_link = max96724_reset_oneshot_link,
+	.get_pipe_video_lock = max96724_get_pipe_video_lock,
 	.retrigger_datapath = max96724_retrigger_datapath,
 	.setup_link = max96724_setup_link,
 	.setup_control = max96724_setup_control,
@@ -712,6 +729,7 @@ static inline void msleep_range(unsigned int delay_base)
 
 #if defined(CONFIG_TEGRA_CAMERA_PLATFORM) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 8, 0)
 #define ds5_dfu_read_lock(sem) down_read(sem)
+#define ds5_dfu_read_trylock(sem) down_read_trylock(sem)
 #define ds5_dfu_read_unlock(sem) up_read(sem)
 #define ds5_dfu_write_lock(sem) down_write(sem)
 #define ds5_dfu_write_unlock(sem) up_write(sem)
@@ -817,6 +835,7 @@ static int ds5_check_i2c_access(struct ds5 *state, bool internal)
 #else
 /* Builds without runtime clock switching keep the original access path. */
 #define ds5_dfu_read_lock(sem) do { } while (0)
+#define ds5_dfu_read_trylock(sem) (1)
 #define ds5_dfu_read_unlock(sem) do { } while (0)
 #define ds5_dfu_write_lock(sem) do { } while (0)
 #define ds5_dfu_write_unlock(sem) do { } while (0)
@@ -2965,6 +2984,11 @@ static int ds5_mux_s_stream_guarded(struct v4l2_subdev *sd, int on)
 	struct ds5 *state = container_of(sd, struct ds5, mux.sd.subdev);
 	int ret;
 
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+	/* A pending key-frame request must not outlive its stream. */
+	if (!on)
+		cancel_delayed_work_sync(&state->key_frame_work);
+#endif
 	ds5_dfu_read_lock(&ds5_maintenance_sem);
 	ds5_dfu_read_lock(&ds5_io_sem);
 	ret = ds5_check_i2c_access(state, false);
@@ -8382,12 +8406,12 @@ static int ds5_mux_s_frame_interval(struct v4l2_subdev *sd,
 #ifdef CONFIG_VIDEO_D4XX_SERDES
 /* RSDSO-21786: fire the link flush at most once per cold bring-up. The flag is
  * consumed under ds5_dev->lock; the flush itself runs outside it. */
-static void ds5_flush_idle_link(struct ds5 *state)
+static bool ds5_flush_idle_link(struct ds5 *state)
 {
 	bool flush;
 
 	if (!state->dser_ops->reset_oneshot_link)
-		return;
+		return false;
 
 	mutex_lock(&state->ds5_dev->lock);
 	flush = state->ds5_dev->link_flush_pending;
@@ -8396,6 +8420,72 @@ static void ds5_flush_idle_link(struct ds5 *state)
 
 	if (flush)
 		ds5_reset_oneshot_link(state);
+	return flush;
+}
+
+/* Admission as for a host control, but never wait: a pending speed change
+ * or DFU wins and the request is dropped. */
+static void ds5_send_key_frame(struct ds5 *state)
+{
+	int ret;
+
+	if (!ds5_dfu_read_trylock(&ds5_maintenance_sem)) {
+		dev_warn(&state->client->dev, "key frame request skipped, I2C busy\n");
+		return;
+	}
+	ds5_dfu_read_lock(&ds5_io_sem);
+	ret = ds5_check_i2c_access(state, false);
+	ds5_dfu_read_unlock(&ds5_io_sem);
+	if (!ret)
+		ret = ds5_hwmc_xfer(state, sizeof(h264_key_frame), &h264_key_frame,
+				    NULL, 0, NULL, false, false);
+	ds5_dfu_read_unlock(&ds5_maintenance_sem);
+	if (ret)
+		dev_warn(&state->client->dev, "key frame request failed: %d\n", ret);
+}
+
+/* RSDEV-16879: frames encoded before the pipe re-locks are lost, the start
+ * key frames with them. Wait for the lock, then request one key frame. */
+static void ds5_key_frame_work(struct work_struct *work)
+{
+	struct ds5 *state = container_of(to_delayed_work(work), struct ds5,
+					 key_frame_work);
+	int lock;
+
+	if (atomic_read(ds5_get_reset_gen(state)) != state->key_frame_reset_gen)
+		return;
+	lock = state->dser_ops->get_pipe_video_lock(state->dser_dev,
+						    state->key_frame_pipe_id);
+	if (lock < 0) {
+		dev_dbg(&state->client->dev, "pipe video lock unknown: %d\n", lock);
+		return;
+	}
+	if (lock) {
+		ds5_send_key_frame(state);
+		return;
+	}
+	if (time_after(jiffies, state->key_frame_deadline)) {
+		dev_warn(&state->client->dev, "pipe %d no video lock in %d ms\n",
+			 state->key_frame_pipe_id, DS5_KEY_FRAME_LOCK_TIMEOUT_MS);
+		return;
+	}
+	schedule_delayed_work(&state->key_frame_work,
+			      msecs_to_jiffies(DS5_KEY_FRAME_POLL_MS));
+}
+
+/* Only an H.264 colour start that flushed its link loses its key frames. */
+static void ds5_arm_key_frame(struct ds5 *state, struct ds5_sensor *sensor)
+{
+	if (!state->is_rgb || sensor->pipe_id < 0 ||
+	    !state->dser_ops->get_pipe_video_lock ||
+	    sensor->config.format->mbus_code != MEDIA_BUS_FMT_RS_H264_1X8)
+		return;
+
+	state->key_frame_pipe_id = sensor->pipe_id;
+	state->key_frame_reset_gen = atomic_read(ds5_get_reset_gen(state));
+	state->key_frame_deadline = jiffies +
+		msecs_to_jiffies(DS5_KEY_FRAME_LOCK_TIMEOUT_MS);
+	schedule_delayed_work(&state->key_frame_work, 0);
 }
 #endif
 
@@ -8495,6 +8585,9 @@ static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on)
 	bool fw_stop_pending;
 	bool *streaming_flag = NULL;
 	int cur_ds5 = atomic_read(ds5_get_reset_gen(state));
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+	bool link_flushed = false;
+#endif
 
 	/* Lazy invalidation after HW or deserializer reset.
 	 * Detect gen-counter bumps, clear stale streaming/config/pipe
@@ -8693,7 +8786,7 @@ static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on)
 			}
 			ds5_config_done = true;
 #ifdef CONFIG_VIDEO_D4XX_SERDES
-			ds5_flush_idle_link(state);
+			link_flushed |= ds5_flush_idle_link(state);
 #endif
 		}
 
@@ -8751,6 +8844,10 @@ static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on)
 			dev_info(&state->client->dev,
 				"stream %d toggle ok to %d in %dms, retries %d\n",
 				stream_id, on, jiffies_to_msecs(jiffies - ts), i);
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+			if (on && link_flushed)
+				ds5_arm_key_frame(state, sensor);
+#endif
 			break;
 		}
 	}
@@ -10452,6 +10549,9 @@ static int ds5_probe(struct i2c_client *c
 		return -ENOMEM;
 
 	mutex_init(&state->lock);
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+	INIT_DELAYED_WORK(&state->key_frame_work, ds5_key_frame_work);
+#endif
 
 	state->client = c;
 
@@ -10729,6 +10829,9 @@ static void ds5_remove(struct i2c_client *c)
 		state = i2c_get_clientdata(c);
 	}
 
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+	cancel_delayed_work_sync(&state->key_frame_work);
+#endif
 	mutex_lock(&state->lock);
 	ds5_dfu_session_end(state);
 	mutex_unlock(&state->lock);

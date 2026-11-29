@@ -27,6 +27,7 @@
 #include <linux/cdev.h>		/* struct cdev in struct ds5_dfu_dev */
 #include <linux/mutex.h>
 #include <linux/types.h>
+#include <linux/workqueue.h>	/* key-frame request after a cold H.264 start */
 #include <media/media-entity.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-mediabus.h>
@@ -285,6 +286,11 @@ struct ds5 {
 	bool dser_registered;
 	bool ser_control_setup;
 	bool dser_control_setup;
+	/* RSDEV-16879: one key-frame request once the pipe sees video again. */
+	struct delayed_work key_frame_work;
+	unsigned long key_frame_deadline;
+	int key_frame_reset_gen;
+	int key_frame_pipe_id;
 #endif
 	struct ds5_dev *ds5_dev; /* pointer to DS5 device struct */
 };

@@ -44,6 +44,8 @@
 #define MAX96724_PIPE_EN_ADDR		0xF4
 #define MAX96724_VID_RX0_P0_ADDR	0x100
 #define MAX96724_VID_RX6_P0_ADDR	0x106
+#define MAX96724_VID_RX8_P0_ADDR	0x108
+#define MAX96724_VID_RX8_VID_LOCK	BIT(6)
 #define MAX96724_VID_RX_STRIDE		0x12
 #define MAX96724_BACKTOP_EN_ADDR	0x040B
 
@@ -1304,6 +1306,27 @@ void max96724_reset_oneshot_link(struct device *dev, u32 link)
 	max96724_reset_oneshot_link_mask(dev, BIT(link));
 }
 EXPORT_SYMBOL(max96724_reset_oneshot_link);
+
+/* 1 while a pipe receives video, 0 while it does not; a tunnel has no pipe lock. */
+int max96724_get_pipe_video_lock(struct device *dev, int pipe_id)
+{
+	struct max96724 *priv = dev_get_drvdata(dev);
+	unsigned int val = 0;
+	int err;
+
+	if (!priv->pixel_mode)
+		return -EOPNOTSUPP;
+	if (pipe_id < 0 || pipe_id >= MAX96724_MAX_PIPES)
+		return -EINVAL;
+
+	mutex_lock(&priv->lock);
+	err = regmap_read(priv->regmap,
+			  MAX96724_VID_RX8_P0_ADDR + MAX96724_VID_RX_STRIDE * pipe_id, &val);
+	mutex_unlock(&priv->lock);
+
+	return err ? err : !!(val & MAX96724_VID_RX8_VID_LOCK);
+}
+EXPORT_SYMBOL(max96724_get_pipe_video_lock);
 
 static int __max96724_set_pipe(struct device *dev, int pipe_id,
 			       u8 data_type1, u8 data_type2, u32 vc_id)

@@ -728,7 +728,7 @@ index 8e237eef049896820fa58cacbac1cfe7c26fbf43..ce66d3affe63469c4b733af180a33e11
  	if (err)
  		return err;
  
-@@ -274,15 +711,1025 @@
+@@ -274,15 +711,1053 @@
  static void max96712_remove(struct i2c_client *client)
  #endif
  {
@@ -1020,6 +1020,34 @@ index 8e237eef049896820fa58cacbac1cfe7c26fbf43..ce66d3affe63469c4b733af180a33e11
 +	max96712_reset_oneshot_link_mask(priv, 1 << link_id);
 +}
 +EXPORT_SYMBOL(max96712_reset_oneshot_link);
++
++#define MAX96712_VIDEO_RX_PIPE_STRIDE	0x12
++#define MAX96712_VIDEO_RX_HIGH_PIPE	5
++#define MAX96712_VIDEO_RX_HIGH_PIPE_GAP	6
++#define MAX96712_VIDEO_RX8_OFFSET	0x08
++#define MAX96712_VIDEO_RX8_VID_LOCK	BIT(6)
++
++/* RSDEV-16879: 1 while a pipe receives video, 0 while it does not. Read-only. */
++int max96712_get_pipe_video_lock(struct device *dev, int pipe_id)
++{
++	struct max96712 *priv = dev_get_drvdata(dev);
++	unsigned int val = 0;
++	u16 addr;
++	int err;
++
++	if (pipe_id < 0 || pipe_id >= MAX96712_MAX_PIPES)
++		return -EINVAL;
++
++	addr = MAX96712_VIDEO_RX0_ADDR + (MAX96712_VIDEO_RX_PIPE_STRIDE * pipe_id) +
++	       ((pipe_id >= MAX96712_VIDEO_RX_HIGH_PIPE) ? MAX96712_VIDEO_RX_HIGH_PIPE_GAP : 0) +
++	       MAX96712_VIDEO_RX8_OFFSET;
++	mutex_lock(&priv->lock);
++	err = max96712_read_reg(priv, addr, &val);
++	mutex_unlock(&priv->lock);
++
++	return err ? err : !!(val & MAX96712_VIDEO_RX8_VID_LOCK);
++}
++EXPORT_SYMBOL(max96712_get_pipe_video_lock);
 +
 +static int __max96712_set_pipe(struct device *dev, int pipe_id, u8 data_type1,
 +			      u8 data_type2, u32 link, u32 vc_id)
@@ -1757,7 +1785,7 @@ index 8e237eef049896820fa58cacbac1cfe7c26fbf43..ce66d3affe63469c4b733af180a33e11
  
  static const struct i2c_device_id max96712_id[] = {
  	{ "max96712", 0 },
-@@ -290,7 +1737,7 @@
+@@ -290,7 +1765,7 @@
  };
  
  static const struct of_device_id max96712_of_match[] = {
@@ -1766,7 +1794,7 @@ index 8e237eef049896820fa58cacbac1cfe7c26fbf43..ce66d3affe63469c4b733af180a33e11
  	{ },
  };
  
-@@ -300,6 +1747,7 @@
+@@ -300,6 +1775,7 @@
  	.driver = {
  		.name = "max96712",
  		.owner = THIS_MODULE,
