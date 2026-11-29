@@ -149,6 +149,7 @@ struct ds5 {
     struct device *dser_dev, *ser_dev;
     struct dser_ops *dser_ops;
     struct ser_ops *ser_ops;
+    int key_frame_work;
 };
 struct v4l2_subdev {
     struct ds5 *owner;
@@ -236,7 +237,13 @@ static void ds5_invalidate_sensor(struct ds5 *s, struct ds5_sensor *n) {
     (void)n;
 }
 static void ds5_config_cache_clear(struct ds5_sensor *s) { (void)s; }
-static void ds5_flush_idle_link(struct ds5 *s) { (void)s; }
+static bool ds5_flush_idle_link(struct ds5 *s) { (void)s; return false; }
+__attribute__((unused)) static void cancel_delayed_work_sync(int *work) { (void)work; }
+__attribute__((unused)) static void ds5_arm_key_frame(struct ds5 *s, struct ds5_sensor *n, bool flushed) {
+    (void)s;
+    (void)n;
+    (void)flushed;
+}
 static int ds5_configure(struct ds5 *s, bool *armed) {
     int ret;
     configured++;

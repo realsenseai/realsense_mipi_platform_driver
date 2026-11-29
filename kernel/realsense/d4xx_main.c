@@ -8423,25 +8423,50 @@ static bool ds5_flush_idle_link(struct ds5 *state)
 	return flush;
 }
 
-/* Admission as for a host control, but never wait: a pending speed change
- * or DFU wins and the request is dropped. */
+/* Caller holds ds5_maintenance_sem for read. Admitted like a camera transfer;
+ * 1 while the pipe receives video, 0 if not, negative on error or busy. */
+static int ds5_pipe_video_lock(struct ds5 *state, int pipe_id)
+{
+	int ret;
+
+	ds5_dfu_read_lock(&ds5_io_sem);
+	ret = ds5_check_i2c_access(state, false);
+	if (!ret)
+		ret = state->dser_ops->get_pipe_video_lock(state->dser_dev, pipe_id);
+	ds5_dfu_read_unlock(&ds5_io_sem);
+	return ret;
+}
+
+/* Caller holds ds5_maintenance_sem for read. */
 static void ds5_send_key_frame(struct ds5 *state)
 {
 	int ret;
 
-	if (!ds5_dfu_read_trylock(&ds5_maintenance_sem)) {
-		dev_warn(&state->client->dev, "key frame request skipped, I2C busy\n");
-		return;
-	}
 	ds5_dfu_read_lock(&ds5_io_sem);
 	ret = ds5_check_i2c_access(state, false);
 	ds5_dfu_read_unlock(&ds5_io_sem);
 	if (!ret)
 		ret = ds5_hwmc_xfer(state, sizeof(h264_key_frame), &h264_key_frame,
 				    NULL, 0, NULL, false, false);
-	ds5_dfu_read_unlock(&ds5_maintenance_sem);
 	if (ret)
 		dev_warn(&state->client->dev, "key frame request failed: %d\n", ret);
+}
+
+/* Caller holds ds5_maintenance_sem for read. 1 when nothing is left to do;
+ * 0 (no video yet) or a transient error (busy, failed read) polls again. */
+static int ds5_key_frame_poll(struct ds5 *state)
+{
+	int lock;
+
+	if (atomic_read(ds5_get_reset_gen(state)) != state->key_frame_reset_gen)
+		return 1;
+	lock = ds5_pipe_video_lock(state, state->key_frame_pipe_id);
+	/* No such pipe, or a mode without lock status (tunnel): nothing to wait for. */
+	if (lock == -EINVAL || lock == -EOPNOTSUPP)
+		return 1;
+	if (lock > 0)
+		ds5_send_key_frame(state);
+	return lock;
 }
 
 /* RSDEV-16879: frames encoded before the pipe re-locks are lost, the start
@@ -8450,35 +8475,34 @@ static void ds5_key_frame_work(struct work_struct *work)
 {
 	struct ds5 *state = container_of(to_delayed_work(work), struct ds5,
 					 key_frame_work);
-	int lock;
+	int lock = -EBUSY;
 
-	if (atomic_read(ds5_get_reset_gen(state)) != state->key_frame_reset_gen)
-		return;
-	lock = state->dser_ops->get_pipe_video_lock(state->dser_dev,
-						    state->key_frame_pipe_id);
-	if (lock < 0) {
-		dev_dbg(&state->client->dev, "pipe video lock unknown: %d\n", lock);
-		return;
+	/* Never wait: a pending speed change or DFU wins, poll again after it. */
+	if (ds5_dfu_read_trylock(&ds5_maintenance_sem)) {
+		lock = ds5_key_frame_poll(state);
+		ds5_dfu_read_unlock(&ds5_maintenance_sem);
 	}
-	if (lock) {
-		ds5_send_key_frame(state);
+	if (lock > 0)
 		return;
-	}
 	if (time_after(jiffies, state->key_frame_deadline)) {
-		dev_warn(&state->client->dev, "pipe %d no video lock in %d ms\n",
-			 state->key_frame_pipe_id, DS5_KEY_FRAME_LOCK_TIMEOUT_MS);
+		dev_warn(&state->client->dev, "pipe %d no key frame sent in %d ms: %d\n",
+			 state->key_frame_pipe_id, DS5_KEY_FRAME_LOCK_TIMEOUT_MS, lock);
 		return;
 	}
 	schedule_delayed_work(&state->key_frame_work,
 			      msecs_to_jiffies(DS5_KEY_FRAME_POLL_MS));
 }
 
-/* Only an H.264 colour start that flushed its link loses its key frames. */
-static void ds5_arm_key_frame(struct ds5 *state, struct ds5_sensor *sensor)
+/* Caller holds ds5_maintenance_sem for read. Arms whenever the pipe has no
+ * video yet, warm starts included; one extra key frame there is harmless. */
+static void ds5_arm_key_frame(struct ds5 *state, struct ds5_sensor *sensor,
+			      bool flushed)
 {
 	if (!state->is_rgb || sensor->pipe_id < 0 ||
 	    !state->dser_ops->get_pipe_video_lock ||
 	    sensor->config.format->mbus_code != MEDIA_BUS_FMT_RS_H264_1X8)
+		return;
+	if (!flushed && ds5_pipe_video_lock(state, sensor->pipe_id) != 0)
 		return;
 
 	state->key_frame_pipe_id = sensor->pipe_id;
@@ -8845,8 +8869,8 @@ static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on)
 				"stream %d toggle ok to %d in %dms, retries %d\n",
 				stream_id, on, jiffies_to_msecs(jiffies - ts), i);
 #ifdef CONFIG_VIDEO_D4XX_SERDES
-			if (on && link_flushed)
-				ds5_arm_key_frame(state, sensor);
+			if (on)
+				ds5_arm_key_frame(state, sensor, link_flushed);
 #endif
 			break;
 		}
