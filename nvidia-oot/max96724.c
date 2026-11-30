@@ -884,6 +884,28 @@ int max96724_recover_link(struct device *dev, struct device *ser_dev, u32 link)
 }
 EXPORT_SYMBOL(max96724_recover_link);
 
+/* 1 if @link is locked, 0 if not, else an errno. */
+int max96724_link_locked(struct device *dev, u32 link)
+{
+	struct max96724 *priv;
+	u16 lock_addr = max96724_link_lock_addr(link);
+	unsigned int lock = 0;
+	int err;
+
+	if (!dev || !lock_addr)
+		return -EINVAL;
+	priv = dev_get_drvdata(dev);
+	if (!priv || !priv->regmap)
+		return -ENODEV;
+
+	/* Serialized against recover_link(), which gates the other links. */
+	mutex_lock(&priv->lock);
+	err = regmap_read(priv->regmap, lock_addr, &lock);
+	mutex_unlock(&priv->lock);
+	return err ? err : !!(lock & MAX96724_LINK_LOCKED);
+}
+EXPORT_SYMBOL(max96724_link_locked);
+
 int max96724_setup_link(struct device *dev, struct device *s_dev)
 {
 	struct max96724 *priv = dev_get_drvdata(dev);
