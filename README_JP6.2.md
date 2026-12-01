@@ -173,6 +173,12 @@ sudo ln -s /boot/initrd.img-5.15.148-tegra /boot/initrd
     |---|---|
     | `tegra234-camera-d4xx-overlay.dtbo` | max9296 deserializer board |
     | `tegra234-camera-d4xx-overlay-dual.dtbo` | max9296 deserializer board w/ two connected cameras |
+    | `tegra234-camera-d4xx-overlay-fg96-8ch.dtbo` | Fangzhu FG96-8CH board, cam0 (MAX9296); JP6.2 build checked |
+    | `tegra234-camera-d4xx-overlay-fg96-8ch-cams-0-1.dtbo` | Fangzhu FG96-8CH, cam0 & cam1 on links A & B of the first MAX9296 (two MAX9295 cameras); four shared stream pipes, JP6.2 build checked |
+    | `tegra234-camera-d4xx-overlay-fg96-8ch-cams-0-2-4-6.dtbo` | Fangzhu FG96-8CH, one MAX9295 camera on link A of each of four MAX9296 devices; 16 stream channels |
+    | `tegra234-camera-d4xx-overlay-fg96-8ch-cams-0-1-2-3-4-5-6-7.dtbo` | Fangzhu FG96-8CH, two MAX9295 cameras per MAX9296 on all four mux legs; 32 selectable stream channels sharing 16 pipes |
+    | `tegra234-camera-d4xx-overlay-fg96-2ch.dtbo` | Fangzhu FG96-2CH on Orin Nano; one MAX9295 camera on MAX9296 Link A, CSI-C, 2-lane |
+    | `tegra234-camera-d4xx-overlay-fg96-2ch-cams-0-1.dtbo` | Fangzhu FG96-2CH on Orin Nano; two MAX9295 cameras on MAX9296 Links A/B, CSI-C, 2-lane; four shared output pipes |
     | `tegra234-camera-d4xx-overlay-max96712-EVB.dtbo` | max96712 evaluation board |
     | `tegra234-camera-d4xx-overlay-max96712-EVB-cams-0-1.dtbo` | max96712 evaluation board w/ two connected cameras |
     | `tegra234-camera-d4xx-overlay-fg12-4ch-d5xx.dtbo` | Fangzhu fg12-4ch board with a single D5xx camera (max96717 serializer, 4-lane) connected to link A |

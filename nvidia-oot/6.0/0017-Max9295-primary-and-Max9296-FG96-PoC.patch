@@ -1,0 +1,259 @@
+diff --git a/drivers/media/i2c/max9295.c b/drivers/media/i2c/max9295.c
+index 5b9a4dcf..23c29638 100644
+--- a/drivers/media/i2c/max9295.c
++++ b/drivers/media/i2c/max9295.c
+@@ -99,6 +99,7 @@
+ #define MAX9295_2C3_ESYNC 0x57
+ 
+ #define MAX9295_MAX_PIPES 0x4
++#define MAX9295_MAX_PRIMARIES 4
+ 
+ struct max9295_client_ctx {
+ 	struct gmsl_link_ctx *g_ctx;
+@@ -116,7 +117,24 @@ struct max9295 {
+ 	__u32 pst2_ref;
+ };
+ 
+-static struct max9295 *prim_priv__;
++static struct max9295 *prim_priv__[MAX9295_MAX_PRIMARIES];
++static DEFINE_MUTEX(max9295_primary_lock);
++
++/* The registry lock pins primary clients through control transfers and removal. */
++static struct max9295 *max9295_primary_locked(struct i2c_adapter *adapter)
++{
++	struct max9295 *primary;
++	u32 i;
++
++	lockdep_assert_held(&max9295_primary_lock);
++	for (i = 0; i < ARRAY_SIZE(prim_priv__); i++) {
++		primary = prim_priv__[i];
++		if (primary && primary->i2c_client->adapter == adapter)
++			return primary;
++	}
++
++	return NULL;
++}
+ 
+ struct map_ctx {
+ 	u8 dt;
+@@ -279,6 +297,7 @@ EXPORT_SYMBOL(max9295_setup_streaming);
+ int max9295_setup_control(struct device *dev)
+ {
+ 	struct max9295 *priv = dev_get_drvdata(dev);
++	struct max9295 *primary;
+ 	int err = 0;
+ 	struct gmsl_link_ctx *g_ctx;
+ 	u32 offset1 = 0;
+@@ -304,6 +323,8 @@ int max9295_setup_control(struct device *dev)
+ 		0xC4, 0x02, 0x03,
+ 	};
+ 
++	mutex_lock(&max9295_primary_lock);
++	primary = max9295_primary_locked(priv->i2c_client->adapter);
+ 	mutex_lock(&priv->lock);
+ 
+ 	if (!priv->g_client.g_ctx) {
+@@ -315,10 +336,12 @@ int max9295_setup_control(struct device *dev)
+ 	g_ctx = priv->g_client.g_ctx;
+ 
+ 	if (!priv->external_addr_reassign) {
+-		if (prim_priv__) {
++		if (primary) {
+ 			/* update address reassingment */
+-			max9295_write_reg(&prim_priv__->i2c_client->dev,
++			err = max9295_write_reg(&primary->i2c_client->dev,
+ 					MAX9295_DEV_ADDR, (g_ctx->ser_reg << 1));
++			if (err)
++				goto error;
+ 		}
+ 
+ 		if (g_ctx->serdes_csi_link == GMSL_SERDES_CSI_LINK_A)
+@@ -353,18 +376,18 @@ int max9295_setup_control(struct device *dev)
+ 			/* update address overrides */
+ 			i2c_ovrd[i+1] += (i < 4) ? offset1 : offset2;
+ 
+-			/* i2c passthrough2 must be configured once for all devices */
+-			if ((i2c_ovrd[i] == 0x8B) && prim_priv__ &&
+-					prim_priv__->pst2_ref)
++			/* Configure I2C passthrough2 once per I2C adapter. */
++			if ((i2c_ovrd[i] == 0x8B) && primary &&
++					primary->pst2_ref)
+ 				continue;
+ 
+ 			max9295_write_reg(dev, i2c_ovrd[i], i2c_ovrd[i+1]);
+ 		}
+ 	}
+ 
+-	/* dev addr pass-through2 ref */
+-	if (prim_priv__)
+-		prim_priv__->pst2_ref++;
++	/* Track passthrough2 references on this I2C adapter's primary. */
++	if (primary)
++		primary->pst2_ref++;
+ 
+ 	max9295_write_reg(dev, MAX9295_I2C4_ADDR, (g_ctx->sdev_reg << 1));
+ 	max9295_write_reg(dev, MAX9295_I2C5_ADDR, (g_ctx->sdev_def << 1));
+@@ -377,6 +400,7 @@ int max9295_setup_control(struct device *dev)
+ 
+ error:
+ 	mutex_unlock(&priv->lock);
++	mutex_unlock(&max9295_primary_lock);
+ 	return err;
+ }
+ EXPORT_SYMBOL(max9295_setup_control);
+@@ -441,8 +465,11 @@ EXPORT_SYMBOL(max9295_disable_gpio_tunneling);
+ int max9295_reset_control(struct device *dev)
+ {
+ 	struct max9295 *priv = dev_get_drvdata(dev);
++	struct max9295 *primary;
+ 	int err = 0;
+ 
++	mutex_lock(&max9295_primary_lock);
++	primary = max9295_primary_locked(priv->i2c_client->adapter);
+ 	mutex_lock(&priv->lock);
+ 	if (!priv->g_client.g_ctx) {
+ 		dev_err(dev, "%s: no sdev client found\n", __func__);
+@@ -452,18 +479,22 @@ int max9295_reset_control(struct device *dev)
+ 
+ 	priv->g_client.st_done = false;
+ 
+-	if (prim_priv__) {
+-		prim_priv__->pst2_ref--;
++	if (primary) {
++		if (primary->pst2_ref)
++			primary->pst2_ref--;
++		else
++			dev_warn(dev, "%s: no primary control reference\n", __func__);
+ 
+ 		max9295_write_reg(dev, MAX9295_DEV_ADDR,
+-					(prim_priv__->def_addr << 1));
++					(primary->def_addr << 1));
+ 
+-		max9295_write_reg(&prim_priv__->i2c_client->dev,
++		max9295_write_reg(&primary->i2c_client->dev,
+ 					MAX9295_CTRL0_ADDR, MAX9295_RESET_ALL);
+ 	}
+ 
+ error:
+ 	mutex_unlock(&priv->lock);
++	mutex_unlock(&max9295_primary_lock);
+ 	return err;
+ }
+ EXPORT_SYMBOL(max9295_reset_control);
+@@ -677,11 +708,14 @@ static int max9295_probe(struct i2c_client *client,
+ {
+ 	struct max9295 *priv;
+ 	int err = 0;
++	u32 i;
+ 	struct device_node *node = client->dev.of_node;
+ 
+ 	dev_info(&client->dev, "[MAX9295]: probing GMSL Serializer\n");
+ 
+ 	priv = devm_kzalloc(&client->dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
+ 	priv->i2c_client = client;
+ 	priv->regmap = devm_regmap_init_i2c(priv->i2c_client,
+ 				&max9295_regmap_config);
+@@ -694,19 +728,11 @@ static int max9295_probe(struct i2c_client *client,
+ 	mutex_init(&priv->lock);
+ 
+ 	if (of_get_property(node, "is-prim-ser", NULL)) {
+-		if (prim_priv__) {
+-			dev_err(&client->dev,
+-				"prim-ser already exists\n");
+-				return -EEXIST;
+-		}
+-
+ 		err = of_property_read_u32(node, "reg", &priv->def_addr);
+ 		if (err < 0) {
+ 			dev_err(&client->dev, "reg not found\n");
+ 			return -EINVAL;
+ 		}
+-
+-		prim_priv__ = priv;
+ 	}
+ 
+ 	if (of_get_property(node, "external_addr_reassign", NULL)) {
+@@ -717,6 +743,26 @@ static int max9295_probe(struct i2c_client *client,
+ 
+ 	dev_set_drvdata(&client->dev, priv);
+ 
++	if (of_get_property(node, "is-prim-ser", NULL)) {
++		mutex_lock(&max9295_primary_lock);
++		if (max9295_primary_locked(client->adapter)) {
++			mutex_unlock(&max9295_primary_lock);
++			dev_err(&client->dev, "prim-ser already exists on this adapter\n");
++			return -EEXIST;
++		}
++		for (i = 0; i < ARRAY_SIZE(prim_priv__); i++) {
++			if (!prim_priv__[i]) {
++				prim_priv__[i] = priv;
++				break;
++			}
++		}
++		mutex_unlock(&max9295_primary_lock);
++		if (i == ARRAY_SIZE(prim_priv__)) {
++			dev_err(&client->dev, "too many primary serializers\n");
++			return -ENOSPC;
++		}
++	}
++
+ 	/* dev communication gets validated when GMSL link setup is done */
+ 	dev_info(&client->dev, "%s: success\n", __func__);
+ 
+@@ -730,12 +776,19 @@ static void max9295_remove(struct i2c_client *client)
+ #endif
+ {
+ 	struct max9295 *priv;
++	u32 i;
+ 
+ 	if (client != NULL) {
+ 		priv = dev_get_drvdata(&client->dev);
++		mutex_lock(&max9295_primary_lock);
++		for (i = 0; i < ARRAY_SIZE(prim_priv__); i++) {
++			if (prim_priv__[i] == priv) {
++				prim_priv__[i] = NULL;
++				break;
++			}
++		}
++		mutex_unlock(&max9295_primary_lock);
+ 		mutex_destroy(&priv->lock);
+-		i2c_unregister_device(client);
+-		client = NULL;
+ 	}
+ #if defined(NV_I2C_DRIVER_STRUCT_REMOVE_RETURN_TYPE_INT) /* Linux 6.1 */
+ 	return 0;
+diff --git a/drivers/media/i2c/max9296.c b/drivers/media/i2c/max9296.c
+index b311bf83..bbbefc53 100644
+--- a/drivers/media/i2c/max9296.c
++++ b/drivers/media/i2c/max9296.c
+@@ -1099,6 +1099,28 @@ static int max9296_probe(struct i2c_client *client,
+ 
+ 	dev_set_drvdata(&client->dev, priv);
+ 
++	if (of_property_read_bool(client->dev.of_node,
++				  "fangzhu,fg96-power-on-at-probe")) {
++		max9296_power_off(&client->dev);
++		msleep(5);
++		err = max9296_power_on(&client->dev);
++		msleep(20);
++		if (err)
++			dev_err(&client->dev, "fg96 power on failed: %d\n", err);
++	}
++
++	if (of_property_read_bool(client->dev.of_node,
++				  "fangzhu,fg96-2ch-poc-enable")) {
++		err = max9296_write_reg(&client->dev, 0x02bc, 0x90);
++		msleep(10);
++		err = max9296_write_reg(&client->dev, 0x02bc, 0x80);
++		err = max9296_write_reg(&client->dev, 0x02bd, 0x84);
++		err = max9296_write_reg(&client->dev, 0x0005, 0x80);
++		msleep(50);
++		if (err)
++			dev_err(&client->dev, "fg96-2ch POC enable failed: %d\n", err);
++	}
++
+ 	/* dev communication gets validated when GMSL link setup is done */
+ 	dev_info(&client->dev, "%s:  success\n", __func__);
+ 

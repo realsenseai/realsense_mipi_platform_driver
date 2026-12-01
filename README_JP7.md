@@ -107,6 +107,14 @@ sudo depmod
     |---|---|
     | `tegra264-camera-d4xx-overlay.dtbo` | max9296 deserializer board w/ one camera |
     | `tegra264-camera-d4xx-overlay-max96712-EVB.dtbo` | max96712 evaluation board w/ one camera |
+    | `tegra234-camera-d4xx-overlay-fg96-8ch.dtbo` | Fangzhu FG96-8CH on Orin; one camera on cam0 (MAX9296) |
+    | `tegra234-camera-d4xx-overlay-fg96-8ch-cams-0-1.dtbo` | Fangzhu FG96-8CH on Orin; two cameras on cam0 & cam1 sharing one MAX9296 |
+    | `tegra234-camera-d4xx-overlay-fg96-8ch-cams-0-2-4-6.dtbo` | Fangzhu FG96-8CH on Orin; four cameras, one per MAX9296 |
+    | `tegra234-camera-d4xx-overlay-fg96-8ch-cams-0-1-2-3-4-5-6-7.dtbo` | Fangzhu FG96-8CH on Orin; eight cameras, two per MAX9296 |
+    | `tegra234-camera-d4xx-overlay-fg96-2ch.dtbo` | Fangzhu FG96-2CH on Orin Nano; one MAX9295 camera on MAX9296 Link A |
+    | `tegra234-camera-d4xx-overlay-fg96-2ch-cams-0-1.dtbo` | Fangzhu FG96-2CH on Orin Nano; two MAX9295 cameras sharing one MAX9296 |
+    | `tegra264-camera-d4xx-overlay-fangzhu-fg96-2ch.dtbo` | Fangzhu FG96-2CH on Thor; one MAX9295 camera on MAX9296 Link A |
+    | `tegra264-camera-d4xx-overlay-fangzhu-fg96-2ch-cams-0-1.dtbo` | Fangzhu FG96-2CH on Thor; two MAX9295 cameras sharing one MAX9296 |
     | `tegra234-camera-d4xx-overlay-fg12-16ch.dtbo` | Fangzhu/FG12-16CH (max96712) w/ one camera (link 0) — **AGX Orin (tegra234)**, not Thor (see note below) |
     | `tegra234-camera-d4xx-overlay-fg12-16ch-cams-0-1-2-3.dtbo` | Fangzhu/FG12-16CH (max96712) w/ four cameras (links 0-3) — **AGX Orin (tegra234)**, not Thor |
     | `tegra264-camera-d4xx-overlay-advantech.dtbo` | Advantech board w/ one camera on the bottom right of the left port (i2c9) |
@@ -132,7 +140,7 @@ On Jetson target (user home folder) assuming backup step was followed:
 
 ## Running JP7.2 on AGX Orin (tegra234)
 
-JP7.2 (Jetson Linux R39.2) is a unified release that runs on both Jetson Thor™ (tegra264) and AGX Orin™ (tegra234). The overlays listed above are Thor (tegra264); on AGX Orin use a tegra234 overlay — `tegra234-camera-d4xx-overlay-fg12-16ch.dtbo` (one camera) or `tegra234-camera-d4xx-overlay-fg12-16ch-cams-0-1-2-3.dtbo` (four cameras).
+JP7.2 (Jetson Linux R39.2) is a unified release that runs on both Jetson Thor™ (tegra264) and AGX Orin™ (tegra234). The table above includes both platforms; on AGX Orin use a tegra234 overlay — for example, `tegra234-camera-d4xx-overlay-fg12-16ch.dtbo` (one camera) or `tegra234-camera-d4xx-overlay-fg12-16ch-cams-0-1-2-3.dtbo` (four cameras).
 
 Two things differ when installing the rebuilt kernel onto an AGX Orin that was just flashed with SDK Manager:
 
