@@ -148,12 +148,26 @@ def _size_with_fps(dev, pixfmt, fps, preferred=None):
     return None
 
 
+def _set_rate(dev, fps, what):
+    """Set the frame rate and read it back. set_parm() swallows refusals, so a node
+    left at another rate would make a refusal look like the rate limit."""
+    dev.set_parm(fps)
+    try:
+        tpf = dev.get_parm().parm.capture.timeperframe
+    except OSError as err:
+        pytest.fail(f"{what}: cannot read back the frame rate ({err})")
+    active = tpf.denominator / tpf.numerator if tpf.numerator else 0
+    if round(active) != fps:
+        pytest.fail(f"{what}: asked for {fps} fps, node reports "
+                    f"{tpf.denominator}/{tpf.numerator}")
+
+
 def _stream_refused(path, pixfmt, width, height, fps):
     """True if STREAMON fails with EAGAIN, d4xx's code for a camera refusal.
     Host-side steps and any other STREAMON error raise."""
     with V4L2Device(path) as dev:
         dev.set_format(width, height, pixfmt)
-        dev.set_parm(fps)
+        _set_rate(dev, fps, "colour alone")
         stream = StreamContext(dev)
         try:
             stream._reqbufs()
@@ -249,7 +263,7 @@ class TestTwoCColourFpsLimit:
             dev.close()
             pytest.fail(f"depth lists no Z16 size at {fps} fps")
         dev.set_format(*size, ioctls.V4L2_PIX_FMT_Z16)
-        dev.set_parm(fps)
+        _set_rate(dev, fps, "depth")
         return dev
 
     @pytest.mark.parametrize("pixfmt", COLOUR_FORMATS, ids=COLOUR_IDS)
@@ -269,7 +283,7 @@ class TestTwoCColourFpsLimit:
         stream = StreamContext(colour)
         try:
             colour.set_format(*size, pixfmt)
-            colour.set_parm(TWO_C_FAST_FPS)
+            _set_rate(colour, TWO_C_FAST_FPS, "colour beside depth")
             stream._reqbufs()
             stream._mmap_buffers()
             stream._queue_all()
@@ -296,7 +310,7 @@ class TestTwoCColourFpsLimit:
         colour.open()
         try:
             colour.set_format(*size, pixfmt)
-            colour.set_parm(TWO_C_SHARED_MAX_FPS)
+            _set_rate(colour, TWO_C_SHARED_MAX_FPS, "colour beside depth")
             # Back to back: a colour start after the depth graph is built is refused.
             with StreamContext(depth), StreamContext(colour) as stream:
                 frames = stream.capture_frames(LIMIT_CHECK_FRAMES,
