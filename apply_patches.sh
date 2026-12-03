@@ -98,10 +98,13 @@ fi
 echo "Patches applied successfully"
 
 if [[ "$ACTION" = "apply" ]]; then
-    # d4xx.ko is linked from d4xx_main.o + d4xx_desc.o; drop the d4xx.c an older workspace left.
+    # d4xx.ko is linked from the core (d4xx_main.o + d4xx_desc.o), its link backend
+    # (d4xx_link_direct.o) and its capture binding (d4xx_tegra.o); drop the d4xx.c an
+    # older workspace left.
     version_lt "$JETPACK_VERSION" "5.0" || rm -f "${BUILD_SRCS}/${D4XX_SRC_DST}/drivers/media/i2c/d4xx.c"
     version_lt "$JETPACK_VERSION" "5.0" || ln -f -s "$(pwd)/kernel/realsense/d4xx_main.c" \
-            "$(pwd)/kernel/realsense/d4xx_desc.c" "$(pwd)/kernel/realsense/d4xx.h" \
+            "$(pwd)/kernel/realsense/d4xx_desc.c" "$(pwd)/kernel/realsense/d4xx_link_direct.c" \
+            "$(pwd)/kernel/realsense/d4xx_tegra.c" "$(pwd)/kernel/realsense/d4xx.h" \
             "$(pwd)/kernel/realsense/d4xx_desc.h" "${BUILD_SRCS}/${D4XX_SRC_DST}/drivers/media/i2c/"
     if version_lt "$JETPACK_VERSION" "6.0"; then
         # device tree
@@ -141,7 +144,8 @@ if [[ "$ACTION" = "apply" ]]; then
 
     # Stage all modified files after patching
     git -C "${BUILD_SRCS}/$D4XX_SRC_DST" add drivers/media/i2c/d4xx_main.c \
-            drivers/media/i2c/d4xx_desc.c drivers/media/i2c/d4xx.h \
+            drivers/media/i2c/d4xx_desc.c drivers/media/i2c/d4xx_link_direct.c \
+            drivers/media/i2c/d4xx_tegra.c drivers/media/i2c/d4xx.h \
             drivers/media/i2c/d4xx_desc.h
     git -C "${BUILD_SRCS}/$D4XX_SRC_DST" add -u
     [[ -d "${BUILD_SRCS}/$KERNEL_DIR" ]] && git -C "${BUILD_SRCS}/$KERNEL_DIR" add -A

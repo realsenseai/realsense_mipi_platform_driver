@@ -2,7 +2,9 @@
 /*
  * d4xx.h - RealSense D4XX camera driver, internal definitions
  *
- * Shared by d4xx_main.c and d4xx_desc.c; not a UAPI or cross-module header.
+ * Shared by the core (d4xx_main.c, d4xx_desc.c), its link backend
+ * (d4xx_link_direct.c) and its capture binding (d4xx_tegra.c); not a UAPI or
+ * cross-module header. Carries no SerDes or capture-engine header.
  *
  * Copyright (c) 2026, RealSense, Inc.  All rights reserved.
  *
@@ -25,6 +27,7 @@
 /* Only what the declarations below need; each .c includes what its code uses. */
 #include <linux/atomic.h>	/* atomic_t in struct ds5_dev */
 #include <linux/cdev.h>		/* struct cdev in struct ds5_dfu_dev */
+#include <linux/delay.h>	/* usleep_range() in ds5_msleep_range() */
 #include <linux/mutex.h>
 #include <linux/types.h>
 #include <media/media-entity.h>
@@ -32,28 +35,34 @@
 #include <media/v4l2-mediabus.h>
 #include <media/v4l2-subdev.h>
 
-/* Held only as pointers below; the driver's own ones live in d4xx_main.c. */
+/* Held only as pointers below; each is defined by the file that owns it. */
 struct class;
+struct device;
+struct i2c_adapter;
 struct i2c_client;
 struct regmap;
 struct regulator;
 struct dser_interface;
 struct ser_interface;
+struct dser_control;
+struct ds5_link;
 struct ds5_variant;
 
-#ifdef CONFIG_VIDEO_D4XX_SERDES
-#include <media/max9295.h>
-#include <media/max9296.h>
-#include <media/max96712.h>
-#include <media/max96717.h>
-#include <media/max96724.h>
-#else
-#include <media/gmsl-link.h>
-#define GMSL_CSI_DT_YUV422_8 0x1E
-#define GMSL_CSI_DT_RGB_888 0x24
-#define GMSL_CSI_DT_RAW_8 0x2A
-#define GMSL_CSI_DT_EMBED 0x12
-#endif
+/* MIPI CSI-2 data types the camera sends. */
+#define DS5_CSI2_DT_EMBED	0x12
+#define DS5_CSI2_DT_YUV420_8	0x18
+#define DS5_CSI2_DT_YUV422_8	0x1E
+#define DS5_CSI2_DT_RGB_888	0x24
+#define DS5_CSI2_DT_RAW_8	0x2A
+#define DS5_CSI2_DT_RAW_16	0x2E
+
+/* Camera slots: up to 4 deserializers with 4 cameras each. */
+#define DS5_MAX_CAMERAS		16
+
+#define PIPE_NOT_CONFIGURED	-1
+
+#define D585_2C_PROTO_PID		0x0C07
+#define D585_3C_PROTO_PID		0x0C08
 
 #include "d4xx_desc.h"
 
@@ -220,16 +229,23 @@ struct ds5_sensor {
 	bool hwmc_rw_response_valid;
 };
 
-#ifdef CONFIG_TEGRA_CAMERA_PLATFORM
-#include <media/camera_common.h>
-#define ds5_mux_subdev camera_common_data
-#else
-struct ds5_mux_subdev {
-	struct v4l2_subdev subdev;
+/* DFU I2C state of one physical bus: original speed and active sessions. */
+struct ds5_dfu_status {
+	struct list_head list;
+	struct i2c_adapter *root;
+	unsigned int users;
+	int normal_rate;
+	bool fast_plus;
+	bool fault;
+	/* Pin the endpoints actually prepared, independent of probe/DFU state. */
+	unsigned int num_links;
+	struct {
+		struct device *ser_dev, *dser_dev;
+		const struct ser_interface *ser_ops;
+		const struct dser_interface *dser_ops;
+		u32 link;
+	} links[DS5_MAX_CAMERAS];
 };
-#endif
-
-struct ds5_dfu_status;
 
 struct ds5_dfu_dev {
 	struct cdev ds5_cdev;
@@ -249,7 +265,8 @@ struct ds5 {
 	struct { struct ds5_sensor sensor; } rgb;
 	struct { struct ds5_sensor sensor; } imu;
 	struct {
-		struct ds5_mux_subdev sd;
+		/* Owned by the capture binding, which may wrap it. */
+		struct v4l2_subdev *sd;
 		struct media_pad pads[DS5_MUX_PAD_COUNT];
 		struct ds5_sensor *last_set;
 	} mux;
@@ -272,25 +289,9 @@ struct ds5 {
 	/* D58x camera behind a PIXEL-mode deserializer - requires strict
 	 * Scheduling and data sizes in HKR side */
 	bool d58x_pixel_mode;
-#ifdef CONFIG_VIDEO_D4XX_SERDES
-	struct gmsl_link_ctx g_ctx;
-	/* GMSL link this camera is wired to. From the serializer node's
-	 * "maxim,gmsl-link-id"; no longer derivable from dst_vc once a
-	 * deserializer remaps virtual channels. */
-	u32 gmsl_link;
-	struct device *ser_dev;
-	struct device *dser_dev;
-	struct i2c_client *ser_i2c;
-	struct i2c_client *dser_i2c;
-	const struct dser_interface *dser_ops;
-	const struct ser_interface *ser_ops;
-	bool ser_primary; /* true for the first instance per serializer (first stream of a specific camera) */
-	bool dser_primary; /* true for the first instance per deserializer (first camera of a specific dser) */
-	bool ser_paired;
-	bool dser_registered;
-	bool ser_control_setup;
-	bool dser_control_setup;
-#endif
+	/* NULL when the camera is not behind a SerDes link. */
+	const struct ds5_link_ops *link_ops;
+	struct ds5_link *link;
 	struct ds5_dev *ds5_dev; /* pointer to DS5 device struct */
 };
 
@@ -334,15 +335,13 @@ struct ds5_dev {
 	*/
 	unsigned long last_reset_jiffies;
 
-#ifdef CONFIG_VIDEO_D4XX_SERDES
- 	/* Pointer to the deserializer dev */
+ 	/* The link backend's deserializer slot. */
 	struct dser_control *dser_control;
 
 	/* Cold-bring-up flush request for this camera's GMSL link: the first
 	 * stream on a link the deser already served for another camera wedges
 	 * (VI discards every frame) until a one-shot. Guarded by lock. */
 	bool link_flush_pending;
-#endif
 
 	/* Pointer to the primary DS5 struct */
 	struct ds5 *ds5_primary;
@@ -361,6 +360,98 @@ struct ds5_dev {
 	 */
 	struct ds5 *role_inst[DS5_MUX_PAD_COUNT];
 };
+
+/* The stream an operation on @sensor acts on: the instance's pinned role,
+ * else the sensor's own.
+ */
+static inline enum ds5_mux_pad ds5_role(const struct ds5 *state,
+					const struct ds5_sensor *sensor)
+{
+	if (state->role != DS5_ROLE_ANY || !sensor)
+		return state->role;
+	return sensor->mux_pad;
+}
+
+static inline void ds5_msleep_range(unsigned int delay_base)
+{
+	usleep_range(delay_base * 1000, delay_base * 1000 + 500);
+}
+
+/* How the core drives a camera's GMSL link: the core decides when, a backend
+ * carries it out. An absent op is a capability that backend lacks.
+ */
+struct ds5_link_ops {
+	/* Probe: assigns state->ds5_dev. teardown also undoes a failed setup. */
+	int (*setup)(struct ds5 *state);
+	void (*teardown)(struct ds5 *state);
+	/* The instance that set up this camera's serializer. */
+	bool (*is_primary)(struct ds5 *state);
+	bool (*d58x_pixel_mode)(struct ds5 *state);
+
+	/* Deserializer-side VC of this instance's stream. */
+	u16 (*stream_vc)(struct ds5 *state);
+	/* Build this stream's pipe; @md_vc is the VC the camera tags metadata with. */
+	int (*stream_config)(struct ds5 *state, struct ds5_sensor *sensor,
+			     enum ds5_mux_pad role, u16 data_type1,
+			     u16 data_type2, u16 *md_vc,
+			     bool *ser_pipe_setup_attempted);
+	int (*release_pipe)(struct ds5 *state, struct ds5_sensor *sensor,
+			    bool reset_oneshot);
+	int (*stream_stop)(struct ds5 *state, struct ds5_sensor *sensor,
+			   u16 vc_id, bool reset_oneshot);
+	/* A start that failed after stream_config may have armed the serializer. */
+	void (*stream_abort)(struct ds5 *state, struct ds5_sensor *sensor,
+			     u16 vc_id, bool ser_pipe_setup_attempted);
+	/* Flush the link's line buffer; false if the deserializer keeps none.
+	 * Only on an idle link: it truncates in-flight frames.
+	 */
+	bool (*flush_link)(struct ds5 *state);
+	void (*retrigger)(struct ds5 *state);
+
+	/* HW reset of a camera that power-cycles its serializer. recover returns
+	 * 1 if @force is false and the control path is intact, else the result.
+	 */
+	bool (*can_recover)(struct ds5 *primary);
+	int (*recover)(struct ds5 *primary, bool force);
+	int (*set_external_sync)(struct ds5 *state, bool enable);
+
+	/* DFU at Fast-mode Plus. lock/unlock freeze the camera topology. */
+	bool (*fast_plus_capable)(struct ds5 *state);
+	void (*lock)(struct ds5 *state);
+	void (*unlock)(struct ds5 *state);
+	int (*dfu_prepare)(struct ds5_dfu_status *bus);
+	int (*dfu_restore)(struct ds5_dfu_status *bus);
+	bool (*dfu_admits)(struct ds5_dfu_status *bus, struct ds5 *state);
+};
+
+extern const struct ds5_link_ops ds5_link_direct_ops;
+
+/* d4xx_main.c, used by the link backend */
+void ds5_init_ds5_dev(struct ds5 *state, struct ds5_dev *ds5_dev);
+struct i2c_adapter *ds5_get_i2c_root_adapter(struct ds5 *state);
+bool ds5_dfu_fast_plus_capable(struct ds5 *state);
+/* ds5_io_sem: shared by camera and serializer transfers, exclusive for a
+ * link outage or a bus clock change.
+ */
+void ds5_io_read_lock(void);
+void ds5_io_read_unlock(void);
+void ds5_io_write_lock(void);
+void ds5_io_write_unlock(void);
+
+/* d4xx_main.c, used by the capture binding */
+void ds5_ctrl_refresh(struct ds5 *state);
+
+/* The capture binding (d4xx_tegra.c); a build links exactly one. */
+int ds5_cap_alloc(struct ds5 *state);
+void ds5_cap_client_addr(struct ds5 *state);
+int ds5_cap_parse(struct ds5 *state);
+int ds5_cap_mux_init(struct ds5 *state);
+void ds5_cap_mux_cleanup(struct ds5 *state);
+u16 ds5_cap_num_lanes(struct ds5 *state);
+void ds5_cap_set_mode_prop(struct ds5 *state, int idx);
+void ds5_cap_mark_fmts_dirty(struct ds5 *state);
+void ds5_cap_mark_ctrls_dirty(struct ds5 *state);
+long ds5_cap_mux_command(struct v4l2_subdev *sd, unsigned int cmd, void *arg);
 
 /* d4xx_main.c, used by d4xx_desc.c */
 int ds5_raw_read(struct ds5 *state, u16 reg, void *val, size_t val_len);
