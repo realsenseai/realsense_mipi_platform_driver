@@ -28,9 +28,6 @@
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/string.h>
-#ifdef CONFIG_TEGRA_CAMERA_PLATFORM
-#include <media/mc_common.h>	/* tegra_channel_mark_fmts_dirty() */
-#endif
 
 #include "d4xx.h"
 
@@ -221,27 +218,27 @@ static const struct {
 	/* Z16 and Y8I are asked for with a user-defined FW token and sent as
 	 * YUV422-8, which is all Tegra VI will carry at full rate.
 	 */
-	{ RS_PIXFMT_Z16,        MEDIA_BUS_FMT_UYVY8_1X16, GMSL_CSI_DT_YUV422_8 },
+	{ RS_PIXFMT_Z16,        MEDIA_BUS_FMT_UYVY8_1X16, DS5_CSI2_DT_YUV422_8 },
 	{ RS_PIXFMT_Y8,         MEDIA_BUS_FMT_Y8_1X8 },
-	{ RS_PIXFMT_Y8I,        MEDIA_BUS_FMT_RS_Y8I_1X16, GMSL_CSI_DT_YUV422_8 },
+	{ RS_PIXFMT_Y8I,        MEDIA_BUS_FMT_RS_Y8I_1X16, DS5_CSI2_DT_YUV422_8 },
 	{ RS_PIXFMT_Y12I,       MEDIA_BUS_FMT_RGB888_1X24 },
 	{ RS_PIXFMT_Y16I,       MEDIA_BUS_FMT_ARGB8888_1X32 },
 	{ RS_PIXFMT_UYVY,       MEDIA_BUS_FMT_RS_YUYV8_1X16 },
 	/* Flat NV12 bytes ride RAW8 as an opaque 8-bit carrier */
-	{ RS_PIXFMT_NV12_FLAT,  MEDIA_BUS_FMT_RS_NV12_FLAT_1X8, GMSL_CSI_DT_RAW_8 },
+	{ RS_PIXFMT_NV12_FLAT,  MEDIA_BUS_FMT_RS_NV12_FLAT_1X8, DS5_CSI2_DT_RAW_8 },
 	{ RS_PIXFMT_GRBG16,     MEDIA_BUS_FMT_SGRBG16_1X16 },
 	/* D401 CSI passthrough: 10bit data riding an opeque 8-bit carrier. */
-	{ RS_PIXFMT_SBGGR10P,   MEDIA_BUS_FMT_RS_SBGGR10P_1X8, GMSL_CSI_DT_RAW_8 },
+	{ RS_PIXFMT_SBGGR10P,   MEDIA_BUS_FMT_RS_SBGGR10P_1X8, DS5_CSI2_DT_RAW_8 },
 	{ RS_PIXFMT_IMU,        MEDIA_BUS_FMT_Y8_1X8 },
 	/* RSVL is the shared VC2 queue geometry, not a PD/OCC selector. */
 #ifdef MEDIA_BUS_FMT_RS_VARLEN_1X8
-	{ RS_PIXFMT_RSVL,       MEDIA_BUS_FMT_RS_VARLEN_1X8, GMSL_CSI_DT_RAW_8 },
+	{ RS_PIXFMT_RSVL,       MEDIA_BUS_FMT_RS_VARLEN_1X8, DS5_CSI2_DT_RAW_8 },
 #endif
 	/* Compressed colour on the RAW8 carrier. */
 	{ .pixfmt = RS_PIXFMT_H264, .mbus_code = MEDIA_BUS_FMT_RS_H264_1X8,
-	  .wire_dt = GMSL_CSI_DT_RAW_8 },
+	  .wire_dt = DS5_CSI2_DT_RAW_8 },
 	{ .pixfmt = RS_PIXFMT_JPEG, .mbus_code = MEDIA_BUS_FMT_RS_JPEG_1X8,
-	  .wire_dt = GMSL_CSI_DT_RAW_8 },
+	  .wire_dt = DS5_CSI2_DT_RAW_8 },
 };
 
 /* Probed a word at a time: legacy FW loads one 16-bit word for an unmapped
@@ -1405,38 +1402,6 @@ bool ds5_desc_apply(struct ds5 *state)
 	return ret;
 }
 
-#ifdef CONFIG_TEGRA_CAMERA_PLATFORM
-/* Mark this node's VI format list stale (lock-free) so the VI rebuilds it on the
- * next format ioctl. A direct refresh would deadlock - the reload runs in the
- * reset node's s_ctrl under the video_lock the rebuild needs.
- */
-static void ds5_mark_channel_fmts_dirty(struct ds5 *inst)
-{
-	struct v4l2_subdev *sd = &inst->mux.sd.subdev;
-	struct tegra_channel *chan = v4l2_get_subdev_hostdata(sd);
-
-	if (chan)
-		tegra_channel_mark_fmts_dirty(chan);
-	else
-		dev_warn(&inst->client->dev, "%s(): %s has no VI channel\n",
-			 __func__, sd->name);
-}
-
-/* Marking stays lock-free during reset. The next control ioctl refreshes
- * subdev handlers under video_lock, before taking control handler locks.
- */
-static void ds5_mark_channel_ctrls_dirty(struct ds5 *inst)
-{
-	struct tegra_channel *chan =
-		v4l2_get_subdev_hostdata(&inst->mux.sd.subdev);
-
-	if (chan)
-		tegra_channel_mark_ctrls_dirty(chan);
-}
-#else
-static inline void ds5_mark_channel_fmts_dirty(struct ds5 *inst) { }
-static inline void ds5_mark_channel_ctrls_dirty(struct ds5 *inst) { }
-#endif
 
 /* After a HW reset re-fetch the descriptor and re-apply every node's table (the
  * new one, or built-in per-SKU tables if it is gone), then mark each channel
@@ -1522,9 +1487,9 @@ void ds5_desc_reload_after_reset(struct ds5 *state, u16 dev_type)
 		inst->fw_build = state->fw_build;
 		if (!have_desc || !__ds5_desc_apply(inst))
 			ds5_apply_builtin_tables(inst, dev_type);
-		ds5_mark_channel_fmts_dirty(inst);
+		ds5_cap_mark_fmts_dirty(inst);
 		if (changed)
-			ds5_mark_channel_ctrls_dirty(inst);
+			ds5_cap_mark_ctrls_dirty(inst);
 	}
 	mutex_unlock(&dd->lock);
 

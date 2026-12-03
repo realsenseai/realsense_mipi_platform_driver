@@ -1,55 +1,48 @@
 #!/usr/bin/env python3
 """Compile production stream/configure code against fake hardware, then inject failures.
 
-Requires gcc. Optional argument: an alternate d4xx_main.c for before/after checks.
+Requires gcc. Optional arguments: an alternate d4xx_main.c and d4xx_serdes_direct.c
+for before/after checks.
 """
 from pathlib import Path
 import subprocess, tempfile, sys
 
 root = Path(__file__).resolve().parents[2]
-s = Path(
-    sys.argv[1] if len(sys.argv) > 1 else root / "kernel/realsense/d4xx_main.c"
-).read_text()
-start = next(
-    index
-    for index in (
-        s.rindex("static int ds5_release_dser_pipe(")
-        if "static int ds5_release_dser_pipe(" in s
-        else -1,
-        s.index("static int ds5_stop_serdes(")
-        if "static int ds5_stop_serdes(" in s
-        else -1,
-        s.index("static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on)\n{"),
-    )
-    if index >= 0
-)
-f = s[start : s.index("static int ds5_mux_get_frame_desc(")]
-if "static int ds5_release_pipe_for_reconfigure(" in s:
-    config_helper_start = s.rfind(
-        "#ifdef CONFIG_VIDEO_D4XX_SERDES",
-        0,
-        s.index("static int ds5_release_pipe_for_reconfigure("),
-    )
-    config_helper_end = s.index("static int ds5_configure(", config_helper_start)
-    f = s[config_helper_start:config_helper_end] + f
-configure_start = s.index("static int ds5_configure(")
-configure_end = s.index("static int ds5_sensor_g_frame_interval(", configure_start)
-wire_start = s.index("static u8 ds5_wire_data_type(")
-wire_end = s.index("\n}", wire_start) + 2
-role_start = s.index("static inline enum ds5_mux_pad ds5_role(")
-role_end = s.index("\n}", role_start) + 2
+rs = root / "kernel/realsense"
+s = Path(sys.argv[1] if len(sys.argv) > 1 else rs / "d4xx_main.c").read_text()
+b = Path(sys.argv[2] if len(sys.argv) > 2 else rs / "d4xx_serdes_direct.c").read_text()
+h = (rs / "d4xx.h").read_text()
+
+
+def func(src, head):
+    """One function, from its signature to its closing brace."""
+    start = src.index(head)
+    return src[start : src.index("\n}\n", start) + 3]
+
+
+link_op = s[s.index("#define ds5_link_op("):]
+link_op = link_op[: link_op.index("\n") + 1]
 f = (
-    s[role_start:role_end]
-    + "\n"
-    + s[wire_start:wire_end]
-    + "\n"
-    + s[configure_start:configure_end].replace(
+    func(h, "static inline enum ds5_mux_pad ds5_role(")
+    + func(s, "static u8 ds5_wire_data_type(")
+    + link_op
+    + func(s, "static int ds5_link_release_pipe(")
+    + func(s, "static int ds5_link_stream_stop(")
+    + func(s, "static void ds5_link_retrigger(")
+    + func(b, "static int ds5_release_pipe_for_reconfigure(")
+    + func(b, "static bool ds5_reset_oneshot_link(")
+    + func(b, "static int ds5_release_dser_pipe(")
+    + func(b, "static int ds5_stop_serdes(")
+    + func(b, "static u16 ds5_serdes_direct_stream_vc(")
+    + func(b, "static int ds5_serdes_direct_stream_config(")
+    + func(b, "static void ds5_serdes_direct_stream_abort(")
+    + func(b, "static void ds5_serdes_direct_retrigger(")
+    + func(s, "static int ds5_configure(").replace(
         "static int ds5_configure(", "static int ds5_configure_production(", 1
     )
-    + f
+    + s[s.index("static int ds5_stream_set(") : s.index("static int ds5_mux_get_frame_desc(")]
+    + s[s.index("static int ds5_mux_s_stream_guarded(") : s.index("static const struct v4l2_subdev_video_ops ds5_sensor_video_ops")]
 )
-if "static int ds5_mux_s_stream_guarded(" in s:
-    f += s[s.index("static int ds5_mux_s_stream_guarded("):s.index("static const struct v4l2_subdev_video_ops ds5_sensor_video_ops")]
 macros = [
     "DS5_DEPTH_CONFIG_STATUS",
     "DS5_DEPTH_STREAM_STATUS",
@@ -81,6 +74,7 @@ typedef uint32_t u32;
 #define DS5_MAX_STREAMS 4
 #define GMSL_CSI_DT_RGB_888 0x24
 #define GMSL_CSI_DT_EMBED 0x12
+#define DS5_CSI2_DT_EMBED GMSL_CSI_DT_EMBED
 #define DS5_STREAM_DEPTH 0
 #define DS5_STREAM_RGB 1
 #define DS5_STREAM_IR 2
@@ -108,7 +102,7 @@ typedef uint32_t u32;
 #define msecs_to_jiffies(x) (x)
 #define jiffies_to_msecs(x) (x)
 static unsigned long jiffies;
-static void msleep_range(unsigned n) { jiffies += n + 1; }
+static void ds5_msleep_range(unsigned n) { jiffies += n + 1; }
 struct ds5_format {
     int data_type;
     int override_data_type;
@@ -141,6 +135,27 @@ struct ds5_sensor {
     } config;
 };
 struct device {};
+struct dser_ops;
+struct ser_ops;
+struct ds5;
+struct ds5_link {
+    int gmsl_link;
+    struct {
+        unsigned dst_vc;
+    } g_ctx;
+    struct device *dser_dev, *ser_dev;
+    struct dser_ops *dser_ops;
+    struct ser_ops *ser_ops;
+};
+struct ds5_link_ops {
+    u16 (*stream_vc)(struct ds5 *);
+    int (*stream_config)(struct ds5 *, struct ds5_sensor *, enum ds5_mux_pad,
+                         u16, u16, u16 *, bool *);
+    int (*release_pipe)(struct ds5 *, struct ds5_sensor *, bool);
+    int (*stream_stop)(struct ds5 *, struct ds5_sensor *, u16, bool);
+    void (*stream_abort)(struct ds5 *, struct ds5_sensor *, u16, bool);
+    void (*retrigger)(struct ds5 *);
+};
 struct ds5_dev {
     int lock, gen;
     bool depth_streaming, rgb_streaming, ir_streaming, imu_streaming, link_flush_pending;
@@ -151,23 +166,18 @@ struct ds5 {
     } mux;
     struct ds5_dev *ds5_dev;
     int reset_ref_ds5;
-    int gmsl_link;
     enum ds5_mux_pad role;
     bool metadata_enabled;
     struct {
-        unsigned dst_vc;
-    } g_ctx;
-    struct {
         struct ds5_sensor sensor;
     } depth, rgb, ir, imu;
-    struct device *dser_dev, *ser_dev;
-    struct dser_ops *dser_ops;
-    struct ser_ops *ser_ops;
+    const struct ds5_link_ops *link_ops;
+    struct ds5_link *link;
 };
 struct v4l2_subdev {
     struct ds5 *owner;
 };
-#define container_of(p, t, m) ((p)->owner)
+#define v4l2_get_subdevdata(sd) ((sd)->owner)
 struct dser_ops {
     int (*get_ser_vc_id)(struct device *, unsigned, unsigned);
     int (*release_pipe)(struct device *, int);
@@ -201,12 +211,15 @@ enum configure_mode {
 static enum configure_mode configure_mode;
 static int ds5_release_pipe_for_reconfigure(struct ds5 *, struct ds5_sensor *);
 static int ds5_configure_production(struct ds5 *, enum ds5_mux_pad, bool *);
+static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on);
 static bool ds5_reset_oneshot_link(struct ds5 *);
 static int ds5_maintenance_sem, ds5_io_sem;
 static void ds5_dfu_read_lock(int *s) { (void)s; }
 static void ds5_dfu_read_unlock(int *s) { (void)s; }
-static void ds5_dfu_write_lock(int *s) { (void)s; }
-static void ds5_dfu_write_unlock(int *s) { (void)s; }
+static void ds5_io_read_lock(void) {}
+static void ds5_io_read_unlock(void) {}
+static void ds5_io_write_lock(void) {}
+static void ds5_io_write_unlock(void) {}
 static int ds5_check_i2c_access(struct ds5 *s, bool poll) {
     (void)s; (void)poll; return access_ret;
 }
@@ -319,18 +332,6 @@ static int ds5_write(struct ds5 *s, u16 reg, u16 value) {
 stubs = (
     "\n".join(f"#define {name} {i+10}" for i, name in enumerate(macros)) + "\n" + stubs
 )
-if "static int ds5_release_pipe_for_reconfigure(" not in s:
-    fallback = r"""
-static int ds5_release_pipe_for_reconfigure(struct ds5 *s, struct ds5_sensor *sensor) {
-    int ret;
-    if (sensor->pipe_id < 0) return 0;
-    mutex_lock(&serdes_lock__);
-    ret = s->dser_ops->release_pipe(s->dser_dev, sensor->pipe_id);
-    mutex_unlock(&serdes_lock__);
-    return ret;
-}
-"""
-    stubs = stubs.replace("static int ds5_configure(", fallback + "static int ds5_configure(", 1)
 tests = r"""
 
 int main(void) {
@@ -344,13 +345,24 @@ int main(void) {
         .retrigger_datapath = reset, .get_available_pipe_id = allocate_pipe
     };
     struct ser_ops sop = {stop};
+    const struct ds5_link_ops ops = {
+        .stream_vc = ds5_serdes_direct_stream_vc,
+        .stream_config = ds5_serdes_direct_stream_config,
+        .release_pipe = ds5_release_dser_pipe,
+        .stream_stop = ds5_stop_serdes,
+        .stream_abort = ds5_serdes_direct_stream_abort,
+        .retrigger = ds5_serdes_direct_retrigger,
+    };
+    struct ds5_link link = {0};
     struct ds5 state = {0};
     struct v4l2_subdev sd = {&state};
     state.mux.last_set = &sensor;
     state.ds5_dev = &dev;
     state.role = DS5_MUX_PAD_DEPTH;
-    state.dser_ops = &dop;
-    state.ser_ops = &sop;
+    state.link_ops = &ops;
+    state.link = &link;
+    link.dser_ops = &dop;
+    link.ser_ops = &sop;
     state.ir.sensor.config.format = &fmt;
     for (int mode = 0; mode < 5; mode++) {
         scenario = mode == 2 ? 2 : 0;
@@ -399,8 +411,8 @@ int main(void) {
     stop_ret = -121;
     assert(ds5_mux_s_stream(&sd, 0) == -121);
     dop.get_ser_vc_id = map_vc;
-    state.gmsl_link = 1;
-    state.g_ctx.dst_vc = 4;
+    link.gmsl_link = 1;
+    link.g_ctx.dst_vc = 4;
     sensor.pipe_id = 0;
     stop_ret = 0;
     stopped = 0;
@@ -417,8 +429,8 @@ int main(void) {
     assert(ds5_mux_s_stream(&sd, 0) == 0 && stopped == 1);
     assert(released == release_count && !sensor.ser_stop_pending);
     dop.get_ser_vc_id = NULL;
-    state.gmsl_link = 0;
-    state.g_ctx.dst_vc = 0;
+    link.gmsl_link = 0;
+    link.g_ctx.dst_vc = 0;
 
     /* Review #714: release succeeds, RX reset fails, second STREAMOFF retries. */
     sensor.pipe_id = 0;

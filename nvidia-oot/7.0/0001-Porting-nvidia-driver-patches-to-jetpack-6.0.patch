@@ -36,7 +36,7 @@ index fdf09df..0e40687 100644
 +subdir-ccflags-y += -DCONFIG_VIDEO_D4XX_SERDES
 +subdir-ccflags-y += -DCONFIG_TEGRA_CAMERA_PLATFORM
 +obj-m += d4xx.o
-+d4xx-y := d4xx_main.o d4xx_desc.o
++d4xx-y := d4xx_main.o d4xx_desc.o d4xx_serdes_direct.o d4xx_tegra.o
 +obj-m += max96717.o
 +obj-m += max96724.o
  ifndef CONFIG_TEGRA_SYSTEM_TYPE_ACK
