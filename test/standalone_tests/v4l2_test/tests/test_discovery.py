@@ -255,15 +255,19 @@ class TestTwoCColourFpsLimit:
 
     @staticmethod
     def _depth_device(camera, fps):
+        """Depth set up at fps, for the caller to close; any setup failure closes it here."""
         dev = V4L2Device(camera.depth_path)
         dev.open()
-        size = _size_with_fps(dev, ioctls.V4L2_PIX_FMT_Z16, fps,
-                              LIMIT_CHECK_SIZE)
-        if not size:
+        try:
+            size = _size_with_fps(dev, ioctls.V4L2_PIX_FMT_Z16, fps,
+                                  LIMIT_CHECK_SIZE)
+            if not size:
+                pytest.fail(f"depth lists no Z16 size at {fps} fps")
+            dev.set_format(*size, ioctls.V4L2_PIX_FMT_Z16)
+            _set_rate(dev, fps, "depth")
+        except BaseException:
             dev.close()
-            pytest.fail(f"depth lists no Z16 size at {fps} fps")
-        dev.set_format(*size, ioctls.V4L2_PIX_FMT_Z16)
-        _set_rate(dev, fps, "depth")
+            raise
         return dev
 
     @pytest.mark.parametrize("pixfmt", COLOUR_FORMATS, ids=COLOUR_IDS)
