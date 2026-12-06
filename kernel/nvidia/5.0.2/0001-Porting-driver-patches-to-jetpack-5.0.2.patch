@@ -63,7 +63,7 @@ index af6122b..7be6d7e 100644
  obj-$(CONFIG_NV_DESER_MAX96712) += max96712.o
 +obj-$(CONFIG_VIDEO_D4XX) += max96717.o
 +obj-$(CONFIG_VIDEO_D4XX) += d4xx.o
-+d4xx-y := d4xx_main.o d4xx_desc.o
++d4xx-y := d4xx_main.o d4xx_desc.o d4xx_serdes_direct.o d4xx_tegra.o
 +obj-$(CONFIG_VIDEO_D4XX) += max96724.o
 diff --git a/drivers/media/i2c/max9295.c b/drivers/media/i2c/max9295.c
 index 110f861..03040cc 100644

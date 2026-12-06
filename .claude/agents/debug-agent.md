@@ -352,4 +352,4 @@ Quick reference for navigating the ~6260-line driver.
 9. **Build errors during Mode 2** should be auto-fixed (up to 3 attempts). If still failing, report errors and stop.
 10. **Deploy is optional.** Only deploy if `TARGET` parameter was provided. Otherwise report build artifacts location.
 11. **SSH cleanup is mandatory.** Always remove `DEBUG-AGENT-BEGIN/END` block from `~/.ssh/config` on completion or failure.
-12. **Do not re-apply patches.** Assume patches are already applied. Only edit the d4xx_main.c / d4xx_desc.c files (canonical + copy).
+12. **Do not re-apply patches.** Assume patches are already applied. Only edit the kernel/realsense/d4xx_*.c files (canonical + copy).

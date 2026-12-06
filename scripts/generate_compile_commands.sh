@@ -15,7 +15,7 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 DEST="$REPO/.vscode/compile_commands.json"
-D4XX_UNITS="d4xx_main d4xx_desc"
+D4XX_UNITS="d4xx_main d4xx_desc d4xx_serdes_direct d4xx_tegra"
 
 # ── locate the .d4xx_main.o.cmd file ─────────────────────────────────────────
 CMD_FILE="${1:-}"
