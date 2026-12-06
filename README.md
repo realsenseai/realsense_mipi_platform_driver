@@ -27,6 +27,7 @@ The system shall include:
 - NVIDIA® Jetson AGX Orin™ board setup - AGX Orin™ [JetPack 7.x](./README_JP7.md) setup guide
 - NVIDIA® Jetson AGX Orin™ board setup - AGX Orin™ [JetPack 6.0](./README_JP6.0.md) setup guide
 - NVIDIA® Jetson AGX Xavier™ board setup - AGX Xavier™ [JetPack 5.x.2](./README_JP5.md) setup guide
+- Intel® IPU platform setup - [Intel](./README_Intel.md) build and deploy guide (in development)
 - Build Tools manual page [Build Manual page](./README_tools.md)
 - Driver API manual page [Driver API page](./README_driver.md)
 
@@ -42,6 +43,10 @@ Please follow the [instruction](https://docs.nvidia.com/sdk-manager/install-with
 - [JetPack 6.2](./README_JP6.2.md#build-environment-prerequisites)
 - [JetPack 6.0](./README_JP6.0.md#build-environment-prerequisites)
 - [JetPack 5.x.2](./README_JP5.md#build-kernel-dtb-and-d457-driver)
+
+# Intel® IPU build
+
+- [Intel](./README_Intel.md#build-environment-prerequisites)
 
 ### Verify driver after installation
 - Driver API manual page [Driver API page](./README_driver.md)
