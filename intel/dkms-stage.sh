@@ -15,7 +15,7 @@ DEST="${1:-/usr/src/realsense-d4xx-$VERSION}"
 
 rm -rf "$DEST"
 mkdir -p "$DEST"
-cp "$RS"/d4xx_main.c "$RS"/d4xx_desc.c "$RS"/d4xx_tegra.c \
+cp "$RS"/d4xx_main.c "$RS"/d4xx_desc.c "$RS"/d4xx_ipu.c \
    "$RS"/d4xx.h "$RS"/d4xx_desc.h "$DEST/"
 cp "$REPO/intel/Kbuild" "$DEST/"
 cp -r "$REPO/intel/compat-include" "$DEST/"

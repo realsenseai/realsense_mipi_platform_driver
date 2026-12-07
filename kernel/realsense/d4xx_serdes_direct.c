@@ -476,7 +476,9 @@ static int ds5_set_ser_esync_tunneling(struct ds5 *state, bool enable)
 			mutex_lock(&state->ds5_dev->lock);
 			if (state->ds5_dev->role_inst[DS5_MUX_PAD_DEPTH])
 				depth = state->ds5_dev->role_inst[DS5_MUX_PAD_DEPTH];
-			if (depth->mux.last_set)
+			if (depth->role == DS5_ROLE_ANY)
+				fps = depth->depth.sensor.config.framerate;
+			else if (depth->mux.last_set)
 				fps = depth->mux.last_set->config.framerate;
 			mutex_unlock(&state->ds5_dev->lock);
 		} else if (state->mux.last_set) {
@@ -1327,9 +1329,14 @@ static bool ds5_serdes_direct_d58x_pixel_mode(struct ds5 *state)
 	return state->link->dser_ops == &max96712_interface;
 }
 
-static u16 ds5_serdes_direct_stream_vc(struct ds5 *state)
+/* DT's vc-id on a node pinned to one stream; one serving every stream counts
+ * up from it in stream order.
+ */
+static u16 ds5_serdes_direct_stream_vc(struct ds5 *state, enum ds5_mux_pad role)
 {
-	return state->link->g_ctx.dst_vc;
+	if (state->role != DS5_ROLE_ANY)
+		return state->link->g_ctx.dst_vc;
+	return state->link->g_ctx.dst_vc + role - DS5_MUX_PAD_DEPTH;
 }
 
 /* (Re)build this stream's deserializer pipe when its DTs or VC changed, and
@@ -1346,7 +1353,7 @@ static int ds5_serdes_direct_stream_config(struct ds5 *state,
 	u16 vc_id;
 	int ret;
 
-	vc_id = state->link->g_ctx.dst_vc;
+	vc_id = ds5_serdes_direct_stream_vc(state, role);
 	/* vc_id is the deserializer-side VC, from DT and used by the VI graph.
 	 * The serializer and the camera's own registers speak the serializer VC,
 	 * which only the deserializer's remap table can resolve. */

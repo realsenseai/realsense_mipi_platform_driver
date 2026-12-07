@@ -553,6 +553,7 @@ static int ds5_desc_build_stream(struct ds5 *state, struct ds5_desc *desc,
 				 const struct rs_desc_stream *st)
 {
 	const struct rs_desc_toc *ftoc = tabs[RS_DESC_T_FORMAT];
+	struct rs_desc_format z16 = { 0 };
 	struct ds5_desc_stream *out;
 	unsigned int first = st->fmt_first;
 	unsigned int count = st->fmt_count;
@@ -572,7 +573,8 @@ static int ds5_desc_build_stream(struct ds5 *state, struct ds5_desc *desc,
 			 out->formats ? " (duplicate stream)" : "");
 		return -EINVAL;
 	}
-	out->formats = kcalloc(count, sizeof(*out->formats), GFP_KERNEL);
+	out->formats = kcalloc(count + DS5_DEPTH_FIXED, sizeof(*out->formats),
+			       GFP_KERNEL);
 	if (!out->formats)
 		return -ENOMEM;
 
@@ -616,6 +618,29 @@ static int ds5_desc_build_stream(struct ds5 *state, struct ds5_desc *desc,
 		fmt->override_data_type = ds5_desc_pixfmt_map[slot].wire_dt;
 		fmt->resolutions = res;
 		fmt->n_resolutions = rec.res_count;
+		out->n_formats++;
+		if (st->stream_id == DS5_STREAM_DEPTH && !z16.res_count &&
+		    fmt->mbus_code == MEDIA_BUS_FMT_UYVY8_1X16)
+			z16 = rec;
+	}
+	/* The published Z16 once more under MEDIA_BUS_FMT_FIXED, listed first;
+	 * each entry owns its resolution array.
+	 */
+	if (DS5_DEPTH_FIXED && z16.res_count) {
+		struct ds5_resolution *res =
+			ds5_desc_build_resolutions(state, desc, n_fps, blob,
+						   tabs[RS_DESC_T_RESOLUTION],
+						   z16.res_first, z16.res_count);
+
+		if (IS_ERR(res))
+			return PTR_ERR(res);
+		memmove(out->formats + 1, out->formats,
+			out->n_formats * sizeof(*out->formats));
+		out->formats[0].mbus_code = MEDIA_BUS_FMT_FIXED;
+		out->formats[0].data_type = z16.src_data_type;
+		out->formats[0].override_data_type = DS5_CSI2_DT_YUV422_8;
+		out->formats[0].resolutions = res;
+		out->formats[0].n_resolutions = z16.res_count;
 		out->n_formats++;
 	}
 	return out->n_formats ? 0 : -EINVAL;

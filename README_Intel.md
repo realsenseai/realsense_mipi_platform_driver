@@ -4,7 +4,7 @@
 The RealSense™ MIPI platform driver enables the user to control and stream RealSense™ 3D MIPI cameras.
 On Intel® platforms it builds as a DKMS package (`realsense-d4xx`) on top of Intel's IPU platform package (`ipu-camera-sensor`, from the [Intel MIPI CSI Camera Reference Driver](https://github.com/intel/Intel-MIPI-CSI-Camera-Reference-Driver)).
 
-> **Status:** `realsense-d4xx` builds, but does not bind to a camera yet: the IPU binding and the ACPI match are still in development. Until then, the D457 streams through the `d4xx.ko` that Intel's platform package installs. Build `realsense-d4xx`, but do not install it on a target yet (see [Install realsense-d4xx](#install-realsense-d4xx)).
+> **Status:** `realsense-d4xx` builds and carries the IPU binding (ACPI `INTC10CD`, one driver instance per camera), but has **not been run on Intel hardware yet**. To fall back to Intel's own D457 driver, install Intel's package from its repository, unpatched, and do not install `realsense-d4xx`.
 
 The system shall include:
 * Intel® platform with an IPU6EPMTL, IPU75XA or IPU8 image processing unit
@@ -53,7 +53,7 @@ cd realsense_mipi_platform_driver
 ```
 
 ## Build and install Intel's IPU platform package
-`intel/platform-stage.sh` clones Intel's package at the commit `realsense-d4xx` is built against, into `/usr/src/ipu-camera-sensor-<version>`. It provides the IPU6/IPU7 drivers, the streams-API V4L2 core, ipu-bridge, ipu-acpi, the maxim-serdes GMSL drivers and, for now, the D457 driver.
+`intel/platform-stage.sh` clones Intel's package at the commit `realsense-d4xx` is built against, into `/usr/src/ipu-camera-sensor-<version>`. It provides the IPU6/IPU7 drivers, the streams-API V4L2 core, ipu-bridge, ipu-acpi and the maxim-serdes GMSL drivers. The script applies `intel/platform-patches/` on top: Intel's own `d4xx.ko` is left out, since `realsense-d4xx` provides it, and the package keeps its `Module.symvers` for the `realsense-d4xx` build.
 ```
 sudo intel/platform-stage.sh
 sudo dkms add ipu-camera-sensor/0.1
@@ -68,14 +68,22 @@ sudo dkms remove ipu-camera-sensor/0.1 --all
 sudo rm -rf /usr/src/ipu-camera-sensor-0.1
 ```
 
-## Build realsense-d4xx
+## Build and install realsense-d4xx
+Build it after the platform package: it links against the V4L2 core that package installs, and the build stops with a message if that package has not been built for the running kernel.
 ```
 sudo intel/dkms-stage.sh
 # prints: /usr/src/realsense-d4xx-<version> (<version>)
 sudo dkms add realsense-d4xx/<version>
 sudo dkms build realsense-d4xx/<version>
+sudo dkms install realsense-d4xx/<version>
 ```
-`<version>` is the driver's `MODULE_VERSION` (e.g. `1.0.8.18`). The module is left in `/var/lib/dkms/realsense-d4xx/<version>/$(uname -r)/`.
+`<version>` is the driver's `MODULE_VERSION` (e.g. `1.0.8.18`).
+
+To remove it:
+```
+sudo dkms remove realsense-d4xx/<version> --all
+sudo rm -rf /usr/src/realsense-d4xx-<version>
+```
 
 ## Camera table (SSDT)
 Intel's D457 reference tables are in `intel/acpi/`:
@@ -111,8 +119,11 @@ sudo dmesg | grep "SSDT ACPI table found in initrd"
 The SerDes drivers and the D457 probed: `i2c_atr` is used by `max_serdes`, and `media-ctl -p` (v4l-utils 1.30 or newer) lists the deserializer, one serializer and one D457 subdev per connected link.
 ```
 lsmod | grep -E "i2c_atr|max_serdes|d4xx|intel_ipu"
+modinfo d4xx | grep -E "^(version|filename)"
+sudo dmesg | grep d4xx
 media-ctl -p
 ```
+`modinfo` must show the `realsense-d4xx` version and a path under `updates/dkms`.
 If a camera in the table is missing on the board, none of the camera subdevs are created: fix the table first.
 
 Streams are routed at runtime with Intel's `mc-setup.sh` (in `/usr/src/ipu-camera-sensor-0.1/script/acpi/`), then captured with `v4l2-ctl`, GStreamer or librealsense. Follow Intel's [D457 userspace guide](https://github.com/intel/Intel-MIPI-CSI-Camera-Reference-Driver/blob/3b718f4178/doc/d4xx/userspace-gmsl.md#advanced-pipeline-configuration---per-stream-configuration). For example:
@@ -120,14 +131,12 @@ Streams are routed at runtime with Intel's `mc-setup.sh` (in `/usr/src/ipu-camer
 v4l2-ctl -d /dev/video0 --stream-mmap --stream-count=150
 ```
 
-## Install realsense-d4xx
-Not yet. `realsense-d4xx` has no ACPI match, so it would not bind a camera, and it installs a module named `d4xx`, the same name as the one Intel's package installs. Once the IPU binding lands, this section will give the install steps and the removal of Intel's `d4xx.ko`.
-
-To remove a staged or built package:
+## Controls
+The IPU video nodes carry no camera controls. They are on the camera's four sensor subdev nodes (`D4XX depth`, `rgb`, `ir`, `imu` in `media-ctl -p`), for example:
 ```
-sudo dkms remove realsense-d4xx/<version> --all
-sudo rm -rf /usr/src/realsense-d4xx-<version>
+v4l2-ctl -d /dev/v4l-subdevN --list-ctrls
 ```
+Intel's `upstream-rs-enum.sh` names them `/dev/video-rs-{depth,color,ir,imu}-sd-N`, which librealsense uses with [PR #15636](https://github.com/IntelRealSense/librealsense/pull/15636).
 
 ### Known issues
 - Each deserializer carries at most **4 streams** in pixel mode (the D457's mode): four D457 on one MAX96724 cannot all stream depth and RGB at once.
