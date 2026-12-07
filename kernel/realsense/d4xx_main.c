@@ -18,6 +18,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <linux/acpi.h>		/* ACPI_PTR(), the INTC10CD match */
 #include <linux/bitops.h>
 #include <linux/delay.h>
 #include <linux/gpio.h>
@@ -26,6 +27,7 @@
 #include <linux/media.h>
 #include <linux/module.h>
 #include <linux/of_gpio.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
@@ -208,6 +210,11 @@
 
 #define DS5_N_CONTROLS			8
 
+/* Image streams per camera; on the mux source pad metadata streams follow. */
+#define DS5_MAX_STREAMS	4
+/* The embedded metadata line a stream carries: the D4XX metadata payload */
+#define DS5_METADATA_LINE_BYTES	68
+
 #define DFU_WAIT_RET_LEN 6
 
 /*
@@ -224,7 +231,7 @@
 #define DS5_HWMC_PFD_OPCODE	0x3b
 /*
  * RSDEV-12089: max wall-clock to wait for an HWMC command to complete. Must cover
- * a worst-case low-fps stream re-arm (ds5_mux_s_stream, bounded by
+ * a worst-case low-fps stream re-arm (ds5_stream_set, bounded by
  * DS5_START_MAX_TIME) that monopolises the shared I2C bus while an HWMC is in
  * flight; a shorter budget makes the HWMC falsely time out (-110 to the host).
  */
@@ -390,22 +397,6 @@ enum {
 	DS5_AWG,
 };
 
-/* Without a link backend every instance belongs to one camera. */
-static struct ds5_dev ds5_solo;
-static bool ds5_solo_inited;
-static DEFINE_MUTEX(ds5_solo_lock);
-
-static void ds5_solo_init_once(void)
-{
-	mutex_lock(&ds5_solo_lock);
-	if (!ds5_solo_inited) {
-		mutex_init(&ds5_solo.lock);
-		mutex_init(&ds5_solo.hwmc_lock);
-		ds5_solo_inited = true;
-	}
-	mutex_unlock(&ds5_solo_lock);
-}
-
 static inline atomic_t *ds5_get_reset_gen(struct ds5 *state)
 {
 	return &state->ds5_dev->reset_gen;
@@ -433,6 +424,17 @@ static inline bool ds5_is_d58x(struct ds5 *state)
 static inline bool ds5_serves(const struct ds5 *state, enum ds5_mux_pad role)
 {
 	return state->role == role || state->role == DS5_ROLE_ANY;
+}
+
+/* Whether a stream carries embedded metadata: DT's embedded_metadata_height on
+ * a node pinned to it; on one serving every stream, all but the IMU's, as
+ * every shipped node has it.
+ */
+static inline bool ds5_metadata(const struct ds5 *state, enum ds5_mux_pad role)
+{
+	if (state->role != DS5_ROLE_ANY)
+		return state->metadata_enabled;
+	return role != DS5_MUX_PAD_IMU;
 }
 
 static inline struct ds5_sensor *ds5_role_sensor(struct ds5 *state,
@@ -497,6 +499,16 @@ struct i2c_adapter *ds5_get_i2c_root_adapter(struct ds5 *state)
 
 /* A link op, or NULL when the instance has no backend or the backend lacks it. */
 #define ds5_link_op(state, op) ((state)->link_ops ? (state)->link_ops->op : NULL)
+
+/* The deserializer-side virtual channel of a stream: the link backend's, else
+ * the camera's own, one per role.
+ */
+static u16 ds5_vc_id(struct ds5 *state, enum ds5_mux_pad role)
+{
+	if (ds5_link_op(state, stream_vc))
+		return state->link_ops->stream_vc(state, role);
+	return role - DS5_MUX_PAD_DEPTH;
+}
 
 static int ds5_link_release_pipe(struct ds5 *state, struct ds5_sensor *sensor,
 				 bool reset_oneshot)
@@ -1505,7 +1517,21 @@ static const struct ds5_resolution ds5_size_imu_extended_d58x_pixel_mode[] = {
 	},
 };
 
+/* The Z16 entry once more under MEDIA_BUS_FMT_FIXED, first so it is the default. */
+#if DS5_DEPTH_FIXED
+#define DS5_DEPTH_FIXED_FORMAT(sizes) {				\
+	.data_type = DS5_FW_DT_Z16,				\
+	.override_data_type = DS5_CSI2_DT_YUV422_8,		\
+	.mbus_code = MEDIA_BUS_FMT_FIXED,			\
+	.n_resolutions = ARRAY_SIZE(sizes),			\
+	.resolutions = sizes,					\
+},
+#else
+#define DS5_DEPTH_FIXED_FORMAT(sizes)
+#endif
+
 static const struct ds5_format ds5_depth_formats_d40x[] = {
+	DS5_DEPTH_FIXED_FORMAT(d40x_depth_sizes)
 	{
 		.data_type = DS5_FW_DT_Z16,		/* Z16 */
 		.override_data_type = DS5_CSI2_DT_YUV422_8,
@@ -1526,6 +1552,7 @@ static const struct ds5_format ds5_depth_formats_d40x[] = {
 };
 
 static const struct ds5_format ds5_depth_formats_d41x[] = {
+	DS5_DEPTH_FIXED_FORMAT(d41x_depth_sizes)
 	{
 		.data_type = DS5_FW_DT_Z16,		/* Z16 */
 		.override_data_type = DS5_CSI2_DT_YUV422_8,
@@ -1546,6 +1573,7 @@ static const struct ds5_format ds5_depth_formats_d41x[] = {
 };
 
 static const struct ds5_format ds5_depth_formats_d43x[] = {
+	DS5_DEPTH_FIXED_FORMAT(d43x_depth_sizes)
 	{
 		.data_type = DS5_FW_DT_Z16,		/* Z16 */
 		.override_data_type = DS5_CSI2_DT_YUV422_8,
@@ -1730,6 +1758,7 @@ static const struct ds5_resolution d58x_rgb_sizes[] = {
 };
 
 static const struct ds5_format ds5_depth_formats_d58x[] = {
+	DS5_DEPTH_FIXED_FORMAT(d58x_depth_sizes)
 	{
 		.data_type = DS5_FW_DT_Z16,		/* Z16 */
 		.override_data_type = DS5_CSI2_DT_YUV422_8,
@@ -1891,7 +1920,7 @@ void ds5_apply_builtin_tables(struct ds5 *state, u16 dev_type)
 			 __func__, dev_type);
 		sensor->formats = ds5_depth_formats_d43x;
 	}
-	sensor->n_formats = 1;
+	sensor->n_formats = 1 + DS5_DEPTH_FIXED;
 	sensor->mux_pad = DS5_MUX_PAD_DEPTH;
 
 	sensor = &state->ir.sensor;
@@ -2350,6 +2379,26 @@ static void ds5_invalidate_sensor(struct ds5 *state, struct ds5_sensor *sensor)
 	sensor->pipe_vc_id = 0xFFFF;
 }
 
+/* A reset stales every stream of the camera. An instance pinned to one drops
+ * its own; one serving every stream has no sibling to drop the others.
+ */
+static void ds5_invalidate_stale(struct ds5 *state, struct ds5_sensor *sensor)
+{
+	enum ds5_mux_pad role;
+
+	if (state->role != DS5_ROLE_ANY) {
+		ds5_invalidate_sensor(state, sensor);
+		sensor->streaming = false;
+		return;
+	}
+
+	for (role = DS5_MUX_PAD_DEPTH; role < DS5_MUX_PAD_COUNT; role++) {
+		sensor = ds5_role_sensor(state, role);
+		ds5_invalidate_sensor(state, sensor);
+		sensor->streaming = false;
+	}
+}
+
 static u8 ds5_wire_data_type(const struct ds5_format *format)
 {
 	return format->override_data_type ? format->override_data_type :
@@ -2407,7 +2456,7 @@ static int ds5_configure(struct ds5 *state, enum ds5_mux_pad role,
 		return -EINVAL;
 	}
 
-	md_fmt = (state->metadata_enabled) ? DS5_CSI2_DT_EMBED : 0x00;
+	md_fmt = ds5_metadata(state, role) ? DS5_CSI2_DT_EMBED : 0x00;
 
 	if (ds5_link_op(state, stream_config)) {
 		ret = state->link_ops->stream_config(state, sensor, role,
@@ -2416,8 +2465,7 @@ static int ds5_configure(struct ds5 *state, enum ds5_mux_pad role,
 		if (ret < 0)
 			return ret;
 	} else {
-		vc_id = (role == DS5_MUX_PAD_DEPTH) ? 0 : (role == DS5_MUX_PAD_RGB) ? 1 :
-			(role == DS5_MUX_PAD_IR) ? 2 : 3;
+		vc_id = ds5_vc_id(state, role);
 		md_vc = vc_id;
 	}
 
@@ -2541,11 +2589,11 @@ static int ds5_sensor_s_stream(struct v4l2_subdev *sd, int on)
 	return 0;
 }
 
-static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on);
+static int ds5_stream_set(struct ds5 *state, struct ds5_sensor *sensor, int on);
 
-static int ds5_mux_s_stream_guarded(struct v4l2_subdev *sd, int on)
+static int ds5_stream_set_guarded(struct ds5 *state, struct ds5_sensor *sensor,
+				  int on)
 {
-	struct ds5 *state = v4l2_get_subdevdata(sd);
 	int ret;
 
 	ds5_dfu_read_lock(&ds5_maintenance_sem);
@@ -2553,10 +2601,8 @@ static int ds5_mux_s_stream_guarded(struct v4l2_subdev *sd, int on)
 	ret = ds5_check_i2c_access(state, false);
 	ds5_dfu_read_unlock(&ds5_io_sem);
 	if (!ret) {
-		ret = ds5_mux_s_stream(sd, on);
+		ret = ds5_stream_set(state, sensor, on);
 	} else if (!on) {
-		struct ds5_sensor *sensor = state->mux.last_set;
-
 		/* mux_init/SerDes setup initialize sensor and ops before registration. */
 		/* VI tears down capture even when s_stream(0) returns an error.
 		 * Release its host pipe and defer serializer stop until FW is idle.
@@ -2569,6 +2615,19 @@ static int ds5_mux_s_stream_guarded(struct v4l2_subdev *sd, int on)
 	}
 	ds5_dfu_read_unlock(&ds5_maintenance_sem);
 	return ret;
+}
+
+static int ds5_mux_s_stream_guarded(struct v4l2_subdev *sd, int on)
+{
+	struct ds5 *state = v4l2_get_subdevdata(sd);
+
+	/* A node streams its role's sensor. One serving every stream is told
+	 * which through enable_streams.
+	 */
+	if (state->role == DS5_ROLE_ANY)
+		return -EINVAL;
+
+	return ds5_stream_set_guarded(state, state->mux.last_set, on);
 }
 
 static const struct v4l2_subdev_video_ops ds5_sensor_video_ops = {
@@ -3595,6 +3654,23 @@ static int ds5_wait_device_type(struct ds5 *state, u16 *dev_type)
 	return ret ? ret : -ETIMEDOUT;
 }
 
+/* A camera that kept power across a driver reload may still be streaming. An
+ * instance serving the whole camera starts from all four stopped, as Intel's does.
+ */
+static void ds5_stop_all_streams(struct ds5 *state)
+{
+	static const u16 ids[] = {
+		DS5_STREAM_DEPTH, DS5_STREAM_IR, DS5_STREAM_RGB, DS5_STREAM_IMU,
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(ids); i++) {
+		if (ds5_write(state, DS5_START_STOP_STREAM, DS5_STREAM_STOP | ids[i]))
+			dev_warn(&state->client->dev, "stream %u stop failed\n", ids[i]);
+		msleep(50);
+	}
+}
+
 static void ds5_reset_streaming_flags(struct ds5_dev *ds5_dev)
 {
 	mutex_lock(&ds5_dev->lock);
@@ -3725,7 +3801,7 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 	 *    stream stop, preserving the original reset invalidation point.
 	 *    After HW reset the device loses all configuration, so driver
 	 *    state must be brought in sync, like clearing streaming flags so that
-	 *    ds5_mux_s_stream() won't silently skip the next stream-start.
+	 *    ds5_stream_set() won't silently skip the next stream-start.
 	 *    Also clear cached device type so post-reset readiness polling
 	 *    cannot be satisfied by stale pre-reset values.
 	 *    Covers this instance AND all peer instances of the same camera.
@@ -6702,6 +6778,9 @@ static int ds5_sensor_init(struct i2c_client *c, struct ds5 *state,
 		 name, i2c_adapter_id(c->adapter), c->addr);
 
 	sd->flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
+	/* A whole-camera instance has its controls on these nodes, not a video node. */
+	if (state->role == DS5_ROLE_ANY)
+		sd->flags |= V4L2_SUBDEV_FL_HAS_EVENTS;
 
 	pad->flags = MEDIA_PAD_FL_SOURCE;
 	entity->obj_type = MEDIA_ENTITY_TYPE_V4L2_SUBDEV;
@@ -6784,6 +6863,60 @@ static struct v4l2_subdev *ds5_role_sd(struct ds5 *state)
 	return sensor ? &sensor->sd : NULL;
 }
 
+/* The stream a pad op names; kernels before the streams API have only stream 0. */
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+#define ds5_arg_stream(arg)	((arg)->stream)
+#else
+#define ds5_arg_stream(arg)	0
+#endif
+
+/*
+ * The sensor a mux pad and stream stand for. A node pinned to one stream
+ * answers for it on every pad. One serving every stream answers by pad: a
+ * sink pad is its sensor's, and the source pad carries the sensors' streams
+ * in pad order.
+ */
+static struct ds5_sensor *ds5_mux_sensor(struct ds5 *state, u32 pad, u32 stream)
+{
+	if (state->role != DS5_ROLE_ANY)
+		return ds5_role_sensor(state, state->role);
+
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+	if (pad == DS5_MUX_PAD_EXTERNAL)
+		return stream < DS5_MAX_STREAMS ?
+		       ds5_role_sensor(state, DS5_MUX_PAD_DEPTH + stream) : NULL;
+
+	return stream ? NULL : ds5_role_sensor(state, pad);
+#else
+	return NULL;
+#endif
+}
+
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+/* Whether a pad and stream of a node serving every stream are the embedded
+ * metadata of one of its sensors: stream 1 of its sink pad, routed to a
+ * source-pad stream above the sensors' own.
+ */
+static bool ds5_mux_is_metadata(struct ds5 *state, u32 pad, u32 stream)
+{
+	if (state->role != DS5_ROLE_ANY)
+		return false;
+
+	if (pad != DS5_MUX_PAD_EXTERNAL)
+		return stream == 1 && pad < DS5_MUX_PAD_COUNT &&
+		       ds5_metadata(state, pad);
+
+	return stream >= DS5_MAX_STREAMS && stream < 2 * DS5_MAX_STREAMS &&
+	       ds5_metadata(state, DS5_MUX_PAD_DEPTH + stream - DS5_MAX_STREAMS);
+}
+#endif
+
+/* A pinned node has always answered with its role's pad, whichever was asked. */
+static u32 ds5_mux_reply_pad(struct ds5 *state, u32 pad)
+{
+	return state->role != DS5_ROLE_ANY ? state->role : pad;
+}
+
 /* Every pad lists the node's own sensor; a mux without a role has none. */
 static int ds5_mux_enum_mbus_code(struct v4l2_subdev *sd,
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 10)
@@ -6795,27 +6928,25 @@ static int ds5_mux_enum_mbus_code(struct v4l2_subdev *sd,
 {
 	struct ds5 *state = v4l2_get_subdevdata(sd);
 	struct v4l2_subdev_mbus_code_enum tmp = *mce;
-	struct v4l2_subdev *remote_sd = ds5_role_sd(state);
+	struct ds5_sensor *sensor = ds5_mux_sensor(state, mce->pad,
+						   ds5_arg_stream(mce));
 	int ret;
 
 	dev_dbg(&state->client->dev, "%s(): %s \n", __func__, sd->name);
-	if (!remote_sd)
+	if (!sensor)
 		return -EINVAL;
 
 	tmp.pad = 0;
 	/* Locks internally */
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 10)
-	ret = ds5_sensor_enum_mbus_code(remote_sd, cfg, &tmp);
+	ret = ds5_sensor_enum_mbus_code(&sensor->sd, cfg, &tmp);
 #else
-	ret = ds5_sensor_enum_mbus_code(remote_sd, v4l2_state, &tmp);
+	ret = ds5_sensor_enum_mbus_code(&sensor->sd, v4l2_state, &tmp);
 #endif
 	if (!ret)
 		mce->code = tmp.code;
 
 	return ret;
-}
-static int ds5_state_to_pad(struct ds5 *state) {
-	return ds5_role_sensor(state, state->role) ? state->role : -1;
 }
 
 /* No locking needed */
@@ -6829,47 +6960,18 @@ static int ds5_mux_enum_frame_size(struct v4l2_subdev *sd,
 {
 	struct ds5 *state = v4l2_get_subdevdata(sd);
 	struct v4l2_subdev_frame_size_enum tmp = *fse;
-	struct v4l2_subdev *remote_sd;
-	u32 pad = fse->pad;
-	int ret = -1;
+	struct ds5_sensor *sensor = ds5_mux_sensor(state, fse->pad,
+						   ds5_arg_stream(fse));
+	u32 pad = ds5_mux_reply_pad(state, fse->pad);
+	int ret;
+
+	if (!sensor)
+		return -EINVAL;
 
 	tmp.pad = 0;
-	pad = ds5_state_to_pad(state);
-
-	switch (pad) {
-	case DS5_MUX_PAD_IR:
-		remote_sd = &state->ir.sensor.sd;
-		break;
-	case DS5_MUX_PAD_DEPTH:
-		remote_sd = &state->depth.sensor.sd;
-		break;
-	case DS5_MUX_PAD_RGB:
-		remote_sd = &state->rgb.sensor.sd;
-		break;
-	case DS5_MUX_PAD_IMU:
-		remote_sd = &state->imu.sensor.sd;
-		break;
-	case DS5_MUX_PAD_EXTERNAL:
-		/*
-		 * Assume, that different sensors don't support the same formats
-		 * Try the Depth sensor first, then the Motion Tracker
-		 */
-		remote_sd = &state->depth.sensor.sd;
-		ret = ds5_sensor_enum_frame_size(remote_sd, NULL, &tmp);
-		if (!ret) {
-			*fse = tmp;
-			fse->pad = pad;
-			return 0;
-		}
-
-		remote_sd = &state->ir.sensor.sd;
-		break;
-	default:
-		return -EINVAL;
-	}
 
 	/* Locks internally */
-	ret = ds5_sensor_enum_frame_size(remote_sd, NULL, &tmp);
+	ret = ds5_sensor_enum_frame_size(&sensor->sd, NULL, &tmp);
 	if (!ret) {
 		*fse = tmp;
 		fse->pad = pad;
@@ -6889,55 +6991,93 @@ static int ds5_mux_enum_frame_interval(struct v4l2_subdev *sd,
 {
 	struct ds5 *state = v4l2_get_subdevdata(sd);
 	struct v4l2_subdev_frame_interval_enum tmp = *fie;
-	struct v4l2_subdev *remote_sd;
-	u32 pad = fie->pad;
-	int ret = -1;
+	struct ds5_sensor *sensor = ds5_mux_sensor(state, fie->pad,
+						   ds5_arg_stream(fie));
+	u32 pad = ds5_mux_reply_pad(state, fie->pad);
+	int ret;
 
 	tmp.pad = 0;
 
 	dev_dbg(state->depth.sensor.sd.dev,
 			"%s(): pad %d code %x width %d height %d\n",
-			__func__, pad, tmp.code, tmp.width, tmp.height);
+			__func__, fie->pad, tmp.code, tmp.width, tmp.height);
 
-	pad = ds5_state_to_pad(state);
-
-	switch (pad) {
-	case DS5_MUX_PAD_IR:
-		remote_sd = &state->ir.sensor.sd;
-		break;
-	case DS5_MUX_PAD_DEPTH:
-		remote_sd = &state->depth.sensor.sd;
-		break;
-	case DS5_MUX_PAD_RGB:
-		remote_sd = &state->rgb.sensor.sd;
-		break;
-	case DS5_MUX_PAD_IMU:
-		remote_sd = &state->imu.sensor.sd;
-		break;
-	case DS5_MUX_PAD_EXTERNAL:
-		/* Similar to ds5_mux_enum_frame_size() above */
-		if (state->role == DS5_MUX_PAD_RGB)
-			remote_sd = &state->rgb.sensor.sd;
-		else
-			remote_sd = &state->ir.sensor.sd;
-		ret = ds5_sensor_enum_frame_interval(remote_sd, NULL, &tmp);
-		if (!ret) {
-			*fie = tmp;
-			fie->pad = pad;
-			return 0;
-		}
-
-		remote_sd = &state->ir.sensor.sd;
-		break;
-	default:
+	if (!sensor)
 		return -EINVAL;
-	}
 
 	/* Locks internally */
-	ret = ds5_sensor_enum_frame_interval(remote_sd, NULL, &tmp);
+	ret = ds5_sensor_enum_frame_interval(&sensor->sd, NULL, &tmp);
 	if (!ret) {
 		*fie = tmp;
 		fie->pad = pad;
+	}
+
+	return ret;
+}
+
+/* No locking needed */
+static int ds5_mux_get_fmt(struct v4l2_subdev *sd,
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 10)
+		struct v4l2_subdev_pad_config *cfg,
+#else
+		struct v4l2_subdev_state *v4l2_state,
+#endif
+		struct v4l2_subdev_format *fmt)
+{
+	struct ds5 *state = v4l2_get_subdevdata(sd);
+	struct v4l2_subdev_format tmp;
+	struct ds5_sensor *sensor;
+	u32 pad;
+	int ret = 0;
+
+	if (!state) return -EINVAL;
+	if (!fmt) return -EINVAL;
+
+	sensor = ds5_mux_sensor(state, fmt->pad, ds5_arg_stream(fmt));
+	pad = ds5_mux_reply_pad(state, fmt->pad);
+	tmp = *fmt;
+
+	dev_dbg(sd->dev, "%s(): %u %s %p\n", __func__, pad, ds5_get_sensor_name(state), state->mux.last_set);
+
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+	if (ds5_mux_is_metadata(state, fmt->pad, fmt->stream)) {
+		memset(&fmt->format, 0, sizeof(fmt->format));
+		fmt->format.code = MEDIA_BUS_FMT_METADATA_FIXED;
+		fmt->format.width = DS5_METADATA_LINE_BYTES;
+		fmt->format.height = 1;
+		fmt->format.field = V4L2_FIELD_NONE;
+		return 0;
+	}
+#endif
+
+	if (!sensor)
+		return -EINVAL;
+
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+	/* The sensor has one pad and keeps no try format of its own, and the
+	 * mux state holds routes, not formats: every read is the active one.
+	 */
+	if (state->role == DS5_ROLE_ANY) {
+		tmp.pad = 0;
+		tmp.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+		v4l2_state = NULL;
+	}
+#endif
+
+	dev_dbg(sd->dev, "%s(): fmt->pad:%d, sensor->mux_pad:%u size:%d-%d, code:0x%x field:%d, color:%d\n",
+		__func__, fmt->pad, pad,
+		fmt->format.width, fmt->format.height, fmt->format.code,
+		fmt->format.field, fmt->format.colorspace);
+	/* Locks internally */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 10)
+	ret = ds5_sensor_get_fmt(&sensor->sd, cfg, &tmp);
+#else
+	ret = ds5_sensor_get_fmt(&sensor->sd, v4l2_state, &tmp);
+#endif
+	if (!ret) {
+		tmp.which = fmt->which;
+		*fmt = tmp;
+		fmt->pad = pad;
 	}
 
 	return ret;
@@ -6954,118 +7094,53 @@ static int ds5_mux_set_fmt(struct v4l2_subdev *sd,
 {
 	struct ds5 *state = v4l2_get_subdevdata(sd);
 	struct v4l2_subdev_format tmp;
-	struct v4l2_subdev *remote_sd;
+	struct ds5_sensor *sensor;
 	u32 pad;
 	int ret = 0;
 
 	if (!state) return -EINVAL;
 	if (!fmt) return -EINVAL;
 
-	pad = ds5_state_to_pad(state);
+	sensor = ds5_mux_sensor(state, fmt->pad, ds5_arg_stream(fmt));
+	pad = ds5_mux_reply_pad(state, fmt->pad);
 	tmp = *fmt;
 
 	dev_dbg(sd->dev, "%s(): pad: %x %x: %ux%u\n",
 			__func__, pad, fmt->format.code,
 			fmt->format.width, fmt->format.height);
 
-	switch (pad) {
-	case DS5_MUX_PAD_IR:
-		remote_sd = &state->ir.sensor.sd;
-		break;
-	case DS5_MUX_PAD_DEPTH:
-		remote_sd = &state->depth.sensor.sd;
-		break;
-	case DS5_MUX_PAD_RGB:
-		remote_sd = &state->rgb.sensor.sd;
-		break;
-	case DS5_MUX_PAD_IMU:
-		remote_sd = &state->imu.sensor.sd;
-		break;
-	case DS5_MUX_PAD_EXTERNAL:
-		if (state->role == DS5_MUX_PAD_RGB)
-			remote_sd = &state->rgb.sensor.sd;
-		else
-			remote_sd = &state->mux.last_set->sd;
-		break;
-	default:
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+	/* A stream's format is set where it enters, on its sensor's sink pad;
+	 * the source pad, a metadata stream and a try request only report
+	 * what is set.
+	 */
+	if (state->role == DS5_ROLE_ANY &&
+	    (!sensor || fmt->pad == DS5_MUX_PAD_EXTERNAL ||
+	     fmt->which == V4L2_SUBDEV_FORMAT_TRY))
+		return ds5_mux_get_fmt(sd, v4l2_state, fmt);
+#endif
+
+	if (!sensor)
 		return -EINVAL;
-	}
+
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+	/* The format lives in the sensor; the mux state holds routes only */
+	if (state->role == DS5_ROLE_ANY)
+		v4l2_state = NULL;
+#endif
 
 	tmp.pad = 0;
 
 	/* Locks internally */
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 10)
-	ret = ds5_sensor_set_fmt(remote_sd, cfg, &tmp);
+	ret = ds5_sensor_set_fmt(&sensor->sd, cfg, &tmp);
 #else
-	ret = ds5_sensor_set_fmt(remote_sd, v4l2_state, &tmp);
+	ret = ds5_sensor_set_fmt(&sensor->sd, v4l2_state, &tmp);
 #endif
 	if (!ret) {
 		*fmt = tmp;
 		fmt->pad = pad;
 	}
-	return ret;
-}
-
-/* No locking needed */
-static int ds5_mux_get_fmt(struct v4l2_subdev *sd,
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 10)
-		struct v4l2_subdev_pad_config *cfg,
-#else
-		struct v4l2_subdev_state *v4l2_state,
-#endif
-		struct v4l2_subdev_format *fmt)
-{
-	struct ds5 *state = v4l2_get_subdevdata(sd);
-	struct v4l2_subdev_format tmp;
-	struct v4l2_subdev *remote_sd;
-	u32 pad;
-	int ret = 0;
-	struct ds5_sensor *sensor;
-
-	if (!state) return -EINVAL;
-	if (!fmt) return -EINVAL;
-
-	sensor = state->mux.last_set;
-	tmp = *fmt;
-	pad = ds5_state_to_pad(state);
-
-	dev_dbg(sd->dev, "%s(): %u %s %p\n", __func__, pad, ds5_get_sensor_name(state), state->mux.last_set);
-
-	switch (pad) {
-	case DS5_MUX_PAD_IR:
-		remote_sd = &state->ir.sensor.sd;
-		break;
-	case DS5_MUX_PAD_DEPTH:
-		remote_sd = &state->depth.sensor.sd;
-		break;
-	case DS5_MUX_PAD_EXTERNAL:
-		remote_sd = &state->mux.last_set->sd;
-		break;
-	case DS5_MUX_PAD_RGB:
-		remote_sd = &state->rgb.sensor.sd;
-		break;
-	case DS5_MUX_PAD_IMU:
-		remote_sd = &state->imu.sensor.sd;
-		break;
-	default:
-		return -EINVAL;
-	}
-
-	dev_dbg(sd->dev, "%s(): fmt->pad:%d, sensor->mux_pad:%u size:%d-%d, code:0x%x field:%d, color:%d\n",
-		__func__, fmt->pad, pad,
-		fmt->format.width, fmt->format.height, fmt->format.code,
-		fmt->format.field, fmt->format.colorspace);
-	/* Locks internally */
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 10)
-	ret = ds5_sensor_get_fmt(remote_sd, cfg, &tmp);
-#else
-	ret = ds5_sensor_get_fmt(remote_sd, v4l2_state, &tmp);
-#endif
-	if (!ret) {
-		*fmt = tmp;
-		fmt->pad = pad;
-	}
-
 	return ret;
 }
 
@@ -7083,6 +7158,12 @@ static int ds5_mux_g_frame_interval(struct v4l2_subdev *sd,
 		return -EINVAL;
 
 	sensor = ds5_state->mux.last_set;
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+	if (ds5_state->role == DS5_ROLE_ANY)
+		sensor = ds5_mux_sensor(ds5_state, fi->pad, fi->stream);
+	if (!sensor)
+		return -EINVAL;
+#endif
 
 	fi->interval.numerator = 1;
 	fi->interval.denominator = sensor->config.framerate;
@@ -7121,6 +7202,12 @@ static int ds5_mux_s_frame_interval(struct v4l2_subdev *sd,
 		return -EINVAL;
 
 	sensor = ds5_state->mux.last_set;
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+	if (ds5_state->role == DS5_ROLE_ANY)
+		sensor = ds5_mux_sensor(ds5_state, fi->pad, fi->stream);
+	if (!sensor)
+		return -EINVAL;
+#endif
 
 	framerate = fi->interval.denominator / fi->interval.numerator;
 	framerate = __ds5_probe_framerate(sensor->config.resolution, framerate);
@@ -7177,8 +7264,7 @@ static int ds5_stream_set(struct ds5 *state, struct ds5_sensor *sensor, int on)
 	 * guard so a reset-killed stream is not mistaken for "already off".
 	 */
 	if (state->reset_ref_ds5 != cur_ds5) {
-		ds5_invalidate_sensor(state, sensor);
-		sensor->streaming = false;
+		ds5_invalidate_stale(state, sensor);
 		reset_invalidated = true;
 		state->reset_ref_ds5 = cur_ds5;
 	}
@@ -7216,8 +7302,7 @@ static int ds5_stream_set(struct ds5 *state, struct ds5_sensor *sensor, int on)
 	 */
 	fw_stop_pending = !reset_invalidated && !sensor->streaming && *streaming_flag;
 
-	if (ds5_link_op(state, stream_vc))
-		vc_id = state->link_ops->stream_vc(state);
+	vc_id = ds5_vc_id(state, role);
 	/* A duplicate stop does not confirm FW idle; do not reset the link. */
 	if (sensor->streaming == on && !fw_stop_pending)
 		return on ? 0 : ds5_link_stream_stop(state, sensor, vc_id, false);
@@ -7456,22 +7541,138 @@ restore_streaming:
 	return ret;
 }
 
-static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on)
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+/* Streams above the sensors' own are the embedded metadata of the first
+ * three, which the camera sends with the image: nothing to start or stop.
+ */
+static int ds5_mux_set_streams(struct v4l2_subdev *sd, u32 pad,
+			       u64 streams_mask, int on)
 {
 	struct ds5 *state = v4l2_get_subdevdata(sd);
+	struct ds5_sensor *sensor;
+	unsigned int stream;
+	int ret = 0, err;
 
-	/* A node streams its role's sensor; one serving every stream has to
-	 * be told which.
-	 */
-	if (state->role == DS5_ROLE_ANY)
-		return -EINVAL;
-	return ds5_stream_set(state, state->mux.last_set, on);
+	for (stream = 0; stream < DS5_MAX_STREAMS; stream++) {
+		if (!(streams_mask & BIT_ULL(stream)))
+			continue;
+
+		sensor = ds5_mux_sensor(state, pad, stream);
+		err = sensor ? ds5_stream_set_guarded(state, sensor, on) : -EINVAL;
+		if (!err)
+			continue;
+
+		/* A stop goes on past a failure; a start leaves nothing started */
+		if (!on) {
+			ret = ret ? ret : err;
+			continue;
+		}
+
+		while (stream--) {
+			if (streams_mask & BIT_ULL(stream))
+				ds5_stream_set_guarded(state,
+						       ds5_mux_sensor(state, pad, stream), 0);
+		}
+
+		return err;
+	}
+
+	return ret;
 }
+
+static int ds5_mux_enable_streams(struct v4l2_subdev *sd,
+				  struct v4l2_subdev_state *v4l2_state,
+				  u32 pad, u64 streams_mask)
+{
+	return ds5_mux_set_streams(sd, pad, streams_mask, 1);
+}
+
+static int ds5_mux_disable_streams(struct v4l2_subdev *sd,
+				   struct v4l2_subdev_state *v4l2_state,
+				   u32 pad, u64 streams_mask)
+{
+	return ds5_mux_set_streams(sd, pad, streams_mask, 0);
+}
+
+/* Sink pad k stream 0 is sensor k's image and stream 1 its metadata; on the
+ * source pad they are streams k - 1 and DS5_MAX_STREAMS + k - 1.
+ */
+static int ds5_mux_init_state(struct v4l2_subdev *sd,
+			      struct v4l2_subdev_state *v4l2_state)
+{
+	struct ds5 *state = v4l2_get_subdevdata(sd);
+	struct v4l2_subdev_route routes[2 * DS5_MAX_STREAMS] = { };
+	struct v4l2_subdev_krouting routing = { .routes = routes };
+	enum ds5_mux_pad role;
+
+	if (!(sd->flags & V4L2_SUBDEV_FL_STREAMS))
+		return 0;
+
+	for (role = DS5_MUX_PAD_DEPTH; role < DS5_MUX_PAD_COUNT; role++) {
+		unsigned int stream = role - DS5_MUX_PAD_DEPTH;
+		struct v4l2_subdev_route *route = &routes[routing.num_routes++];
+
+		route->sink_pad = role;
+		route->source_pad = DS5_MUX_PAD_EXTERNAL;
+		route->source_stream = stream;
+		route->flags = V4L2_SUBDEV_ROUTE_FL_ACTIVE;
+
+		if (!ds5_metadata(state, role))
+			continue;
+
+		route = &routes[routing.num_routes++];
+		route->sink_pad = role;
+		route->sink_stream = 1;
+		route->source_pad = DS5_MUX_PAD_EXTERNAL;
+		route->source_stream = DS5_MAX_STREAMS + stream;
+		route->flags = V4L2_SUBDEV_ROUTE_FL_ACTIVE;
+	}
+
+	return v4l2_subdev_set_routing(sd, v4l2_state, &routing);
+}
+#endif
 
 static int ds5_mux_get_frame_desc(struct v4l2_subdev *sd,
 	unsigned int pad, struct v4l2_mbus_frame_desc *desc)
 {
 	unsigned int i;
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+	struct ds5 *state = v4l2_get_subdevdata(sd);
+	enum ds5_mux_pad role;
+
+	/* One CSI-2 entry per stream, so the receiver can demultiplex them */
+	if (state->role == DS5_ROLE_ANY) {
+		desc->type = V4L2_MBUS_FRAME_DESC_TYPE_CSI2;
+
+		mutex_lock(&state->lock);
+		for (role = DS5_MUX_PAD_DEPTH; role < DS5_MUX_PAD_COUNT; role++) {
+			struct ds5_sensor *sensor = ds5_role_sensor(state, role);
+			unsigned int stream = role - DS5_MUX_PAD_DEPTH;
+			struct v4l2_mbus_frame_desc_entry *entry;
+
+			if (!sensor->config.format)
+				continue;
+
+			entry = &desc->entry[desc->num_entries++];
+			entry->stream = stream;
+			entry->pixelcode = sensor->config.format->mbus_code;
+			entry->bus.csi2.vc = ds5_vc_id(state, role);
+			entry->bus.csi2.dt = ds5_wire_data_type(sensor->config.format);
+
+			if (!ds5_metadata(state, role))
+				continue;
+
+			entry = &desc->entry[desc->num_entries++];
+			entry->stream = DS5_MAX_STREAMS + stream;
+			entry->pixelcode = MEDIA_BUS_FMT_METADATA_FIXED;
+			entry->bus.csi2.vc = ds5_vc_id(state, role);
+			entry->bus.csi2.dt = DS5_CSI2_DT_EMBED;
+		}
+		mutex_unlock(&state->lock);
+
+		return 0;
+	}
+#endif
 
 	desc->num_entries = V4L2_FRAME_DESC_ENTRY_MAX;
 
@@ -7498,6 +7699,10 @@ static const struct v4l2_subdev_pad_ops ds5_mux_pad_ops = {
 	.get_fmt		= ds5_mux_get_fmt,
 	.set_fmt		= ds5_mux_set_fmt,
 	.get_frame_desc		= ds5_mux_get_frame_desc,
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+	.enable_streams		= ds5_mux_enable_streams,
+	.disable_streams	= ds5_mux_disable_streams,
+#endif
 };
 
 /* Scalars __v4l2_ctrl_modify_range() handles safely: it compares and resets
@@ -7777,9 +7982,9 @@ static void ds5_ctrl_sync_to_builtin(struct ds5 *state,
 
 static DEFINE_MUTEX(ds5_ctrl_refresh_lock);
 
-/* Re-sync controls after descriptor/SKU reload under the VI's video_lock,
- * which excludes unregister. Handler locks are acquired inside the refresh;
- * the reload marks the channel after publishing its module-lifetime records.
+/* Re-sync controls after a descriptor/SKU reload. The capture binding calls
+ * it with no handler lock held and unregister excluded: under the VI's
+ * video_lock on Tegra, from a work item cancelled at teardown on IPU.
  */
 
 void ds5_ctrl_refresh(struct ds5 *state)
@@ -7906,6 +8111,9 @@ static const struct v4l2_subdev_internal_ops ds5_mux_internal_ops = {
 	.close = ds5_mux_close,
 	.registered = ds5_mux_registered,
 	.unregistered = ds5_mux_unregistered,
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+	.init_state = ds5_mux_init_state,
+#endif
 };
 
 static int ds5_mux_register(struct i2c_client *c, struct ds5 *state)
@@ -7940,15 +8148,15 @@ static int ds5_hw_init(struct i2c_client *c, struct ds5 *state)
 	 * capabilities so the camera and serializer cannot silently drift.
 	 */
 	lane_rate = is_d58x ? MIPI_LANE_RATE_HKR : MIPI_LANE_RATE_DS5;
-	if (sd->dev->of_node &&
-	    of_find_property(sd->dev->of_node, "mipi-lane-rate-mbps", NULL)) {
+	/* DT or ACPI _DSD: a firmware-node property either way. */
+	if (device_property_present(sd->dev, "mipi-lane-rate-mbps")) {
 		if (ret) {
 			dev_err(sd->dev,
 				"cannot validate DT MIPI lane rate: FW caps unavailable\n");
 			return ret;
 		}
-		ret = of_property_read_u32(sd->dev->of_node,
-					   "mipi-lane-rate-mbps", &dt_lane_rate);
+		ret = device_property_read_u32(sd->dev, "mipi-lane-rate-mbps",
+					       &dt_lane_rate);
 		if (ret) {
 			dev_err(sd->dev, "invalid mipi-lane-rate-mbps property\n");
 			return ret;
@@ -8007,6 +8215,11 @@ static int ds5_mux_init(struct i2c_client *c, struct ds5 *state)
 	sd->flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
 	entity->obj_type = MEDIA_ENTITY_TYPE_V4L2_SUBDEV;
 	entity->function = MEDIA_ENT_F_CAM_SENSOR;
+	/* Serving a whole camera it is the bridge its four sensors feed. */
+	if (state->role == DS5_ROLE_ANY) {
+		sd->flags |= V4L2_SUBDEV_FL_HAS_EVENTS;
+		entity->function = MEDIA_ENT_F_VID_IF_BRIDGE;
+	}
 
 	pads[0].flags = MEDIA_PAD_FL_SOURCE;
 	for (i = 1, pad = pads + 1; i < ARRAY_SIZE(state->mux.pads); i++, pad++)
@@ -8016,6 +8229,16 @@ static int ds5_mux_init(struct i2c_client *c, struct ds5 *state)
 	if (ret < 0)
 		return ret;
 
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+	/* One instance carries every stream, each a route to the source pad */
+	if (state->role == DS5_ROLE_ANY) {
+		sd->flags |= V4L2_SUBDEV_FL_STREAMS;
+		ret = v4l2_subdev_init_finalize(sd);
+		if (ret < 0)
+			goto e_entity;
+	}
+#endif
+
 	/*set for mux*/
 	ret = ds5_ctrl_init(state, MUX_SID);
 	if (ret < 0)
@@ -8024,19 +8247,19 @@ static int ds5_mux_init(struct i2c_client *c, struct ds5 *state)
 	/*set for depth*/
 	ret = ds5_ctrl_init(state, DEPTH_SID);
 	if (ret < 0)
-		return ret;
+		goto e_entity;
 	/*set for rgb*/
 	ret = ds5_ctrl_init(state, RGB_SID);
 	if (ret < 0)
-		return ret;
+		goto e_entity;
 	/*set for y8*/
 	ret = ds5_ctrl_init(state, IR_SID);
 	if (ret < 0)
-		return ret;
+		goto e_entity;
 	/*set for imu*/
 	ret = ds5_ctrl_init(state, IMU_SID);
 	if (ret < 0)
-		return ret;
+		goto e_entity;
 
 	ds5_set_state_last_set(state);
 
@@ -8049,6 +8272,9 @@ static int ds5_mux_init(struct i2c_client *c, struct ds5 *state)
 e_ctrl:
 	v4l2_ctrl_handler_free(sd->ctrl_handler);
 e_entity:
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+	v4l2_subdev_cleanup(sd);
+#endif
 	media_entity_cleanup(entity);
 
 	return ret;
@@ -8173,6 +8399,9 @@ static void ds5_mux_remove(struct ds5 *state)
 	ds5_cap_mux_cleanup(state);
 	v4l2_async_unregister_subdev(state->mux.sd);
 	v4l2_ctrl_handler_free(state->mux.sd->ctrl_handler);
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+	v4l2_subdev_cleanup(state->mux.sd);
+#endif
 	media_entity_cleanup(&state->mux.sd->entity);
 }
 
@@ -9069,14 +9298,19 @@ static int ds5_probe(struct i2c_client *c
 		if (ret < 0)
 			goto e_regulator;
 	} else {
-		ds5_solo_init_once();
-		mutex_lock(&ds5_solo.lock);
-		if (NULL == ds5_solo.ds5_primary) {
-			ds5_init_ds5_dev(state, &ds5_solo);
-			dev_dbg(&c->dev, "%s(): set primary ds5 instance\n", __func__);
+		/* No backend groups instances into cameras: each one is its own,
+		 * as on Intel, where one instance serves a camera.
+		 */
+		struct ds5_dev *ds5_dev = devm_kzalloc(&c->dev, sizeof(*ds5_dev),
+						       GFP_KERNEL);
+
+		if (!ds5_dev) {
+			ret = -ENOMEM;
+			goto e_regulator;
 		}
-		state->ds5_dev = &ds5_solo;
-		mutex_unlock(&ds5_solo.lock);
+		mutex_init(&ds5_dev->lock);
+		mutex_init(&ds5_dev->hwmc_lock);
+		ds5_init_ds5_dev(state, ds5_dev);
 	}
 	state->reset_ref_ds5 = atomic_read(ds5_get_reset_gen(state));
 
@@ -9175,6 +9409,8 @@ static int ds5_probe(struct i2c_client *c
 				(state->fw_version >> 8) & 0xff, state->fw_version & 0xff,
 				(state->fw_build >> 8) & 0xff, state->fw_build & 0xff);
 
+		if (state->role == DS5_ROLE_ANY)
+			ds5_stop_all_streams(state);
 		ret = ds5_v4l_init(c, state);
 	}
 	if (ret < 0)
@@ -9184,11 +9420,12 @@ static int ds5_probe(struct i2c_client *c
 	 * reload can reach its VI channel. Done last, after every failure path.
 	 */
 	if (state->ds5_dev) {
-		int role_pad = ds5_state_to_pad(state);
+		enum ds5_mux_pad role;
 
 		mutex_lock(&state->ds5_dev->lock);
-		if (role_pad >= DS5_MUX_PAD_DEPTH && role_pad < DS5_MUX_PAD_COUNT)
-			state->ds5_dev->role_inst[role_pad] = state;
+		for (role = DS5_MUX_PAD_DEPTH; role < DS5_MUX_PAD_COUNT; role++)
+			if (ds5_serves(state, role))
+				state->ds5_dev->role_inst[role] = state;
 		/* Siblings may use the primary only after its entire probe succeeds. */
 		if (ds5_link_op(state, is_primary) &&
 		    state->link_ops->is_primary(state) &&
@@ -9236,14 +9473,13 @@ static void ds5_remove(struct i2c_client *c)
 
 	/* Drop this instance from the reload registry before it is freed. */
 	if (state->ds5_dev) {
-		int pad = ds5_state_to_pad(state);
+		enum ds5_mux_pad role;
 
-		if (pad >= DS5_MUX_PAD_DEPTH && pad < DS5_MUX_PAD_COUNT) {
-			mutex_lock(&state->ds5_dev->lock);
-			if (state->ds5_dev->role_inst[pad] == state)
-				state->ds5_dev->role_inst[pad] = NULL;
-			mutex_unlock(&state->ds5_dev->lock);
-		}
+		mutex_lock(&state->ds5_dev->lock);
+		for (role = DS5_MUX_PAD_DEPTH; role < DS5_MUX_PAD_COUNT; role++)
+			if (state->ds5_dev->role_inst[role] == state)
+				state->ds5_dev->role_inst[role] = NULL;
+		mutex_unlock(&state->ds5_dev->lock);
 	}
 
 	if (state->link_ops)
@@ -9285,10 +9521,20 @@ static const struct of_device_id d4xx_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, d4xx_of_match);
 
+#ifdef CONFIG_ACPI
+/* The D4xx camera node of Intel's IPU camera tables. */
+static const struct acpi_device_id d4xx_acpi_match[] = {
+	{ "INTC10CD" },
+	{ },
+};
+MODULE_DEVICE_TABLE(acpi, d4xx_acpi_match);
+#endif
+
 static struct i2c_driver ds5_i2c_driver = {
 	.driver = {
 		.owner = THIS_MODULE,
 		.of_match_table = of_match_ptr(d4xx_of_match),
+		.acpi_match_table = ACPI_PTR(d4xx_acpi_match),
 		.name = DS5_DRIVER_NAME
 	},
 	.probe		= ds5_probe,

@@ -72,6 +72,8 @@ jobs:
         cp -a "$dest/." "/var/lib/dkms/ipu-camera-sensor/$version/build/"
         dkms build "ipu-camera-sensor/$version" -k "$KVER" ||
           { cat "/var/lib/dkms/ipu-camera-sensor/$version/build/make.log"; exit 1; }
+        # realsense-d4xx BUILD_DEPENDS on it; newer DKMS requires it installed, as README_Intel.md does.
+        dkms install "ipu-camera-sensor/$version" -k "$KVER" --force
     - name: build realsense-d4xx
       shell: bash
       run: |

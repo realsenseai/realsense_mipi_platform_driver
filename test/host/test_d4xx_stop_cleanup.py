@@ -24,8 +24,10 @@ link_op = s[s.index("#define ds5_link_op("):]
 link_op = link_op[: link_op.index("\n") + 1]
 f = (
     func(h, "static inline enum ds5_mux_pad ds5_role(")
+    + func(s, "static inline bool ds5_metadata(")
     + func(s, "static u8 ds5_wire_data_type(")
     + link_op
+    + func(s, "static u16 ds5_vc_id(")
     + func(s, "static int ds5_link_release_pipe(")
     + func(s, "static int ds5_link_stream_stop(")
     + func(s, "static void ds5_link_retrigger(")
@@ -37,11 +39,13 @@ f = (
     + func(b, "static int ds5_serdes_direct_stream_config(")
     + func(b, "static void ds5_serdes_direct_stream_abort(")
     + func(b, "static void ds5_serdes_direct_retrigger(")
+    + func(s, "static inline struct ds5_sensor *ds5_role_sensor(")
+    + func(s, "static void ds5_invalidate_stale(")
     + func(s, "static int ds5_configure(").replace(
         "static int ds5_configure(", "static int ds5_configure_production(", 1
     )
-    + s[s.index("static int ds5_stream_set(") : s.index("static int ds5_mux_get_frame_desc(")]
-    + s[s.index("static int ds5_mux_s_stream_guarded(") : s.index("static const struct v4l2_subdev_video_ops ds5_sensor_video_ops")]
+    + func(s, "static int ds5_stream_set(struct ds5 *state, struct ds5_sensor *sensor, int on)\n{")
+    + s[s.index("static int ds5_stream_set_guarded(") : s.index("static const struct v4l2_subdev_video_ops ds5_sensor_video_ops")]
 )
 macros = [
     "DS5_DEPTH_CONFIG_STATUS",
@@ -148,7 +152,7 @@ struct ds5_link {
     struct ser_ops *ser_ops;
 };
 struct ds5_link_ops {
-    u16 (*stream_vc)(struct ds5 *);
+    u16 (*stream_vc)(struct ds5 *, enum ds5_mux_pad);
     int (*stream_config)(struct ds5 *, struct ds5_sensor *, enum ds5_mux_pad,
                          u16, u16, u16 *, bool *);
     int (*release_pipe)(struct ds5 *, struct ds5_sensor *, bool);
@@ -333,6 +337,11 @@ stubs = (
     "\n".join(f"#define {name} {i+10}" for i, name in enumerate(macros)) + "\n" + stubs
 )
 tests = r"""
+
+/* The unguarded stream op the scenarios drive: the node's own sensor. */
+static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on) {
+    return ds5_stream_set(sd->owner, sd->owner->mux.last_set, on);
+}
 
 int main(void) {
     struct ds5_format fmt = {0};

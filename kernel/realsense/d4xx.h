@@ -56,6 +56,15 @@ struct ds5_variant;
 #define DS5_CSI2_DT_RAW_8	0x2A
 #define DS5_CSI2_DT_RAW_16	0x2E
 
+/* Intel's userspace (mc-setup.sh, librealsense) tells depth from colour by a
+ * MEDIA_BUS_FMT_FIXED entry listed first, the same Z16 as the UYVY8_1X16 one.
+ */
+#ifdef CONFIG_VIDEO_D4XX_DEPTH_FIXED
+#define DS5_DEPTH_FIXED		1
+#else
+#define DS5_DEPTH_FIXED		0
+#endif
+
 /* Camera slots: up to 4 deserializers with 4 cameras each. */
 #define DS5_MAX_CAMERAS		16
 
@@ -388,8 +397,8 @@ struct ds5_link_ops {
 	bool (*is_primary)(struct ds5 *state);
 	bool (*d58x_pixel_mode)(struct ds5 *state);
 
-	/* Deserializer-side VC of this instance's stream. */
-	u16 (*stream_vc)(struct ds5 *state);
+	/* Deserializer-side VC of the stream @role. */
+	u16 (*stream_vc)(struct ds5 *state, enum ds5_mux_pad role);
 	/* Build this stream's pipe; @md_vc is the VC the camera tags metadata with. */
 	int (*stream_config)(struct ds5 *state, struct ds5_sensor *sensor,
 			     enum ds5_mux_pad role, u16 data_type1,

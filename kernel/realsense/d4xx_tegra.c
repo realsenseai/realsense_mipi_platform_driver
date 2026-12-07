@@ -111,6 +111,9 @@ int ds5_cap_parse(struct ds5 *state)
 				state->metadata_enabled = 0;
 		}
 		of_node_put(mode0_node);
+	} else if (state->role == DS5_ROLE_ANY) {
+		/* No stream to take a mode from; see ds5_metadata() */
+		ret = 0;
 	} else {
 		dev_err(&state->client->dev, "No mode0 provided\n");
 		return -EINVAL;
