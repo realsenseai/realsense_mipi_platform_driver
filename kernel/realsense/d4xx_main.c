@@ -6690,10 +6690,6 @@ static int ds5_sensor_init(struct i2c_client *c, struct ds5 *state,
 	struct media_entity *entity = &sensor->sd.entity;
 	struct media_pad *pad = &sensor->pad;
 	dev_t *dev_num = &state->client->dev.devt;
-#ifndef CONFIG_OF
-	struct d4xx_pdata *dpdata = c->dev.platform_data;
-	char suffix = dpdata->suffix;
-#endif
 	sensor->pipe_id = PIPE_NOT_CONFIGURED;
 	v4l2_i2c_subdev_init(sd, c, ops);
 	// See tegracam_v4l2.c tegracam_v4l2subdev_register()
@@ -6702,17 +6698,8 @@ static int ds5_sensor_init(struct i2c_client *c, struct ds5 *state,
 	sd->internal_ops = &ds5_sensor_internal_ops;
 	sd->grp_id = *dev_num;
 	v4l2_set_subdevdata(sd, state);
-#ifndef CONFIG_OF
-	/*
-	 * TODO: suffix for 2 D457 connected to 1 Deser
-	 */
-	if (state->aggregated & 1)
-		suffix += 4;
-	snprintf(sd->name, sizeof(sd->name), "D4XX %s %c", name, suffix);
-#else
 	snprintf(sd->name, sizeof(sd->name), "D4XX %s %d-%04x",
 		 name, i2c_adapter_id(c->adapter), c->addr);
-#endif
 
 	sd->flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
 
@@ -8009,24 +7996,14 @@ static int ds5_mux_init(struct i2c_client *c, struct ds5 *state)
 	struct media_pad *pads = state->mux.pads, *pad;
 	unsigned int i;
 	int ret;
-#ifndef CONFIG_OF
-	struct d4xx_pdata *dpdata = c->dev.platform_data;
-	char suffix = dpdata->suffix;
-#endif
 	v4l2_i2c_subdev_init(sd, c, &ds5_mux_subdev_ops);
 	// See tegracam_v4l2.c tegracam_v4l2subdev_register()
 	// Set owner to NULL so we can unload the driver module
 	sd->owner = NULL;
 	sd->internal_ops = &ds5_mux_internal_ops;
 	v4l2_set_subdevdata(sd, state);
-#ifdef CONFIG_OF
 	snprintf(sd->name, sizeof(sd->name), "DS5 mux %d-%04x",
 		 i2c_adapter_id(c->adapter), c->addr);
-#else
-	if (state->aggregated)
-		suffix += 4;
-	snprintf(sd->name, sizeof(sd->name), "DS5 mux %c", suffix);
-#endif
 	sd->flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
 	entity->obj_type = MEDIA_ENTITY_TYPE_V4L2_SUBDEV;
 	entity->function = MEDIA_ENT_F_CAM_SENSOR;
@@ -8829,10 +8806,6 @@ static int ds5_chrdev_init(struct i2c_client *c, struct ds5 *state)
 {
 	struct cdev *ds5_cdev = &state->dfu_dev.ds5_cdev;
 	struct class **ds5_class = &state->dfu_dev.ds5_class;
-#ifndef CONFIG_OF
-	struct d4xx_pdata *pdata = c->dev.platform_data;
-	char suffix = pdata->suffix;
-#endif
 	struct device *chr_dev;
 	char dev_name[sizeof(DS5_DRIVER_NAME_DFU) + 8];
 	dev_t *dev_num = &c->dev.devt;
@@ -8872,15 +8845,8 @@ static int ds5_chrdev_init(struct i2c_client *c, struct ds5 *state)
 	/* Build up the current device number. To be used further */
 	*dev_num = MKDEV(MAJOR(*dev_num), MINOR(*dev_num));
 	/* Create a device node for this device. */
-#ifndef CONFIG_OF
-	if (state->aggregated)
-		suffix += 4;
-	snprintf(dev_name, sizeof(dev_name), "%s-%c",
-		DS5_DRIVER_NAME_DFU, suffix);
-#else
 	snprintf (dev_name, sizeof(dev_name), "%s-%d-%04x",
 			DS5_DRIVER_NAME_DFU, i2c_adapter_id(c->adapter), c->addr);
-#endif
 	chr_dev = device_create(*ds5_class, NULL, *dev_num, NULL, dev_name);
 	if (IS_ERR(chr_dev)) {
 		ret = PTR_ERR(chr_dev);

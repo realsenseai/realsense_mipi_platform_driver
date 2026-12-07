@@ -1,0 +1,102 @@
+name: Build Intel DKMS
+
+on:
+  push:
+    branches:
+    - master
+    - dev
+  pull_request:
+    branches: ['**']
+
+permissions: read-all
+
+jobs:
+  dkms:
+    name: DKMS ${{ matrix.kernel }} (Ubuntu ${{ matrix.os }})
+
+    runs-on: ubuntu-latest
+    container: ubuntu:${{ matrix.os }}
+    env:
+      DEBIAN_FRONTEND: noninteractive
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - { os: '24.04', kernel: '6.12-intel' }
+        - { os: '24.04', kernel: '6.17' }
+        - { os: '24.04', kernel: '6.18-intel' }
+        - { os: '26.04', kernel: '7.0' }
+
+    steps:
+    - name: install tools
+      run: |
+        apt-get update -q
+        apt-get install -y --no-install-recommends build-essential ca-certificates curl dkms git gnupg kmod \
+          patch wget xz-utils
+    - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 #v3
+    - name: install kernel ${{ matrix.kernel }} headers
+      shell: bash
+      run: |
+        set -euo pipefail
+        family='${{ matrix.kernel }}'
+        if [[ "$family" == *-intel ]]; then
+          # Intel's BKC kernels come from the Intel Linux Overlay, as in Intel's own CI.
+          curl -fsSL https://download.01.org/intel-linux-overlay/ubuntu/E6FA98203588250569758E97D176E3162086EE4C.gpg |
+            gpg --dearmor > /usr/share/keyrings/intel-linux-overlay.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/intel-linux-overlay.gpg] https://download.01.org/intel-linux-overlay/ubuntu noble main kernels non-free multimedia' \
+            > /etc/apt/sources.list.d/intel-linux-overlay.list
+          apt-get update -q
+          apt-get install -y "linux-headers-$family" libelf1t64 libssl3t64
+        else
+          pkg=$(apt-cache pkgnames linux-headers- | grep -E "^linux-headers-${family//./\\.}\.[0-9]+-[0-9]+-generic$" | sort -V | tail -1)
+          test -n "$pkg"
+          apt-get install -y "$pkg"
+        fi
+        kver=$(ls /lib/modules)
+        test "$(echo "$kver" | wc -l)" = 1
+        echo "KVER=$kver" >> "$GITHUB_ENV"
+    - name: build the Intel platform package
+      shell: bash
+      run: |
+        set -euo pipefail
+        dest=$(intel/platform-stage.sh | cut -d' ' -f1)
+        version=${dest##*-}
+        # POST_ADD fetches the media sources of the running kernel, which is the runner's, not $KVER.
+        paths=$(awk -F'"' '/^POST_ADD\+=/ { n = split($2, a, " "); for (i = 1; i <= n; i++) if (a[i] != "" && !seen[a[i]]++) print a[i] }' "$dest/dkms.conf")
+        sed -i.ci 's|^POST_ADD=.*|POST_ADD="/bin/true"|' "$dest/dkms.conf"
+        dkms add "ipu-camera-sensor/$version"
+        mv "$dest/dkms.conf.ci" "$dest/dkms.conf"
+        (cd "$dest" && kernelver="$KVER" bash script/dkms-kernel-source.sh $paths)
+        mkdir -p "/var/lib/dkms/ipu-camera-sensor/$version/build"
+        cp -a "$dest/." "/var/lib/dkms/ipu-camera-sensor/$version/build/"
+        dkms build "ipu-camera-sensor/$version" -k "$KVER" ||
+          { cat "/var/lib/dkms/ipu-camera-sensor/$version/build/make.log"; exit 1; }
+    - name: build realsense-d4xx
+      shell: bash
+      run: |
+        set -euo pipefail
+        dest=$(intel/dkms-stage.sh | cut -d' ' -f1)
+        version=${dest##*-}
+        dkms add "realsense-d4xx/$version"
+        KCFLAGS=-Werror dkms build "realsense-d4xx/$version" -k "$KVER" ||
+          { cat "/var/lib/dkms/realsense-d4xx/$version/build/make.log"; exit 1; }
+        ko=$(find "/var/lib/dkms/realsense-d4xx/$version/$KVER" -name 'd4xx.ko*' | head -1)
+        test -n "$ko" && modinfo "$ko"
+
+  acpi:
+    name: ACPI tables
+
+    runs-on: ubuntu-latest
+    # iasl 20250807 or newer, which Intel's tables require; Ubuntu 26.04 ships 20251212.
+    container: ubuntu:26.04
+
+    steps:
+    - name: install tools
+      run: apt-get update -q && apt-get install -y --no-install-recommends acpica-tools cpio
+    - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 #v3
+    - name: build the SSDTs
+      run: |
+        for t in intel/acpi/*/*_rs_d457.asl; do
+          intel/acpi/build-ssdt.sh "$t" "$RUNNER_TEMP/$(basename "$(dirname "$t")")"
+        done
