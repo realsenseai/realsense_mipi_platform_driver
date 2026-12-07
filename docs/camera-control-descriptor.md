@@ -522,7 +522,7 @@ struct rs_desc_mech_reg {             /* 6 B */
 	u16 addr;           /* absolute, or an offset into the stream's
 			     * ctrl_base if F_ADDR_RELATIVE */
 	u16 extent;         /* bytes transferred; for a scalar, its width.
-			     * 1..RS_CTRL_MAX_EXTENT (256) - see §5 */
+			     * 1..RS_CTRL_MAX_EXTENT (1024) - see §5 */
 	u16 rsvd;           /* 0; both arms are the same size (rule 19) */
 } __packed;
 
@@ -647,10 +647,10 @@ one record can serve two streams whose bases differ.
 | anything else | a byte window, and `elems × elem_size` must equal it (§12.2 rule 7) | 38 B — `sizeof(struct d500_dpp_xu_control)` |
 
 **1–38 B is what cameras publish today, not the limit.** The ceiling is
-`RS_CTRL_MAX_EXTENT`, **256 bytes**, the chunk size the descriptor fetch already proves good
-for a single `regmap` transfer. A record above it is refused outright (§12.2), so a future
-40-byte window works and a 400-byte one is declined with a log line — never truncated, and
-never clocked onto the bus to find out.
+`RS_CTRL_MAX_EXTENT`, **1024 bytes**, one atomic register transfer. A record above it is
+refused outright (§12.2), so a 1000-byte window works and a 2000-byte one is declined with a
+log line — never truncated, and never clocked onto the bus to find out. Whether the adapter
+can carry the window in one transaction is checked when the control is used (§5, REG executor).
 
 ### HWMC — a mailbox command
 
@@ -1365,7 +1365,7 @@ arbitrary `mech.reg.addr`/`extent`, and the first `VIDIOC_S_CTRL` clocks that on
    arm is checked on its own fields — a rule written against `extent` alone leaves the HWMC
    arm unbounded.
 
-   **REG:** `extent` is 0, exceeds `RS_CTRL_MAX_EXTENT` (256), or disagrees with the
+   **REG:** `extent` is 0, exceeds `RS_CTRL_MAX_EXTENT` (1024), or disagrees with the
    payload — a scalar (`elems == 1`) must be 1, 2 or 4 bytes, and an array must have
    `extent == elems × elem_size`, `elem_size` being 1 for `RS_CTRL_T_U8_ARRAY`, 2 for
    `RS_CTRL_T_U16_ARRAY` and 4 for `RS_CTRL_T_U32_ARRAY`, so a 7-slot `u32` window is 28
@@ -1519,6 +1519,13 @@ was told at registration, not the one firmware holds now. A record that does not
 `extent` bytes. An `F_LSW_LATCH` scalar is two 2-byte transfers in both directions, **high
 half-word first**, because firmware acts on the write to the low one and its register file
 serves one word per read (§5); `F_MSW_FIRST` reads the same way.
+
+Array transfers use a heap buffer, not a 1 KiB kernel-stack buffer. Before any
+I/O, the executor checks the registered payload size and the I2C adapter's raw
+and combined-message limits. A REG window must fit one transaction: an adapter
+that would require fragmentation returns `-EMSGSIZE` (or `-EOPNOTSUPP` without
+raw I2C support), rather than applying a prefix. A failed GET leaves the control
+buffer untouched. Existing latched scalars retain their two-word transfers.
 
 The write and its result read share one lock:
 
