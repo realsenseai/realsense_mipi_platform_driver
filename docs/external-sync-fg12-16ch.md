@@ -59,6 +59,14 @@ The `CAM_SYNCALL` pin does not have TSC routing in the Orin SoC, so it cannot be
 | `tegra234-camera-d4xx-overlay-fg12-16ch-cams-0-4.dts` | 1, 2 | `@380`, `@480` | Yes |
 | `tegra234-camera-d4xx-overlay-fg12-16ch-cams-0-4-8-12.dts` | 1, 2, 4 | `@380`, `@480`, `@500` | Yes |
 | `tegra234-camera-d4xx-overlay-fg12-16ch-PWR-only.dts` | 1, 2, 4 | `@380`, `@480`, `@500` | Yes |
+| `tegra234-camera-d4xx-overlay-fg12-16ch-v1.2.dts` (FG12-16CH v1.2) | 1 | `@380` | Yes |
+| `tegra234-camera-d4xx-overlay-fg12-16ch-v1.2-d5xx.dts` (FG12-16CH v1.2) | 1 | `@380` | Yes |
+| `tegra234-camera-d4xx-overlay-fg12-16ch-v1.2-cams-0-1.dts` (FG12-16CH v1.2) | 1 | `@380` | Yes |
+| `tegra234-camera-d4xx-overlay-fg12-16ch-v1.2-cams-0-1-d5xx.dts` (FG12-16CH v1.2) | 1 | `@380` | Yes |
+| `tegra234-camera-d4xx-overlay-fg12-16ch-v1.2-cams-0-1-d5xx-d4xx.dts` (FG12-16CH v1.2) | 1 | `@380` | Yes |
+| `tegra234-camera-d4xx-overlay-fg12-16ch-v1.2-cams-0-1-2-3.dts` (FG12-16CH v1.2) | 1 | `@380` | Yes |
+| `tegra234-camera-d4xx-overlay-fg12-16ch-v1.2-cams-0-1-2-3-d5xx.dts` (FG12-16CH v1.2) | 1 | `@380` | Yes |
+| `tegra234-camera-d4xx-overlay-fg12-16ch-v1.2-cams-0-1-2-3-d5xx-3d4xx.dts` (FG12-16CH v1.2) | 1 | `@380` | Yes |
 
 All overlays configure:
 - Pinmux to route TSC-capable GPIO pads to the `tsc` function
