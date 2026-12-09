@@ -79,6 +79,8 @@ struct dser_interface {
 	int (*setup_control)(struct device *dev, struct device *s_dev);
 	int (*reset_control)(struct device *dev, struct device *s_dev);
 	int (*recover_link)(struct device *dev, struct device *ser_dev, u32 link);
+	/* 1 if @link is locked, 0 if not. Optional - NULL on max9296. */
+	int (*link_locked)(struct device *dev, u32 link);
 	/* Slave/release one link to the deserializer's own FSYNC generator.
 	 * The generator is shared, so it stops with the last slaved link. */
 	int (*setup_fsync)(struct device *dev, u32 link, u32 fps);
@@ -566,6 +568,7 @@ static const struct dser_interface max96712_interface = {
 	.setup_control = max96712_setup_control,
 	.reset_control = max96712_reset_control,
 	.recover_link = max96712_recover_link,
+	.link_locked = max96712_link_locked,
 	.setup_fsync = max96712_setup_fsync,
 	.disable_fsync = max96712_disable_fsync,
 	.sdev_register = max96712_sdev_register,
@@ -590,6 +593,7 @@ static const struct dser_interface max96724_interface = {
 	.setup_control = max96724_setup_control,
 	.reset_control = max96724_reset_control,
 	.recover_link = max96724_recover_link,
+	.link_locked = max96724_link_locked,
 	.setup_fsync = max96724_setup_fsync,
 	.disable_fsync = max96724_disable_fsync,
 	.sdev_register = max96724_sdev_register,
@@ -4017,6 +4021,41 @@ static int ds5_wait_device_type(struct ds5 *state, u16 *dev_type)
 	return ret ? ret : -ETIMEDOUT;
 }
 
+/* Probe only: a camera rebooting into its bootloader serves the DFU magic
+ * later than FW_VERSION. Returns 1 on DFU magic, else as ds5_wait_device_type().
+ */
+static int ds5_probe_wait_device_type(struct ds5 *state, u16 *dev_type)
+{
+	int ret = -ETIMEDOUT;
+	int retry;
+	u16 magic;
+	u16 cached_type;
+	u16 probed_type = DS5_DEVICE_TYPE_UNKNOWN;
+
+	for (retry = 0; retry < DS5_HW_RESET_MAX_RETRIES;
+	     retry++, msleep(DS5_HW_RESET_POLL_INTERVAL_MS)) {
+		cached_type = READ_ONCE(state->ds5_dev->cached_device_type);
+		if (ds5_is_valid_device_type(cached_type)) {
+			*dev_type = cached_type;
+			return 0;
+		}
+
+		if (!ds5_read_poll(state, DS5_DFU_MAGIC_REG, &magic) &&
+		    magic == DS5_DFU_MAGIC_LSW)
+			return 1;
+
+		ret = ds5_read_poll(state, DS5_DEVICE_TYPE, &probed_type);
+		if (!ret && ds5_is_valid_device_type(probed_type)) {
+			WRITE_ONCE(state->ds5_dev->cached_device_type, probed_type);
+			*dev_type = probed_type;
+			return 0;
+		}
+	}
+
+	*dev_type = probed_type;
+	return ret ? ret : -ETIMEDOUT;
+}
+
 static void ds5_reset_streaming_flags(struct ds5_dev *ds5_dev)
 {
 	mutex_lock(&ds5_dev->lock);
@@ -4218,6 +4257,8 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 	 * D585 prototype-only workaround for the serializer/control-path recovery
 	 * issue post-DFU manifestation. Restore the serializer alias and control
 	 * tunnel before the first camera I2C access after the SDK-triggered HW reset.
+	 * Only if lost: on links B-D a serializer that was not power-cycled is
+	 * still at its alias, and recover_link() would write the default address.
 	 */
 	if (post_dfu_reset) {
 		struct ds5 *primary = state->ds5_dev->ds5_primary;
@@ -4225,8 +4266,8 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 		if (!primary || !primary->dser_ops->recover_link)
 			return -ENODEV;
 
-		ret = ds5_d585_serdes_recover(primary);
-		if (ret) {
+		ret = ds5_d585_serdes_retry(primary, false);
+		if (ret < 0) {
 			dev_err(&state->client->dev,
 				"%s(): pre-HW-reset D585 SerDes recovery failed (%d)\n",
 				__func__, ret);
@@ -4234,8 +4275,8 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 		}
 
 		dev_info(&state->client->dev,
-			 "%s(): pre-HW-reset D585 GMSL control path recovered\n",
-			 __func__);
+			 "%s(): pre-HW-reset D585 GMSL control path %s\n",
+			 __func__, ret ? "intact" : "recovered");
 	}
 #endif
 
@@ -4458,6 +4499,11 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 			"%s(): Failed to read firmware build: %d\n", __func__, ret);
 		return ret;
 	}
+
+	/* Operational FW again: a node that entered recovery after probe is normal. */
+	if (state->dfu_dev.dfu_state_flag == DS5_DFU_RECOVERY &&
+	    !state->dfu_dev.recovery_at_probe)
+		state->dfu_dev.dfu_state_flag = DS5_DFU_IDLE;
 
 	/* HKR reboot drops its MIPI TX runtime configuration. */
 	if (d585_proto_reset) {
@@ -9989,6 +10035,103 @@ dfu_write_error:
 	return ret;
 };
 
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+/* 0 if the alias was restored, else non-zero. Recovers only a serializer
+ * that was power-cycled: recover_link() isolates the sibling links, so an
+ * absent camera must never reach it.
+ */
+static int ds5_d585_serdes_restore_alias(struct ds5 *primary)
+{
+	const struct ser_interface *ops = primary->ser_ops;
+	const struct dser_interface *dops = primary->dser_ops;
+	int ret = -EOPNOTSUPP;
+
+	mutex_lock(&serdes_lock__);
+	if (ops->check_control)
+		ret = ops->check_control(primary->ser_dev);
+	/* A NAK on a locked link: the serializer restarted at its default address. */
+	if (ret < 0 && ret != -ENOLINK && ret != -EINVAL && ret != -EOPNOTSUPP &&
+	    dops->link_locked &&
+	    dops->link_locked(primary->dser_dev, primary->gmsl_link) > 0)
+		ret = -ENOLINK;
+	if (ret == -ENOLINK)
+		ret = __ds5_d585_serdes_recover(primary);
+	else
+		ret = -EAGAIN;
+	mutex_unlock(&serdes_lock__);
+	return ret;
+}
+#endif
+
+/* The camera can reboot into its bootloader without a driver reset (an
+ * interrupted update), so re-read the DFU magic. Caller holds state->lock.
+ */
+static void ds5_dfu_reclassify(struct ds5 *state)
+{
+	u16 magic = 0;
+	int ret;
+	bool manifested = READ_ONCE(state->dfu_dev.manifest_complete);
+	bool rebooted = false;
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+	u16 pid = READ_ONCE(state->ds5_dev->d585_product_id);
+	bool d585_proto = pid == D585_2C_PROTO_PID || pid == D585_3C_PROTO_PID;
+	struct ds5 *primary;
+	int tries = 0;
+#endif
+
+	if (state->dfu_dev.dfu_state_flag == DS5_DFU_RECOVERY)
+		return;
+
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+	mutex_lock(&state->ds5_dev->lock);
+	primary = state->ds5_dev->ds5_primary;
+	mutex_unlock(&state->ds5_dev->lock);
+#endif
+	ds5_dfu_read_lock(&ds5_maintenance_sem);
+	/* A reset or HWMC in flight owns the camera; never block open behind it. */
+	if (!mutex_trylock(&state->ds5_dev->hwmc_lock)) {
+		ds5_dfu_read_unlock(&ds5_maintenance_sem);
+		return;
+	}
+	for (;;) {
+		ret = ds5_read_poll(state, DS5_DFU_MAGIC_REG, &magic);
+		/* -EBUSY/-EIO: no transfer happened, nothing to recover. */
+		if (!ret || ret == -EBUSY || ret == -EIO)
+			break;
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+		/* HKR power-cycles a D585 prototype's serializer on boot, losing the alias. */
+		if (!d585_proto || !primary || !primary->dser_ops->recover_link ||
+		    tries >= DS5_D585_SERDES_MAX_RETRIES)
+			break;
+		ret = ds5_d585_serdes_restore_alias(primary);
+		/* Alias intact or serializer absent on first look: nothing to restore. */
+		if (ret == -EAGAIN && !tries)
+			break;
+		tries++;
+		if (ret)
+			msleep(DS5_D585_SERDES_RETRY_MS);
+		else
+			rebooted = true;
+#else
+		break;
+#endif
+	}
+	/* After manifestation the application serves the magic until it reboots;
+	 * a restored alias proves the reboot, so no pre-reset recovery is due.
+	 */
+	if (manifested && rebooted)
+		WRITE_ONCE(state->dfu_dev.manifest_complete, false);
+	if (!ret && magic == DS5_DFU_MAGIC_LSW && (!manifested || rebooted)) {
+		dev_warn(&state->client->dev,
+			 "%s(): device in DFU/recovery mode\n", __func__);
+		atomic_inc(ds5_get_reset_gen(state));
+		ds5_reset_streaming_flags(state->ds5_dev);
+		state->dfu_dev.dfu_state_flag = DS5_DFU_RECOVERY;
+	}
+	mutex_unlock(&state->ds5_dev->hwmc_lock);
+	ds5_dfu_read_unlock(&ds5_maintenance_sem);
+}
+
 static int ds5_dfu_device_open(struct inode *inode, struct file *file)
 {
 	struct ds5 *state = container_of(inode->i_cdev, struct ds5,
@@ -10006,6 +10149,7 @@ static int ds5_dfu_device_open(struct inode *inode, struct file *file)
 		mutex_unlock(&state->lock);
 		return -EBUSY;
 	}
+	ds5_dfu_reclassify(state);
 
 	/*
 	 * Operational probe has an authoritative type; recovery defaults to the
@@ -10657,9 +10801,14 @@ static int ds5_probe(struct i2c_client *c
 	 * DS5_DFU_MAGIC_REG (0x5020) — check it first.
 	 */
 	ret = ds5_read(state, DS5_DFU_MAGIC_REG, &rec_state);
-	if (!ret && rec_state == DS5_DFU_MAGIC_LSW) {
+	if (!ret && rec_state == DS5_DFU_MAGIC_LSW)
+		ret = 1;
+	else
+		ret = ds5_probe_wait_device_type(state, &rec_state);
+	if (ret == 1) {
 		dev_info(&c->dev, "%s(): D4XX recovery state\n", __func__);
 		state->dfu_dev.dfu_state_flag = DS5_DFU_RECOVERY;
+		state->dfu_dev.recovery_at_probe = true;
 		/* Override I2C drvdata with state for use in remove function */
 		i2c_set_clientdata(c, state);
 #ifdef CONFIG_VIDEO_D4XX_SERDES
@@ -10679,7 +10828,6 @@ static int ds5_probe(struct i2c_client *c
 	 * FW_VERSION becomes readable earlier than DS5_DEVICE_TYPE, while later
 	 * probe code depends on DEVICE_TYPE to pick the correct format tables.
 	 */
-	ret = ds5_wait_device_type(state, &rec_state);
 	if (ret < 0) {
 		dev_err(&c->dev,
 			"%s(): device type is not valid: %d (last val 0x%x)\n",
@@ -10819,7 +10967,7 @@ static void ds5_remove(struct i2c_client *c)
 	if (state->vcc)
 		regulator_disable(state->vcc);
 
-	if (state->dfu_dev.dfu_state_flag != DS5_DFU_RECOVERY && \
+	if (!state->dfu_dev.recovery_at_probe && \
 		 state->mux.sd.subdev.v4l2_dev) {
 #ifdef CONFIG_SYSFS
 		sysfs_remove_group(&c->dev.kobj, &ds5_attr_group);
