@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ejgoldik <ehud.joseph.goldik@realsenseai.com>
+Date: Wed, 9 Dec 2026 14:00:00 +0200
+Subject: [PATCH] media: tegra: keep VI error recovery from rebooting RCE
+
+A camera reset while streaming starves every VI channel at once, so each
+channel's error recovery (release + setup) runs while stream-off releases
+its siblings. RCE reuses a released channel id before the releasing
+channel has unregistered its callbacks, so a sibling's setup fails
+"channel context busy", its later release times out and
+vi_capture_release() reboots RCE. Serialize channel id hand-out and
+return across channels.
+
+Signed-off-by: ejgoldik <ehud.joseph.goldik@realsenseai.com>
+---
+ drivers/media/platform/tegra/camera/fusa-capture/capture-vi.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/drivers/media/platform/tegra/camera/fusa-capture/capture-vi.c b/drivers/media/platform/tegra/camera/fusa-capture/capture-vi.c
+index f1a3e19..295960e 100644
+--- a/drivers/media/platform/tegra/camera/fusa-capture/capture-vi.c
++++ b/drivers/media/platform/tegra/camera/fusa-capture/capture-vi.c
+@@ -80,6 +80,13 @@
+  * @brief A 2-D array for storing all possible tegra_vi_channel struct pointers.
+  */
+ static struct tegra_vi_channel *channels[MAX_NVCSI_STREAM_IDS][MAX_VIRTUAL_CHANNEL_PER_STREAM];
++
++/*
++ * RCE hands a released channel id out again at once, while its callbacks are
++ * still registered; keep id hand-out and return atomic across VI channels.
++ */
++static DEFINE_MUTEX(vi_capture_chan_id_lock);
++
+ /**
+  * @brief Names of VI-unit and CSI-stream mapping elements in device-tree node
+  */
+@@ -751,6 +758,7 @@ int vi_capture_setup(
+ 	config->embdata_sp = capture->embdata_sp;
+ 	config->linetimer_sp = capture->linetimer_sp;
+ 
++	mutex_lock(&vi_capture_chan_id_lock);
+ 	err = vi_capture_ivc_send_control(chan, &control_desc,
+ 			sizeof(control_desc), CAPTURE_CHANNEL_SETUP_RESP);
+ 	if (err < 0)
+@@ -794,12 +802,14 @@ int vi_capture_setup(
+ 	}
+ 
+ 	channels[setup->csi_stream_id][setup->virtual_channel_id] = chan;
++	mutex_unlock(&vi_capture_chan_id_lock);
+ 
+ 	return 0;
+ 
+ cb_fail:
+ resp_fail:
+ submit_fail:
++	mutex_unlock(&vi_capture_chan_id_lock);
+ 	vfree(capture->unpins_list);
+ 	capture->unpins_list = NULL;
+ unpin_alloc_fail:
+@@ -934,6 +944,7 @@ int vi_capture_release(
+ 	control_desc.header.channel_id = capture->channel_id;
+ 	control_desc.channel_release_req.reset_flags = reset_flags;
+ 
++	mutex_lock(&vi_capture_chan_id_lock);
+ 	err = vi_capture_ivc_send_control(chan, &control_desc,
+ 			sizeof(control_desc), CAPTURE_CHANNEL_RELEASE_RESP);
+ 	if (err < 0) {
+@@ -971,6 +982,7 @@ int vi_capture_release(
+ 			"failed to unregister control callback\n");
+ 		err = ret;
+ 	}
++	mutex_unlock(&vi_capture_chan_id_lock);
+ 
+ 	for (i = 0; i < capture->queue_depth; i++)
+ 		complete(&capture->capture_resp);
+-- 
+2.34.1
+
