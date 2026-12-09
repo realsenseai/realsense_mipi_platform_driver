@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ejgoldik <ehud.joseph.goldik@realsenseai.com>
+Date: Wed, 9 Dec 2026 14:00:00 +0200
+Subject: [PATCH] media: tegra: keep VI error recovery from rebooting RCE
+
+A camera reset while streaming starves every VI channel at once, so each
+channel's error recovery (release + setup) runs while stream-off releases
+its siblings. Two races there end in vi_capture_release() rebooting RCE:
+
+- Stream-off SIGINTs the dequeue kthread; inside error recovery that
+  aborts the release IVC send with -ERESTARTSYS. Signal only when the
+  status wait is unbounded, the one wait the signal is there to break.
+- RCE reuses a released channel id before the releasing channel has
+  unregistered its callbacks, so a sibling's setup fails "channel
+  context busy" and its later release times out. Serialize channel id
+  hand-out and return across channels.
+
+Signed-off-by: ejgoldik <ehud.joseph.goldik@realsenseai.com>
+---
+ drivers/media/platform/tegra/camera/fusa-capture/capture-vi.c | 12 ++++++++++++
+ drivers/media/platform/tegra/camera/vi/vi5_fops.c             |  5 ++++-
+ 2 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/platform/tegra/camera/fusa-capture/capture-vi.c b/drivers/media/platform/tegra/camera/fusa-capture/capture-vi.c
+index 36c5110..2ad727e 100644
+--- a/drivers/media/platform/tegra/camera/fusa-capture/capture-vi.c
++++ b/drivers/media/platform/tegra/camera/fusa-capture/capture-vi.c
+@@ -114,6 +114,13 @@
+  * @brief A 2-D array for storing all possible tegra_vi_channel struct pointers.
+  */
+ static struct tegra_vi_channel *channels[MAX_NVCSI_STREAM_IDS][MAX_VIRTUAL_CHANNEL_PER_STREAM];
++
++/*
++ * RCE hands a released channel id out again at once, while its callbacks are
++ * still registered; keep id hand-out and return atomic across VI channels.
++ */
++static DEFINE_MUTEX(vi_capture_chan_id_lock);
++
+ /**
+  * @brief Names of VI-unit and CSI-stream mapping elements in device-tree node
+  */
+@@ -1004,6 +1011,7 @@ int vi_capture_setup(
+ 	config->embdata_sp = capture->embdata_sp;
+ 	config->linetimer_sp = capture->linetimer_sp;
+ 
++	mutex_lock(&vi_capture_chan_id_lock);
+ 	err = vi_capture_ivc_send_control(chan, &control_desc,
+ 			sizeof(control_desc), CAPTURE_CHANNEL_SETUP_RESP);
+ 	if (err < 0)
+@@ -1047,6 +1055,7 @@ int vi_capture_setup(
+ 	}
+ 
+ 	channels[setup->csi_stream_id][setup->virtual_channel_id] = chan;
++	mutex_unlock(&vi_capture_chan_id_lock);
+ 
+ 	/* Log successful setup with pipeline ID */
+ 	vi_chan_info(chan, "VI capture setup complete (channel_id=%u, csi_stream=%u, vc=%u)\n",
+@@ -1057,6 +1066,7 @@ int vi_capture_setup(
+ cb_fail:
+ resp_fail:
+ submit_fail:
++	mutex_unlock(&vi_capture_chan_id_lock);
+ 	vfree(capture->unpins_list);
+ 	capture->unpins_list = NULL;
+ unpin_alloc_fail:
+@@ -1271,6 +1281,7 @@ int vi_capture_release(
+ 	control_desc.header.channel_id = capture->channel_id;
+ 	control_desc.channel_release_req.reset_flags = reset_flags;
+ 
++	mutex_lock(&vi_capture_chan_id_lock);
+ 	err = vi_capture_ivc_send_control(chan, &control_desc,
+ 			sizeof(control_desc), CAPTURE_CHANNEL_RELEASE_RESP);
+ 	if (err < 0) {
+@@ -1307,6 +1318,7 @@ int vi_capture_release(
+ 			"failed to unregister control callback\n");
+ 		err = ret;
+ 	}
++	mutex_unlock(&vi_capture_chan_id_lock);
+ 
+ 	for (i = 0; i < capture->queue_depth; i++)
+ 		complete(&capture->capture_resp);
+diff --git a/drivers/media/platform/tegra/camera/vi/vi5_fops.c b/drivers/media/platform/tegra/camera/vi/vi5_fops.c
+index 43d49a9..3dd08c6 100644
+--- a/drivers/media/platform/tegra/camera/vi/vi5_fops.c
++++ b/drivers/media/platform/tegra/camera/vi/vi5_fops.c
+@@ -1023,7 +1023,10 @@ static void vi5_channel_stop_kthreads(struct tegra_channel *chan)
+ 
+ 	/* Stop the kthread for capture dequeue */
+ 	if (chan->kthread_capture_dequeue) {
+-		send_sig(SIGINT, chan->kthread_capture_dequeue, 1);
++		/* Only an unbounded status wait needs the signal; it would
++		 * also abort an error recovery's IVC call, and RCE reboots. */
++		if (chan->capture_timeout_ms < 0)
++			send_sig(SIGINT, chan->kthread_capture_dequeue, 1);
+ 		kthread_stop(chan->kthread_capture_dequeue);
+ 		put_task_struct(chan->kthread_capture_dequeue);
+ 		chan->kthread_capture_dequeue = NULL;
+-- 
+2.34.1
+
