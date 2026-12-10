@@ -1213,8 +1213,9 @@ the post-reset re-sync (§12.4) leaves them alone.
 | CID class base | 1 | `DS5_CAMERA_CID_BASE` |
 | Type map | 7 | `rs_ctrl_type` → `V4L2_CTRL_TYPE_*` |
 | Wrapper-required opcodes | 3 | `0x20` (reset), `0x17`/`0x18` (`erb`/`ewb`, whose arms size the transfer); `0x1e` (enter DFU) a candidate |
+| Default-payload window | 1 | `global_intent`'s default template at `0x7800` (§12.1) |
 
-None is keyed by control; none grows when firmware adds one — a standard control is
+Only the last is keyed by control; none grows when firmware adds one — a standard control is
 checked against the V4L2 core itself (`v4l2_ctrl_get_name()`, `v4l2_ctrl_fill()`,
 `v4l2_ctrl_get_menu()`), not against a list of ours. *Registry* here means
 knowledge the driver must carry about controls, not memory: parsing a blob still allocates
@@ -1303,6 +1304,15 @@ Implementation only — none of it changes what firmware publishes.
 > values, §12.3's run length, and the `max + 1` `.qmenu` array above. Deriving it from the
 > label count instead would be circular for a private menu and undefined for an `F_STANDARD`
 > one, which publishes no labels at all.
+
+> [!NOTE]
+> **An array's default is one scalar, with one exception.** `.def` fills every element, so
+> a record cannot publish a default payload. `global_intent` (`DS5_CAMERA_CID_BASE + 65`,
+> USB depth XU `0x1C`) needs one: its `V4L2_CTRL_WHICH_DEF_VAL` is the camera's declaration
+> template, what USB `GET_DEF` returns. The driver reads the template once at registration
+> from the window at `0x7800`, sized as the control, and returns it from the control's
+> `init()` type op. A camera that does not answer the window gets no `global_intent`
+> control, not one whose default reads as zeros.
 
 > [!NOTE]
 > A standard record's `.name` is filled in by the driver, not left NULL for the core:

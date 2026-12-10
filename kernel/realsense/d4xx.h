@@ -193,6 +193,9 @@ struct ds5_sensor {
 	 */
 	const struct ds5_desc_ctrl *desc_ctrls;
 	unsigned int n_desc_ctrls;
+	/* Global Intent default template and the type ops that return it */
+	u8 *intent_default;
+	struct v4l2_ctrl_type_ops intent_type_ops;
 	int pipe_id;
 	/* Serializer re-arm can remain pending after the DES pipe is released. */
 	bool ser_stop_pending;
