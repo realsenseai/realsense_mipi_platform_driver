@@ -17,8 +17,9 @@ executors = main[main.index("static int ds5_ctrl_uvc_errno("):
                  main.index("/* HWMC transport")]
 intent = main[main.index("static void ds5_intent_default_init("):
               main.index("static struct v4l2_ctrl *ds5_ctrl_new_from_desc(")]
-intent_base = next(line for line in main.splitlines()
-                   if line.startswith("#define D500_INTENT_DEFAULT_BASE"))
+intent_base = "\n".join(line for line in main.splitlines()
+                        if line.startswith(("#define D500_INTENT_DEFAULT_BASE",
+                                            "#define D500_CAMERA_CID_GLOBAL_INTENT")))
 start = parser.index("if (rec->transport == RS_CTRL_XPORT_REG)", parser.index("/* rule 7:"))
 end = parser.index("\n\t} else {", start)
 reg_arm = parser[start:end] + "\n}"
@@ -180,6 +181,18 @@ int main(void) {
         assert(ds5_ctrl_reg_set(&state,&c,&ctrl)==cases[i].error);
         assert(!allocated && !dev.lock);
     }
+    /* Global Intent names its refusals; every other control keeps the UVC table */
+    const struct {u16 code; int error;} intent_cases[] = {
+        {1,-EBUSY}, {2,-EBUSY}, {4,-EINVAL}, {7,-EACCES}, {8,-ERANGE}, {6,-EIO}
+    };
+    c.cid=D500_CAMERA_CID_GLOBAL_INTENT; status_word=RS_CTRL_STATUS_ERROR;
+    for(unsigned i=0;i<sizeof(intent_cases)/sizeof(intent_cases[0]);++i) {
+        code_word=intent_cases[i].code;
+        assert(ds5_ctrl_reg_set(&state,&c,&ctrl)==intent_cases[i].error);
+    }
+    c.cid=D500_CAMERA_CID_GLOBAL_INTENT+1; code_word=4;
+    assert(ds5_ctrl_reg_set(&state,&c,&ctrl)==-ERANGE);
+    c.cid=0;
     io_count=0; q.max_write_len=1025;
     assert(ds5_ctrl_reg_set(&state,&c,&ctrl)==-EMSGSIZE && !io_count);
     q.max_write_len=1026; q.max_read_len=1023;
@@ -267,7 +280,7 @@ int main(void) {
 out = root / ".build-descriptor-extent"
 out.mkdir(exist_ok=True)
 cfile, exe = out / "extent.c", out / "extent"
-cfile.write_text(prefix + header + "\n" + executors + intent_base + "\n" + intent +
+cfile.write_text(prefix + header + "\n" + intent_base + "\n" + executors + intent +
                  parser_support + reg_arm + "\n*out=c; return 0;\n}\n" + checks)
 # type_ops->init() fills one element up to 5.x and from an index to the end from 6.0
 for kernel in ("KERNEL_VERSION(5,15,0)", "KERNEL_VERSION(6,8,0)"):
@@ -279,5 +292,5 @@ for kernel in ("KERNEL_VERSION(5,15,0)", "KERNEL_VERSION(6,8,0)"):
     exe.unlink()
 cfile.unlink()
 print("PASS: descriptor bounds, atomic 1024-byte REG sizing, cleanup and completion errno; "
-      "Global Intent default template")
+      "Global Intent default template and errno")
 out.rmdir()

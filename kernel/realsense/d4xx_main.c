@@ -4704,11 +4704,31 @@ static int ds5_ctrl_uvc_errno(u16 code)
 	}
 }
 
+/* Global Intent (§8.1): a malformed request is EINVAL and a rule rejection
+ * ERANGE, so the write result alone gives the category.
+ */
+static int ds5_ctrl_intent_errno(u16 code)
+{
+	switch (code) {
+	case 2:		/* wrong state */
+		return -EBUSY;
+	case 4:		/* malformed or incomplete */
+		return -EINVAL;
+	case 7:		/* read-only */
+		return -EACCES;
+	case 8:		/* rule rejection */
+		return -ERANGE;
+	default:
+		return ds5_ctrl_uvc_errno(code);
+	}
+}
+
 /* An asynchronous result (§8.1, §13 B1a/B2): the sequence word advancing past
  * seq0 makes the status this write's; a refusal carries its UVC code beside
  * it. An advance that still reads WIP was another write completing first.
  */
-static int ds5_ctrl_seq_status(struct ds5 *state, u16 status_addr, u16 seq0)
+static int ds5_ctrl_seq_status(struct ds5 *state, u16 status_addr, u16 seq0,
+			       bool intent)
 {
 	unsigned long timeout = jiffies + msecs_to_jiffies(DS5_HWMC_MAX_TIME);
 	u16 seq, status = RS_CTRL_STATUS_WIP, code;
@@ -4737,7 +4757,8 @@ static int ds5_ctrl_seq_status(struct ds5 *state, u16 status_addr, u16 seq0)
 	dev_dbg(&state->client->dev, "%s(): 0x%04x reports %u, code %u\n",
 		__func__, status_addr, status, code);
 	if (code)
-		return ds5_ctrl_uvc_errno(code);
+		return intent ? ds5_ctrl_intent_errno(code) :
+				ds5_ctrl_uvc_errno(code);
 	return status == RS_CTRL_STATUS_BUSY ? -EBUSY : -EIO;
 }
 
@@ -4851,7 +4872,8 @@ static int ds5_ctrl_reg_set(struct ds5 *state, const struct ds5_desc_ctrl *c,
 		}
 	}
 	if (!ret && c->status_addr)
-		ret = ds5_ctrl_seq_status(state, c->status_addr, seq0);
+		ret = ds5_ctrl_seq_status(state, c->status_addr, seq0,
+					  c->cid == D500_CAMERA_CID_GLOBAL_INTENT);
 	mutex_unlock(&state->ds5_dev->lock);
 	return ret;
 }

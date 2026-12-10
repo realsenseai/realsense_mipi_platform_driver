@@ -1022,6 +1022,20 @@ belongs on the control block, where firmware runs it through the same UVC handle
 `depth_ae_mode` is the known mismatch: refused while streaming on MIPI, silently acked on USB
 (§15.2).
 
+**`global_intent` is the one control with its own table.** A declaration can be refused
+because it is malformed or because a rule rejects it, and the write result alone has to say
+which. The USB table names those the other way round, so for this CID only:
+
+| UVC Request Error Code | `global_intent` returns | Every other control |
+|---|---|---|
+| 2 Wrong state | `-EBUSY` | `-EILSEQ` |
+| 4 Out of range (malformed or incomplete) | `-EINVAL` | `-ERANGE` |
+| 7 Invalid request (read-only) | `-EACCES` | `-EIO` |
+| 8 Invalid value within range (rule rejection) | `-ERANGE` | `-EINVAL` |
+
+Other codes keep the table above. The same refusal therefore returns a different errno on
+USB, where `uvcvideo` maps it; the Intent Status control carries the full reason on both.
+
 **Every write is read for its result**, because firmware produces one for every writable
 REG control (§8.4); a read-only record has no write to report.
 
@@ -1214,8 +1228,9 @@ the post-reset re-sync (§12.4) leaves them alone.
 | Type map | 7 | `rs_ctrl_type` → `V4L2_CTRL_TYPE_*` |
 | Wrapper-required opcodes | 3 | `0x20` (reset), `0x17`/`0x18` (`erb`/`ewb`, whose arms size the transfer); `0x1e` (enter DFU) a candidate |
 | Default-payload window | 1 | `global_intent`'s default template at `0x7800` (§12.1) |
+| Per-control errno table | 1 | `global_intent`'s refusals (§8.1) |
 
-Only the last is keyed by control; none grows when firmware adds one — a standard control is
+Only the last two are keyed by control; none grows when firmware adds one — a standard control is
 checked against the V4L2 core itself (`v4l2_ctrl_get_name()`, `v4l2_ctrl_fill()`,
 `v4l2_ctrl_get_menu()`), not against a list of ours. *Registry* here means
 knowledge the driver must carry about controls, not memory: parsing a blob still allocates
