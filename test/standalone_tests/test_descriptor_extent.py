@@ -15,6 +15,11 @@ header = "\n".join(line for line in (driver / "d4xx_desc.h").read_text().splitli
                    if not line.startswith("#include"))
 executors = main[main.index("static int ds5_ctrl_uvc_errno("):
                  main.index("/* HWMC transport")]
+intent = main[main.index("static void ds5_intent_default_init("):
+              main.index("static struct v4l2_ctrl *ds5_ctrl_new_from_desc(")]
+intent_base = "\n".join(line for line in main.splitlines()
+                        if line.startswith(("#define D500_INTENT_DEFAULT_BASE",
+                                            "#define D500_CAMERA_CID_GLOBAL_INTENT")))
 start = parser.index("if (rec->transport == RS_CTRL_XPORT_REG)", parser.index("/* rule 7:"))
 end = parser.index("\n\t} else {", start)
 reg_arm = parser[start:end] + "\n}"
@@ -39,6 +44,8 @@ typedef _Bool bool;
 #define I2C_SMBUS_BLOCK_MAX 32
 #define I2C_FUNC_I2C 1
 #define DS5_HWMC_MAX_TIME 5
+#define D500_GMSL_READ_FILL_BYTE 0xff
+#define KERNEL_VERSION(a,b,c) (((a) << 16) + ((b) << 8) + (c))
 #define msecs_to_jiffies(n) (n)
 #define time_before(a,b) ((a)<(b))
 #define dev_dbg(...) ((void)0)
@@ -48,13 +55,16 @@ struct i2c_adapter_quirks {
     int max_num_msgs;
 };
 struct i2c_adapter { const struct i2c_adapter_quirks *quirks; bool raw; };
-struct client { struct i2c_adapter *adapter; };
+struct client { struct i2c_adapter *adapter; int dev; };
 struct device { int lock; };
 struct ds5 { struct client *client; struct device *ds5_dev; };
+union v4l2_ctrl_ptr { u8 *p_u8; };
 struct v4l2_ctrl {
     bool is_ptr; u32 elems, elem_size; s32 val;
-    union { u8 *p_u8; } p_new;
+    union v4l2_ctrl_ptr p_new;
+    void *priv;
 };
+struct ds5_sensor { u8 *intent_default; };
 static unsigned allocated, io_count, fail_io, allocations_fail, fail_seq, seq_polls;
 static u16 status_word, code_word;
 static size_t last_len;
@@ -66,6 +76,9 @@ static void *kzalloc(size_t n, int flags) {
     void *p = calloc(1,n); assert(p); ++allocated; return p;
 }
 static void kfree(void *p) { assert(p && allocated); --allocated; free(p); }
+static void *devm_kzalloc(int *dev, size_t n, int flags) {
+    (void)dev; (void)flags; return allocations_fail ? NULL : calloc(1,n);
+}
 static void mutex_lock(int *p) { assert(!*p); ++*p; }
 static void mutex_unlock(int *p) { assert(*p==1); --*p; }
 static bool i2c_check_functionality(const struct i2c_adapter *a, int func) {
@@ -116,7 +129,7 @@ checks = r'''
 int main(void) {
     struct i2c_adapter_quirks q = {0};
     struct i2c_adapter a = {&q,true};
-    struct client client = {&a}; struct device dev = {0};
+    struct client client = {&a,0}; struct device dev = {0};
     struct ds5 state = {&client,&dev};
     u8 payload[1024], before[1024];
     for (unsigned i=0;i<sizeof(payload);++i) payload[i]=(u8)(i*17);
@@ -168,6 +181,18 @@ int main(void) {
         assert(ds5_ctrl_reg_set(&state,&c,&ctrl)==cases[i].error);
         assert(!allocated && !dev.lock);
     }
+    /* Global Intent names its refusals; every other control keeps the UVC table */
+    const struct {u16 code; int error;} intent_cases[] = {
+        {1,-EBUSY}, {2,-EBUSY}, {4,-EINVAL}, {7,-EACCES}, {8,-ERANGE}, {6,-EIO}
+    };
+    c.cid=D500_CAMERA_CID_GLOBAL_INTENT; status_word=RS_CTRL_STATUS_ERROR;
+    for(unsigned i=0;i<sizeof(intent_cases)/sizeof(intent_cases[0]);++i) {
+        code_word=intent_cases[i].code;
+        assert(ds5_ctrl_reg_set(&state,&c,&ctrl)==intent_cases[i].error);
+    }
+    c.cid=D500_CAMERA_CID_GLOBAL_INTENT+1; code_word=4;
+    assert(ds5_ctrl_reg_set(&state,&c,&ctrl)==-ERANGE);
+    c.cid=0;
     io_count=0; q.max_write_len=1025;
     assert(ds5_ctrl_reg_set(&state,&c,&ctrl)==-EMSGSIZE && !io_count);
     q.max_write_len=1026; q.max_read_len=1023;
@@ -199,18 +224,73 @@ int main(void) {
     ctrl.val=123; fail_io=1;
     assert(ds5_ctrl_reg_get(&state,&c,&ctrl)==-EREMOTEIO && ctrl.val==123);
     assert(!allocated && !dev.lock);
-    puts("PASS: descriptor bounds, atomic 1024-byte REG sizing, cleanup and completion errno");
+
+    /* Global Intent default template: fetched whole from its own window */
+    struct ds5_sensor sensor = {0};
+    struct ds5_desc_ctrl ic = {.type=V4L2_CTRL_TYPE_U8,.elems=1024,.elem_size=1,
+                              .transport=RS_CTRL_XPORT_REG,
+                              .reg={.addr=0x7000,.extent=1024}};
+    q = (struct i2c_adapter_quirks){0}; fail_io=0;
+    memset(wire,0xff,sizeof(wire));
+    assert(ds5_intent_fetch_default(&state,&ic,&sensor)==-ENODATA);
+    assert(last_addr==0x7800 && last_len==1024 && !sensor.intent_default);
+    memset(wire,0,sizeof(wire));
+    assert(ds5_intent_fetch_default(&state,&ic,&sensor)==-ENODATA);
+    for (unsigned i=0;i<sizeof(wire);++i) wire[i]=(u8)(i*7+1);
+    fail_io=1;
+    assert(ds5_intent_fetch_default(&state,&ic,&sensor)==-EREMOTEIO);
+    fail_io=0; allocations_fail=1;
+    assert(ds5_intent_fetch_default(&state,&ic,&sensor)==-ENOMEM);
+    allocations_fail=0; io_count=0;
+    ic.elems=1023;
+    assert(ds5_intent_fetch_default(&state,&ic,&sensor)==-EINVAL);
+    ic.elems=1024; ic.transport=RS_CTRL_XPORT_REG+1;
+    assert(ds5_intent_fetch_default(&state,&ic,&sensor)==-EINVAL);
+    ic.transport=RS_CTRL_XPORT_REG; q.max_read_len=1023;
+    assert(ds5_intent_fetch_default(&state,&ic,&sensor)==-EMSGSIZE);
+    assert(!io_count && !sensor.intent_default && !allocated);
+    q.max_read_len=0;
+    assert(ds5_intent_fetch_default(&state,&ic,&sensor)==0 && !allocated);
+    assert(sensor.intent_default && !memcmp(sensor.intent_default,wire,1024));
+    /* a later failed fetch keeps the template */
+    memcpy(before,wire,1024); memset(wire,0xff,sizeof(wire));
+    assert(ds5_intent_fetch_default(&state,&ic,&sensor)==-ENODATA);
+    assert(!memcmp(sensor.intent_default,before,1024));
+
+    /* WHICH_DEF_VAL: init() returns the template under both kernel contracts */
+    struct v4l2_ctrl ictrl = {.is_ptr=true,.elems=1024,.elem_size=1,.priv=&sensor};
+    u8 def[1024] = {0};
+    union v4l2_ctrl_ptr ptr = {def};
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+    ds5_intent_default_init(&ictrl,0,ptr);
+    assert(!memcmp(def,before,1024));
+    memset(def,0,sizeof(def));
+    ds5_intent_default_init(&ictrl,1000,ptr);
+    assert(!def[999] && !memcmp(def+1000,before+1000,24));
+    ds5_intent_default_init(&ictrl,1024,ptr);
+#else
+    ds5_intent_default_init(&ictrl,5,ptr);
+    assert(def[5]==before[5] && !def[4] && !def[6]);
+    for (unsigned i=0;i<1024;++i) ds5_intent_default_init(&ictrl,i,ptr);
+    assert(!memcmp(def,before,1024));
+#endif
+    free(sensor.intent_default);
 }
 '''
 out = root / ".build-descriptor-extent"
 out.mkdir(exist_ok=True)
 cfile, exe = out / "extent.c", out / "extent"
-cfile.write_text(prefix + header + "\n" + executors + parser_support + reg_arm +
-                 "\n*out=c; return 0;\n}\n" + checks)
-subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
-                "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-                "-g", str(cfile), "-o", str(exe)], check=True)
-subprocess.run([str(exe)], check=True)
+cfile.write_text(prefix + header + "\n" + intent_base + "\n" + executors + intent +
+                 parser_support + reg_arm + "\n*out=c; return 0;\n}\n" + checks)
+# type_ops->init() fills one element up to 5.x and from an index to the end from 6.0
+for kernel in ("KERNEL_VERSION(5,15,0)", "KERNEL_VERSION(6,8,0)"):
+    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                    "-DLINUX_VERSION_CODE=" + kernel,
+                    "-g", str(cfile), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+    exe.unlink()
 cfile.unlink()
-exe.unlink()
+print("PASS: descriptor bounds, atomic 1024-byte REG sizing, cleanup and completion errno; "
+      "Global Intent default template and errno")
 out.rmdir()
