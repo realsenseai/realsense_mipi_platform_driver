@@ -799,6 +799,19 @@ slot has to exist; the core never returns the string. Publishing the real name k
 blob auditable — a cross-check tool can assert that every camera in the family agrees on
 index → label, the only mechanical defence against a renumber.
 
+**Firmware owns the menu bounds too.** A menu may publish any
+`0 <= min <= max < RS_CTRL_MENU_MAX`; the driver passes these bounds to V4L2
+unchanged, without deriving them from the mask or knowing the policy semantics.
+Labels and wire-map runs still contain `max + 1` slots indexed absolutely,
+including slots below `min`. For D585 2C AE policy (RSDEV-17299), firmware
+publishes `min=1`, `max=3`, `def=3`: Depth=1, Color=2 and Hybrid=3. Slot 0
+remains reserved, not renumbered; no SDK range override is required.
+
+Drivers that require menu `min=0` reject a nonzero-minimum record. Deploy this
+driver support before firmware using such bounds. The updated driver continues
+to accept older firmware's zero-based menus and masks. Legacy fixed-menu
+drivers do not consume the published bounds and are not changed by this support.
+
 The wire map does not subsume the mask: the map translates an index, the mask says which
 indices exist. A menu needs both when its values and indices diverge *and* some entries are
 absent.
@@ -1361,6 +1374,8 @@ arbitrary `mech.reg.addr`/`extent`, and the first `VIDIOC_S_CTRL` clocks that on
    record is skipped and the rest of the blob still loads. An unknown `transport` matters
    most, since it discriminates the `mech` union. A menu whose `bounds.max > 15` is refused
    here too: `menu_mask` is a `u16`, so a seventeenth index could not be masked.
+   A negative menu minimum or a minimum greater than the maximum is also refused;
+   a nonzero minimum is valid and does not change label or wire-map indexing.
 7. **The transfer does not fit.** `mech` is a union discriminated by `transport`, so each
    arm is checked on its own fields — a rule written against `extent` alone leaves the HWMC
    arm unbounded.
@@ -1385,7 +1400,7 @@ arbitrary `mech.reg.addr`/`extent`, and the first `VIDIOC_S_CTRL` clocks that on
    in `Data` shares the buffer with the command.
 
    Either way a mismatch reads or writes past a buffer.
-8. A menu's `def` is an index the `menu_mask` skips. `check_range()` does test this —
+8. A menu's `def` is outside `[min,max]` or is an index the `menu_mask` skips. `check_range()` does test this —
    `if (step && ((1 << def) & step)) return -EINVAL;`, `step` *being* the mask for a menu —
    so `v4l2_ctrl_new()` returns NULL and the record never registers at all. There is no
    runtime symptom to look for: the control is simply absent.
@@ -1508,7 +1523,7 @@ another shape is not registered at all.
 
 **The record found by CID is used only if it fits the registered control** — same
 `type`, `elems` and `elem_size` — and a menu value is re-checked against the record's `max`
-and mask before the wire map is indexed. The registered control is what the executors copy
+and mask before the wire map is indexed, including the record's minimum. The registered control is what the executors copy
 into; the record can be newer (§12.4), and the core validated the value against the range it
 was told at registration, not the one firmware holds now. A record that does not fit answers
 `-EIO`. The `desc_ctrls`/`n_desc_ctrls` pair is read under `ds5_dev->lock`, like
