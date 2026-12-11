@@ -40,8 +40,6 @@ struct regulator;
 struct dser_interface;
 struct ser_interface;
 struct ds5_variant;
-struct d585_dfu_v2;
-struct d585_compat;
 
 #ifdef CONFIG_VIDEO_D4XX_SERDES
 #include <media/max9295.h>
@@ -59,6 +57,9 @@ struct d585_compat;
 
 #include "d4xx_desc.h"
 
+/* HWMC control size; HWMC_RW reserves its final u32 for the response length. */
+#define DS5_HWMC_BUFFER_SIZE	1024
+
 /* FW stream ids, and the format descriptor's stream_id wire values: this is
  * how d4xx_desc.c maps a parsed table onto a node.
  */
@@ -66,6 +67,19 @@ struct d585_compat;
 #define DS5_STREAM_RGB			0x1
 #define DS5_STREAM_IMU			0x2
 #define DS5_STREAM_IR			0x4
+
+/* The driver's private control class: camera class, offset 0x4000. Needed
+ * by d4xx_desc.c to assign a published control's CID and by d4xx_main.c for
+ * its own allocations.
+ */
+#define DS5_CAMERA_CID_BASE	(V4L2_CTRL_CLASS_CAMERA | 0x4000)
+#define DS5_CAMERA_CID_HW_RESET	(DS5_CAMERA_CID_BASE + 33)	/* the one wrapped HWMC opcode */
+/* The two whose payload the driver's own arms size (ds5_desc_wrapped_opcodes). */
+#define DS5_CAMERA_CID_ERB		(DS5_CAMERA_CID_BASE + 13)
+#define DS5_CAMERA_CID_EWB		(DS5_CAMERA_CID_BASE + 14)
+/* Driver-owned raw passthroughs: no record may claim them. */
+#define DS5_CAMERA_CID_HWMC		(DS5_CAMERA_CID_BASE + 15)
+#define DS5_CAMERA_CID_HWMC_RW		(DS5_CAMERA_CID_BASE + 32)
 
 enum ds5_mux_pad {
 	DS5_MUX_PAD_EXTERNAL,
@@ -173,7 +187,15 @@ struct ds5_sensor {
 	bool streaming;
 	const struct ds5_format *formats;
 	unsigned int n_formats;
+	/* The camera's published controls for this stream, resolved by
+	 * d4xx_desc.c; NULL when the descriptor carries none and the built-in
+	 * set registers instead. Module-lifetime, like formats.
+	 */
+	const struct ds5_desc_ctrl *desc_ctrls;
+	unsigned int n_desc_ctrls;
 	int pipe_id;
+	/* Serializer re-arm can remain pending after the DES pipe is released. */
+	bool ser_stop_pending;
 	u16 pipe_data_type1;
 	u16 pipe_data_type2;
 	u32 pipe_vc_id;
@@ -183,6 +205,14 @@ struct ds5_sensor {
 	u16 cached_fps_value;
 	u16 cached_width_value;
 	u16 cached_height_value;
+	/* Each sensor has its own control handler, even within one ds5 instance.
+	 * Save its completed SET response independently for subsequent GETs.
+	 * All response fields are guarded by the camera's hwmc_lock.
+	 */
+	u8 hwmc_rw_response[DS5_HWMC_BUFFER_SIZE - sizeof(u32)];
+	u16 hwmc_rw_response_len;
+	int hwmc_rw_response_gen;
+	bool hwmc_rw_response_valid;
 };
 
 #ifdef CONFIG_TEGRA_CAMERA_PLATFORM
@@ -194,6 +224,10 @@ struct ds5_mux_subdev {
 };
 #endif
 
+struct d585_dfu_v2;
+struct d585_compat;
+struct ds5_dfu_status;
+
 struct ds5_dfu_dev {
 	struct cdev ds5_cdev;
 	struct class *ds5_class;
@@ -204,7 +238,6 @@ struct ds5_dfu_dev {
 	unsigned char *dfu_msg;
 	u16 msg_write_once;
 	// unsigned char init_v4l_f; // need refactoring
-	u32 bus_clk_rate;
 };
 
 struct ds5 {
@@ -236,7 +269,6 @@ struct ds5 {
 	 * Scheduling and data sizes in HKR side */
 	bool d58x_pixel_mode;
 	u16 control_base;
-	u16 control_status_reg;
 #ifdef CONFIG_VIDEO_D4XX_SERDES
 	struct gmsl_link_ctx g_ctx;
 	/* GMSL link this camera is wired to. From the serializer node's
@@ -251,25 +283,30 @@ struct ds5 {
 	const struct ser_interface *ser_ops;
 	bool ser_primary; /* true for the first instance per serializer (first stream of a specific camera) */
 	bool dser_primary; /* true for the first instance per deserializer (first camera of a specific dser) */
+	bool ser_paired;
+	bool dser_registered;
+	bool ser_control_setup;
+	bool dser_control_setup;
 #endif
 	struct ds5_dev *ds5_dev; /* pointer to DS5 device struct */
 	struct d585_dfu_v2 *dfu_v2;
 	struct d585_compat *dfu_compat;
-	u64 dfu_bench_start_ns, dfu_bench_bytes;
 };
 
 struct ds5_dev {
+    /* hwmc_lock precedes v2_lock; never hold v2_lock over a backend wait. */
+    struct mutex v2_lock;
+    struct ds5 *v2_owner;
+    u64 v2_quarantine_boot, v2_quarantine_session;
+    u32 v2_quarantine_total;
+    unsigned int dfu_stream_starting;
+    u8 dfu_mode;
+    bool v2_hwmc;
+	/* Shared by all sensor roles; protected by ds5_io_sem. */
+	struct ds5_dfu_status *dfu_status;
 	struct mutex lock;
-	struct mutex v2_lock;
-	struct ds5 *v2_owner;
-	u64 v2_quarantine_boot;
-	u64 v2_quarantine_session;
-	u32 v2_quarantine_total;
-	struct ds5 *hwmc_owner;
-	pid_t hwmc_tgid;
-	u16 hwmc_response_len;
-	unsigned int dfu_stream_starting;
-	u8 dfu_mode; /* 0 unknown, 1 basic, 2 V2 */
+	/* One HW-monitor engine is shared by every subdevice of a camera. */
+	struct mutex hwmc_lock;
 
 	/*
 	* Per-camera reset generation counter.

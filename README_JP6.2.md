@@ -179,6 +179,7 @@ sudo ln -s /boot/initrd.img-5.15.148-tegra /boot/initrd
     | `tegra234-camera-d4xx-overlay-fg12-4ch-cams-0-1-d5xx.dtbo` | Fangzhu fg12-4ch board (Orin Nano) with two D5xx cameras on links A & B (4-lane, max96717 serializers) sharing one deserializer |
     | `tegra234-camera-d4xx-overlay-fg12-4ch-cams-0-1-2-3-d5xx.dtbo` | Fangzhu fg12-4ch board (Orin Nano) with four D5xx cameras on links A, B, C & D (4-lane, max96717 serializers) - all four links of the deserializer |
     | `tegra234-camera-d4xx-overlay-fg12-4ch-cams-0-1-2-3-d5xx-3d4xx.dtbo` | Fangzhu fg12-4ch board (Orin Nano) with a D5xx on cam0 (link A, 4-lane, max96717 serializer) and three D4xx/D457 on cam1, cam2 & cam3 (links B, C & D, mixed 2-lane camera / 4-lane deserializer-to-Jetson) - all four links of the deserializer |
+    | `tegra234-camera-d4xx-overlay-fg24-4ch.dtbo` | Fangzhu fg24-4ch board (Orin Nano, max96724 deserializer in pixel mode) with a single D4xx/D457 camera (max9295 serializer, 2-lane camera / 4-lane deserializer-to-Jetson) connected to link A. The max96724 has four video pipes, so at most four streams run at once |
     | `tegra234-camera-d4xx-overlay-fg12-12ch.dtbo` | Fangzhu fg12-12ch board with a single D4xx/D457 camera connected to cam0 (link 0 of the first deserializer) |
     | `tegra234-camera-d4xx-overlay-fg12-12ch-d5xx.dtbo` | Fangzhu fg12-12ch board with a single D5xx camera (max96717 serializer, 4-lane) connected to cam0 |
     | `tegra234-camera-d4xx-overlay-fg12-12ch-cams-0-1.dtbo` | Fangzhu fg12-12ch board with two D4xx/D457 cameras on cam0 & cam1 (links 0 & 1) sharing one deserializer |
@@ -198,6 +199,8 @@ sudo ln -s /boot/initrd.img-5.15.148-tegra /boot/initrd
     | `tegra234-camera-d4xx-overlay-fg12-16ch-PWR-only.dtbo` | Fangzhu fg12-16ch board ONLY POWER GPIOS (driver will not be probed) - for development use |
     | `tegra234-camera-d4xx-overlay-advantech.dtbo` | Advantech board with one camera connected to bottom right of the left port |
     | `tegra234-camera-d4xx-overlay-avermedia.dtbo` | AverMedia board with one camera connected to bottom right of the right port |
+    | `tegra234-camera-d4xx-overlay-avermedia-d5xx.dtbo` | AverMedia board with one D5xx camera (max96717 serializer, 4-lane) connected to bottom right of the right port |
+    | `tegra234-camera-d4xx-overlay-avermedia-cams-0-3-d5xx.dtbo` | AverMedia board with two D5xx cameras (max96717 serializer, 4-lane) connected to the bottom two links of the right port |
     | `tegra234-camera-d4xx-overlay-seeed.dtbo` | Seeed reComputer board with one camera connected to top right link |
     | `tegra234-camera-d4xx-overlay-seeed-d5xx.dtbo` | Seeed reComputer board with one D5xx camera (max96717 serializer, 4-lane) connected to top right link |
     | `tegra234-camera-d4xx-overlay-seeed-cams-0-1.dtbo` | Seeed reComputer board with two cameras connected to top two links |

@@ -73,17 +73,22 @@ def main():
     device = devices[0]
     result['serial'] = args.serial
     result['firmware_before'] = device.get_info(rs.camera_info.firmware_version)
+    if os.path.realpath(args.dev) != os.path.realpath(device.get_info(rs.camera_info.dfu_device_path)):
+        raise RuntimeError('Selected DFU path does not belong to --serial')
+    expected_pid = int(device.get_info(rs.camera_info.product_id), 16)
     host_boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
     result['driver_srcversion'] = subprocess.check_output(['modinfo', '-F', 'srcversion', 'd4xx'], text=True).strip()
     if Path('/sys/module/d4xx/parameters/d585_dfu_v2_bench').read_text().strip() != 'Y':
         raise RuntimeError('Load the prepared module with d585_dfu_v2_bench=1 for both A/B modes')
+    if Path('/sys/module/d4xx/parameters/d585_dfu_compat_bench').read_text().strip() == 'Y':
+        raise RuntimeError('Disable d585_dfu_compat_bench for direct legacy/V2 timing comparisons')
     fd = os.open(args.dev, os.O_WRONLY | os.O_CLOEXEC)
     started = time.monotonic_ns()
     try:
         caps = validated_snapshot(fd, CAPS, 0x32434447)
         pid, flags = struct.unpack_from('<HH', caps, 16)
-        if pid not in (0x0b6a, 0x0c07, 0x0c08) or flags & 0xf != 0xf:
-            raise RuntimeError('Expected the D585 timing prototype with partial flags 0x0f')
+        if pid != expected_pid or flags & 0xf != 0xf:
+            raise RuntimeError('Expected the DFU transport on the selected camera')
         result['product_id'] = hex(pid)
         result['caps_hex'] = caps.hex()
         result['boot_nonce'] = hex(struct.unpack_from('<Q', caps, 8)[0])
@@ -146,7 +151,7 @@ def main():
     while time.monotonic() < deadline:
         time.sleep(.5)
         try:
-            check_fd = os.open(args.dev, os.O_WRONLY | os.O_CLOEXEC)
+            check_fd = os.open(args.dev, os.O_RDONLY | os.O_CLOEXEC)
             try:
                 new_caps = validated_snapshot(check_fd, CAPS, 0x32434447)
             finally:

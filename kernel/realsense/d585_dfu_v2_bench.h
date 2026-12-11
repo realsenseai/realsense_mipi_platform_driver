@@ -1,8 +1,8 @@
-/* Default-off D585 timing prototype. Included after the legacy DFU helpers. */
+/* Default-off shared HWMC/DFU transport. Included after legacy DFU helpers. */
 #include <linux/crc32.h>
 #include <linux/random.h>
-#include <linux/pid.h>
-#include <linux/pid_namespace.h>
+#include <linux/sched/signal.h>
+#include <crypto/hash.h>
 #include <linux/uaccess.h>
 #include <asm/unaligned.h>
 #define D585_V2_CAP 0x5100
@@ -10,6 +10,7 @@
 #define D585_V2_DATA 0x5200
 #define D585_V2_NEGOTIATE 0x5180
 #define D585_V2_ACK 0x5600
+#define D585_V2_RESPONSE 0x5700
 #define D585_V2_PAYLOAD 992
 #define D585_V2_CAPS _IOR('G', 0x70, __u8[64])
 struct d585_v2_begin {
@@ -22,30 +23,28 @@ struct d585_v2_begin {
 #define D585_V2_FINISH _IO('G', 0x72)
 #define D585_V2_STATUS _IOR('G', 0x73, __u8[64])
 #define D585_V2_ABORT _IO('G', 0x74)
-static unsigned int d585_dfu_diag_version = 0x0201;
+static unsigned int d585_dfu_diag_version = 0x0202;
 module_param(d585_dfu_diag_version, uint, 0444);
 static bool d585_dfu_v2_bench;
 static unsigned int d585_compat_fault, d585_compat_fault_seq;
 module_param(d585_compat_fault, uint, 0600);
 module_param(d585_compat_fault_seq, uint, 0600);
 module_param_named(d585_dfu_v2_bench, d585_dfu_v2_bench, bool, 0444);
-MODULE_PARM_DESC(d585_dfu_v2_bench, "Opt-in partial D585 DFU protocol for timing only; SDK/legacy unchanged");
+MODULE_PARM_DESC(d585_dfu_v2_bench, "Opt-in shared HWMC/DFU reliable transport; requires matching FW");
 struct d585_dfu_v2 {
     u8 cap[64], control[64], staging[D585_V2_PAYLOAD], frame[1024];
     u64 session, boot, negotiation_nonce;
     u32 total, consumed, accepted, sequence, fill;
     unsigned long receive_deadline, finish_deadline, stage_deadline;
-    u16 finish_phase;
+    u16 finish_phase, kind;
     unsigned int finish_attempts;
     bool failed, finish_submitted, fault_fired;
     u8 last_ack[64];
 };
 static bool d585_v2_eligible(struct ds5 *state)
 {
-    u16 pid = READ_ONCE(state->ds5_dev->d585_product_id);
     return d585_dfu_v2_bench && ds5_is_d58x(state) &&
-        state->dfu_dev.dfu_state_flag != DS5_DFU_RECOVERY &&
-        (pid == 0x0b6a || pid == 0x0c07 || pid == 0x0c08);
+        state->dfu_dev.dfu_state_flag != DS5_DFU_RECOVERY;
 }
 static u32 d585_v2_crc(u8 *frame, size_t length, unsigned int off)
 {
@@ -59,7 +58,17 @@ static u32 d585_v2_crc(u8 *frame, size_t length, unsigned int off)
 /* Caller holds shared-camera v2_lock over the complete regmap transaction. */
 static int d585_v2_read(struct ds5 *state, u16 reg, u8 *out, u32 magic)
 {
-    int ret = regmap_raw_read(state->regmap, reg, out, 64);
+    int ret;
+    u8 word[2];
+    if (reg == D585_V2_CAP) {
+        ret = regmap_raw_read(state->regmap, reg, word, 2);
+        if (ret) return ret;
+        if (get_unaligned_le16(word) != (u16)magic) return -EOPNOTSUPP;
+        ret = regmap_raw_read(state->regmap, reg + 2, word, 2);
+        if (ret) return ret;
+        if (get_unaligned_le16(word) != (u16)(magic >> 16)) return -EOPNOTSUPP;
+    }
+    ret = regmap_raw_read(state->regmap, reg, out, 64);
     if (ret) return ret;
     if (get_unaligned_le32(out) != magic || get_unaligned_le16(out + 4) != 2 ||
         get_unaligned_le16(out + 6) != 64 ||
@@ -74,7 +83,7 @@ static int d585_v2_cap_probe(struct ds5 *state, u8 cap[64])
     int ret = -ETIMEDOUT;
     for (attempt = 0; attempt < 4 && time_before(jiffies, deadline); attempt++) {
         ret = d585_v2_read(state, D585_V2_CAP, cap, 0x32434447);
-        if (!ret) return 0;
+        if (!ret || ret == -EOPNOTSUPP) return ret;
         if (signal_pending(current)) return -ERESTARTSYS;
         if (attempt < 3 && msleep_interruptible(20)) return -ERESTARTSYS;
     }
@@ -89,9 +98,10 @@ static int d585_v2_ack(struct ds5 *state, u8 *out, bool match)
     if (!v || get_unaligned_le64(out + 8) != v->boot) return -ESTALE;
     if (get_unaligned_le64(out + 16) != v->session ||
         get_unaligned_le32(out + 32) != v->total) return -ENOMSG;
-    if (get_unaligned_le16(out + 36) > 7) return -EPROTO;
-    /* Keep a Firmware terminal error distinct from a transient bus EIO. */
-    if (get_unaligned_le16(out + 38)) return -EREMOTEIO;
+    if (get_unaligned_le16(out + 36) > 7 ||
+        !!(get_unaligned_le16(out + 58) & 0x40) != !!v->kind) return -EPROTO;
+    /* I2C itself can return -EREMOTEIO. A terminal ACK is a protocol outcome. */
+    if (get_unaligned_le16(out + 38)) return -EPROTO;
     return 0;
 }
 static void d585_v2_control(struct d585_dfu_v2 *v, u16 command)
@@ -146,7 +156,7 @@ static int d585_v2_send_block(struct ds5 *state)
             }
             if (next != v->sequence || bytes != v->accepted) return -EIO;
         } else if (ret == -ENODEV || ret == -ESTALE || ret == -ENOMSG ||
-                   ret == -EPROTO || ret == -EREMOTEIO) return ret;
+                   ret == -EPROTO) return ret;
         if (attempt < 3) {
             static const unsigned int delay[] = {20, 50, 100};
             if (msleep_interruptible(delay[attempt])) return -ERESTARTSYS;
@@ -179,7 +189,7 @@ failed:
  * exchange: four attempts total (write + read), never a BEGIN or allocation.
  * A CRC-valid nonce/PID/boot-bound NO_ACTIVE_SESSION response is mandatory
  * for basic fallback. A timeout is RECOVERY_REQUIRED, not absence of V2. */
-static int d585_v2_negotiate(struct ds5 *state, u16 mode, u64 boot, u64 *nonce)
+static int d585_v2_negotiate(struct ds5 *state, u16 mode, u64 boot, u16 pid, u64 *nonce)
 {
     u8 request[64] = {0}, response[64];
     unsigned long deadline = jiffies + msecs_to_jiffies(2000);
@@ -191,7 +201,7 @@ static int d585_v2_negotiate(struct ds5 *state, u16 mode, u64 boot, u64 *nonce)
     put_unaligned_le16(2, request + 4); put_unaligned_le16(1, request + 6);
     put_unaligned_le64(id, request + 8); put_unaligned_le64(boot, request + 16);
     put_unaligned_le16(mode, request + 24);
-    put_unaligned_le16(state->ds5_dev->d585_product_id, request + 26);
+    put_unaligned_le16(pid, request + 26);
     put_unaligned_le32(d585_v2_crc(request, 64, 60), request + 60);
     for (attempt = 0; attempt < 4 && time_before(jiffies, deadline); attempt++) {
         (void)regmap_raw_write(state->regmap, D585_V2_NEGOTIATE, request, 64);
@@ -200,7 +210,7 @@ static int d585_v2_negotiate(struct ds5 *state, u16 mode, u64 boot, u64 *nonce)
             get_unaligned_le16(response + 4) == 2 && get_unaligned_le16(response + 6) == 1 &&
             get_unaligned_le64(response + 8) == id && get_unaligned_le64(response + 16) &&
             (!boot || get_unaligned_le64(response + 16) == boot) &&
-            get_unaligned_le16(response + 26) == state->ds5_dev->d585_product_id &&
+            get_unaligned_le16(response + 26) == pid &&
             get_unaligned_le32(response + 60) == d585_v2_crc(response, 64, 60)) {
             if (get_unaligned_le16(response + 30)) return -EBUSY;
             if (get_unaligned_le16(response + 24) != mode ||
@@ -229,24 +239,30 @@ static int d585_v2_resolve_owner(struct ds5 *state, u64 boot)
     phase = get_unaligned_le16(ack + 36); flags = get_unaligned_le16(ack + 58);
     if (boot != camera->v2_quarantine_boot && phase == 0 &&
         !get_unaligned_le64(ack + 16) && !(flags & 0xf)) {
-        camera->v2_owner = NULL; camera->v2_quarantine_boot = 0;
+        camera->v2_owner = NULL; camera->v2_hwmc = false; camera->v2_quarantine_boot = 0;
         camera->v2_quarantine_session = 0; camera->v2_quarantine_total = 0;
         return 0;
     }
     if (phase == 0 && !get_unaligned_le64(ack + 16) && !(flags & 0xf)) {
-        camera->v2_owner = NULL; camera->v2_quarantine_boot = 0;
+        camera->v2_owner = NULL; camera->v2_hwmc = false; camera->v2_quarantine_boot = 0;
         camera->v2_quarantine_session = 0; camera->v2_quarantine_total = 0;
         return 0; /* positive same-boot proof that BEGIN was not accepted */
     }
     if (get_unaligned_le64(ack + 16) != camera->v2_quarantine_session ||
         get_unaligned_le32(ack + 32) != camera->v2_quarantine_total) return -EBUSY;
+    if (phase == 5 && (flags & 0x40) && !(flags & (4 | 8)) &&
+        !get_unaligned_le16(ack + 38)) {
+        camera->v2_owner = NULL; camera->v2_hwmc = false;
+        camera->v2_quarantine_boot = camera->v2_quarantine_session = 0;
+        camera->v2_quarantine_total = 0; return 0;
+    }
     if (phase == 5 && !(flags & (4 | 8)) && !get_unaligned_le16(ack + 38) &&
         !(s32)get_unaligned_le32(ack + 52)) {
         WRITE_ONCE(camera->v2_owner->dfu_dev.manifest_complete, true);
         return -EALREADY; /* FLASHED_WAIT_RESET; existing reset caller may activate. */
     }
     if ((phase == 6 || phase == 7 || phase == 0) && !(flags & (2 | 4 | 8))) {
-        camera->v2_owner = NULL; camera->v2_quarantine_boot = 0;
+        camera->v2_owner = NULL; camera->v2_hwmc = false; camera->v2_quarantine_boot = 0;
         camera->v2_quarantine_session = 0; camera->v2_quarantine_total = 0;
         return 0;
     }
@@ -261,19 +277,29 @@ static int d585_v2_begin_kernel(struct ds5 *state, const struct d585_v2_begin *m
     unsigned long deadline = jiffies + msecs_to_jiffies(5000);
     int ret;
     if (state->dfu_v2) return -EBUSY;
-    if (begin.version != 2 || begin.flags || !begin.size || begin.size > 25524288) return -EINVAL;
+    if (begin.version != 2 || begin.flags > 1 || !begin.size ||
+        begin.size > (begin.flags ? 1024 : 25524288)) return -EINVAL;
+    /* The direct DFU ioctl bypasses file staging's first-write reservation. */
+    if (!begin.flags && (state->ds5_dev->dfu_stream_starting ||
+        READ_ONCE(state->ds5_dev->depth_streaming) || READ_ONCE(state->ds5_dev->rgb_streaming) ||
+        READ_ONCE(state->ds5_dev->ir_streaming) || READ_ONCE(state->ds5_dev->imu_streaming))) return -EBUSY;
     v = kzalloc(sizeof(*v), GFP_KERNEL);
     if (!v) return -ENOMEM;
     ret = d585_v2_cap_probe(state, v->cap);
     if (ret) goto free_context;
-    if (get_unaligned_le16(v->cap + 16) != READ_ONCE(state->ds5_dev->d585_product_id) ||
+    if ((READ_ONCE(state->ds5_dev->d585_product_id) &&
+         get_unaligned_le16(v->cap + 16) != READ_ONCE(state->ds5_dev->d585_product_id)) ||
         (get_unaligned_le16(v->cap + 18) & 0xf) != 0xf ||
         get_unaligned_le16(v->cap + 24) != 1024 || get_unaligned_le16(v->cap + 26) != 32 ||
         begin.size > get_unaligned_le32(v->cap + 20)) { ret = -EINVAL; goto free_context; }
     v->boot = get_unaligned_le64(v->cap + 8);
     if (!v->boot) { ret = -EINVAL; goto free_context; }
     if (expected_boot && expected_boot != v->boot) { ret = -ESTALE; goto free_context; }
-    if (state->ds5_dev->hwmc_owner) { ret = -EBUSY; goto free_context; }
+    if (begin.flags && (get_unaligned_le16(v->cap + 44) < 2 ||
+        !(get_unaligned_le16(v->cap + 18) & 0x80) ||
+        get_unaligned_le32(v->cap + 48) != 1024 || get_unaligned_le32(v->cap + 52) != 1024)) {
+        ret = -EOPNOTSUPP; goto free_context;
+    }
     /* Resolve any former session before choosing terms for the next one. */
     if (state->ds5_dev->v2_quarantine_boot) {
         ret = d585_v2_resolve_owner(state, v->boot);
@@ -283,20 +309,22 @@ static int d585_v2_begin_kernel(struct ds5 *state, const struct d585_v2_begin *m
         ret = -EBUSY; goto free_context;
     }
     if (get_unaligned_le16(v->cap + 18) & 0x40) {
-        ret = d585_v2_negotiate(state, 2, v->boot, &v->negotiation_nonce);
+        ret = d585_v2_negotiate(state, 2, v->boot, get_unaligned_le16(v->cap + 16), &v->negotiation_nonce);
         if (ret) goto free_context;
     }
     do { v->session = get_random_u64(); } while (!v->session);
-    v->total = begin.size;
+    v->total = begin.size; v->kind = begin.flags;
     v->receive_deadline = jiffies + msecs_to_jiffies(max_t(u64, 300,
         120 + DIV_ROUND_UP_ULL(v->total, 8192)) * 1000);
     put_unaligned_le32(0x32464447, v->control); put_unaligned_le16(2, v->control + 4);
     put_unaligned_le64(v->session, v->control + 8); put_unaligned_le32(v->total, v->control + 20);
     memcpy(v->control + 24, begin.md5, 16);
     put_unaligned_le16(get_unaligned_le16(v->cap + 16), v->control + 40);
+    put_unaligned_le16(v->kind, v->control + 42);
     put_unaligned_le64(v->boot, v->control + 44);
     put_unaligned_le64(v->negotiation_nonce, v->control + 52); d585_v2_control(v, 1);
     state->dfu_v2 = v; state->ds5_dev->v2_owner = state;
+    state->ds5_dev->v2_hwmc = !!v->kind;
     {
     unsigned int attempt = 0, polls = 0;
     bool preparing = false;
@@ -313,10 +341,11 @@ static int d585_v2_begin_kernel(struct ds5 *state, const struct d585_v2_begin *m
                 get_unaligned_le32(ack + 40) || get_unaligned_le16(ack + 56)) {
                 ret = -EPROTO; break;
             }
-            state->dfu_dev.dfu_state_flag = DS5_DFU_IN_PROGRESS; return 0;
+            if (!v->kind) state->dfu_dev.dfu_state_flag = DS5_DFU_IN_PROGRESS;
+            return 0;
         }
         if (signal_pending(current)) { ret = -ERESTARTSYS; break; }
-        if (ret == -ENODEV || ret == -ESTALE || ret == -EPROTO || ret == -EREMOTEIO) break;
+        if (ret == -ENODEV || ret == -ESTALE || ret == -EPROTO) break;
         /* READY wait only; DATA ready-path has no sleep. */
         if (msleep_interruptible(20)) { ret = -ERESTARTSYS; break; }
     }
@@ -331,6 +360,7 @@ static int d585_v2_begin_session(struct ds5 *state, unsigned long arg)
 {
     struct d585_v2_begin begin;
     if (copy_from_user(&begin, (void __user *)arg, sizeof(begin))) return -EFAULT;
+    if (begin.flags) return -EINVAL;
     return d585_v2_begin_kernel(state, &begin, 0);
 }
 static int d585_v2_finish(struct ds5 *state)
@@ -342,7 +372,7 @@ static int d585_v2_finish(struct ds5 *state)
     if (!v->finish_submitted) {
         if (v->failed || v->consumed != v->total || v->accepted != v->total || v->fill) return -EINVAL;
         d585_v2_control(v, 2); v->finish_submitted = true;
-        v->finish_deadline = jiffies + msecs_to_jiffies(330000);
+        v->finish_deadline = jiffies + msecs_to_jiffies(v->kind ? DS5_HWMC_MAX_TIME : 330000);
         v->stage_deadline = jiffies + msecs_to_jiffies(5000);
         v->finish_phase = 2; v->finish_attempts = 0;
     }
@@ -367,8 +397,9 @@ static int d585_v2_finish(struct ds5 *state)
         }
         mutex_unlock(&state->ds5_dev->v2_lock);
         if (ret == -ENODEV || ret == -ESTALE || ret == -ENOMSG ||
-            ret == -EPROTO || ret == -EREMOTEIO) return ret;
+            ret == -EPROTO) return ret;
         if (!ret && get_unaligned_le16(ack + 36) == 5) {
+            if (v->kind) return 0;
             if ((s32)get_unaligned_le32(ack + 52)) return -EIO;
             state->dfu_dev.dfu_state_flag = DS5_DFU_DONE;
             WRITE_ONCE(state->dfu_dev.manifest_complete, true); return 0;
@@ -376,7 +407,8 @@ static int d585_v2_finish(struct ds5 *state)
         if (!ret && get_unaligned_le16(ack + 36) == 7) return -ECANCELED;
         if (time_after_eq(jiffies, v->finish_deadline) ||
             time_after_eq(jiffies, v->stage_deadline)) return -ETIMEDOUT;
-        if (msleep_interruptible(!ret && get_unaligned_le16(ack + 36) == 4 ? 1000 : 100))
+        if (v->kind) msleep_range(1); /* Existing HWMC poll cadence. */
+        else if (msleep_interruptible(!ret && get_unaligned_le16(ack + 36) == 4 ? 1000 : 100))
             return -ERESTARTSYS;
     }
 }
@@ -423,10 +455,12 @@ static long d585_v2_ioctl(struct file *file, unsigned int command, unsigned long
         return ret;
     }
     if (mutex_lock_interruptible(&state->lock)) return -ERESTARTSYS;
+    mutex_lock(&state->ds5_dev->hwmc_lock);
     /* The transparent file adapter owns its session. Bench controls must
      * not start/cancel another session behind its staging/job lifecycle.
      */
-    if (state->dfu_compat && command != D585_V2_CAPS && command != D585_V2_STATUS) {
+    if ((state->dfu_compat || (state->dfu_v2 && state->dfu_v2->kind)) &&
+        command != D585_V2_CAPS && command != D585_V2_STATUS) {
         ret = -EBUSY;
         goto out;
     }
@@ -450,6 +484,7 @@ static long d585_v2_ioctl(struct file *file, unsigned int command, unsigned long
     }
     mutex_unlock(&state->ds5_dev->v2_lock);
 out:
+    mutex_unlock(&state->ds5_dev->hwmc_lock);
     mutex_unlock(&state->lock); return ret;
 }
 static void d585_v2_close(struct ds5 *state)
@@ -461,106 +496,138 @@ static void d585_v2_close(struct ds5 *state)
         state->dfu_v2->boot : 0;
     state->ds5_dev->v2_quarantine_session = state->ds5_dev->v2_owner ? state->dfu_v2->session : 0;
     state->ds5_dev->v2_quarantine_total = state->ds5_dev->v2_owner ? state->dfu_v2->total : 0;
+    if (!state->ds5_dev->v2_owner) state->ds5_dev->v2_hwmc = false;
     kfree(state->dfu_v2); state->dfu_v2 = NULL;
     mutex_unlock(&state->ds5_dev->v2_lock);
-    /* A subsequent BEGIN must prove a new firmware boot before reuse. */
+    /* A subsequent BEGIN requires positive terminal or new-boot proof. */
 }
 
-/* A dead HWMC caller cannot hold its response reservation forever.
- * Drain only a terminal response, never replay its command or discard a live
- * caller's data. A nonterminal/unreadable result returns bounded EBUSY/error. */
-static int d585_dfu_hwmc_reconcile_locked(struct ds5 *state)
+static int d585_v2_md5(const u8 *image, size_t size, u8 out[16])
 {
-    struct ds5_dev *camera = state->ds5_dev;
-    struct pid *pid;
-    struct task_struct *task;
-    u8 word[2], response[1028];
-    u16 status, length;
+    struct crypto_shash *tfm = crypto_alloc_shash("md5", 0, 0);
+    struct shash_desc *desc;
     int ret;
-    if (!camera->hwmc_owner) return 0;
-    /* task_tgid_nr() is global; do not reinterpret it in a container's
-     * namespace and accidentally drain a still-live caller's response. */
-    rcu_read_lock();
-    pid = get_pid(find_pid_ns(camera->hwmc_tgid, &init_pid_ns));
-    rcu_read_unlock();
-    task = pid ? get_pid_task(pid, PIDTYPE_TGID) : NULL;
-    if (pid) put_pid(pid);
-    if (task) { put_task_struct(task); return -EBUSY; }
-    ret = regmap_raw_read(state->regmap, DS5_HWMC_STATUS, word, 2);
-    if (ret) return ret;
-    status = get_unaligned_le16(word);
-    if (status != 0 && status != 1) return -EBUSY;
-    ret = regmap_raw_read(state->regmap, DS5_HWMC_RESP_LEN, word, 2);
-    if (ret) return ret;
-    length = get_unaligned_le16(word);
-    if (length > sizeof(response)) return -EPROTO;
-    if (length) {
-        ret = regmap_raw_read(state->regmap, DS5_HWMC_DATA, response, length);
-        if (ret) return ret;
-    }
-    camera->hwmc_owner = NULL; camera->hwmc_response_len = 0;
-    return 0;
+    if (IS_ERR(tfm)) return PTR_ERR(tfm);
+    desc = kmalloc(sizeof(*desc) + crypto_shash_descsize(tfm), GFP_KERNEL);
+    if (!desc) { crypto_free_shash(tfm); return -ENOMEM; }
+    desc->tfm = tfm;
+    ret = crypto_shash_digest(desc, image, size, out);
+    kfree(desc); crypto_free_shash(tfm); return ret;
 }
-
-/* All helpers are inert for D400, recovery and default-off deployments. */
-static bool d585_dfu_selected(struct ds5 *state)
+/* Called under the camera hwmc_lock. No session mutex is held over backend
+ * execution: sibling status queries and the DFU adapter take it per exchange. */
+static int d585_v2_hwmc_xfer(struct ds5 *state, u16 length, const struct hwm_cmd *cmd,
+                           u8 *data, u16 capacity, u16 *data_len,
+                           bool raw_response, bool allow_empty)
 {
-    return d585_v2_eligible(state);
+    struct d585_v2_begin begin = { .version = 2, .flags = 1, .size = length };
+    struct ds5_dev *camera = state->ds5_dev;
+    struct d585_dfu_v2 *v;
+    u8 *response;
+    u8 ack[64];
+    size_t pos;
+    u32 size, crc;
+    unsigned int attempt;
+    bool completed = false;
+    int ret;
+    if (data_len) *data_len = 0;
+    ret = d585_v2_md5((const u8 *)cmd, length, begin.md5);
+    if (ret) return ret;
+    mutex_lock(&camera->v2_lock);
+    ret = d585_v2_begin_kernel(state, &begin, 0);
+    mutex_unlock(&camera->v2_lock);
+    if (ret) goto close;
+    v = state->dfu_v2;
+    for (pos = 0; pos < length; pos += D585_V2_PAYLOAD) {
+        size_t count = min_t(size_t, length - pos, D585_V2_PAYLOAD);
+        memcpy(v->staging, (const u8 *)cmd + pos, count);
+        v->fill = count; v->consumed += count;
+        ret = d585_v2_send_block(state);
+        if (ret) goto close;
+    }
+    ret = d585_v2_finish(state);
+    if (ret) goto close;
+    completed = true;
+    size = get_unaligned_le32(v->last_ack + 48);
+    crc = get_unaligned_le32(v->last_ack + 52);
+    if (size > 1024 || (!size && !allow_empty) || (size && size < 4)) {
+        ret = -EPROTO; goto close;
+    }
+    response = kmalloc(max_t(u32, 1, size), GFP_KERNEL);
+    if (!response) { ret = -ENOMEM; goto close; }
+    ret = -EBADMSG;
+    for (attempt = 0; attempt < 4; attempt++) {
+        mutex_lock(&camera->v2_lock);
+        ret = size ? regmap_raw_read(state->regmap, D585_V2_RESPONSE, response, size) : 0;
+        if (!ret) ret = d585_v2_ack(state, ack, true);
+        mutex_unlock(&camera->v2_lock);
+        if (!ret && get_unaligned_le16(ack + 36) == 5 &&
+            get_unaligned_le32(ack + 48) == size && get_unaligned_le32(ack + 52) == crc &&
+            (crc32_le(~0U, response, size) ^ ~0U) == crc) break;
+        if (!ret) ret = -EBADMSG;
+        if (attempt < 3) msleep(20);
+    }
+    /* Both native and raw callers receive the complete wire response,
+     * including its opcode. Only raw callers may receive a FW error word. */
+    if (!ret && size == sizeof(u32) && (s32)get_unaligned_le32(response) < 0 &&
+        (!raw_response || !data)) ret = -EREMOTEIO;
+    if (!ret && data) {
+        if (size > capacity) ret = -ENOBUFS;
+        else {
+            if (!size) memset(data, 0, capacity);
+            else memcpy(data, response, size);
+            if (data_len) *data_len = size;
+        }
+    }
+    kfree(response);
+close:
+    if (state->dfu_v2 && state->dfu_v2->kind) {
+        if (completed) {
+            /* FINISH already proved this session terminal. A later read
+             * failure cannot turn completed work into an uncertain BEGIN. */
+            mutex_lock(&camera->v2_lock);
+            camera->v2_owner = NULL; camera->v2_hwmc = false;
+            kfree(state->dfu_v2); state->dfu_v2 = NULL;
+            mutex_unlock(&camera->v2_lock);
+        } else d585_v2_close(state);
+    }
+    return ret;
 }
-static int d585_dfu_hwmc_lock(struct ds5 *state, u32 opcode)
+/* A completed DFU retains its shared result until activation. Only the
+ * existing GVD/reset path may bypass BEGIN, after positive terminal proof. */
+static int d585_v2_legacy_activation(struct ds5 *state, u32 opcode)
 {
     struct ds5_dev *camera = state->ds5_dev;
     u8 ack[64];
-    int ret;
-    if (!d585_dfu_selected(state)) return 0;
+    int ret = 0;
     mutex_lock(&camera->v2_lock);
-    if (camera->v2_quarantine_boot &&
-        !d585_v2_read(state, D585_V2_CAP, ack, 0x32434447))
-        (void)d585_v2_resolve_owner(state, get_unaligned_le64(ack + 8));
-    if (camera->v2_owner) {
-        if (opcode != 0x20 && opcode != 0x10) goto busy;
-        ret = d585_v2_read(state, D585_V2_ACK, ack, 0x32414447);
-        if (ret || get_unaligned_le16(ack + 36) != 5 ||
-            get_unaligned_le16(ack + 38) || (get_unaligned_le16(ack + 58) & (4 | 8)) ||
-            (s32)get_unaligned_le32(ack + 52)) goto busy;
-        WRITE_ONCE(camera->v2_owner->dfu_dev.manifest_complete, true);
+    if (camera->v2_quarantine_boot) {
+        ret = d585_v2_cap_probe(state, ack);
+        if (!ret) ret = d585_v2_resolve_owner(state, get_unaligned_le64(ack + 8));
+        if (ret && ret != -EALREADY) goto out;
+        ret = 0;
     }
-    if (camera->hwmc_owner && d585_dfu_hwmc_reconcile_locked(state)) goto busy;
-    camera->hwmc_owner = state; camera->hwmc_tgid = task_tgid_nr(current);
-    camera->hwmc_response_len = 0;
-    return 1; /* caller sends DATA/EXEC, then unlocks; reservation remains */
-busy:
-    mutex_unlock(&camera->v2_lock);
-    return -EBUSY;
-}
-static void d585_dfu_hwmc_unlock(struct ds5 *state)
-{
-    mutex_unlock(&state->ds5_dev->v2_lock);
-}
-static void d585_dfu_hwmc_complete(struct ds5 *state)
-{
-    struct ds5_dev *camera = state->ds5_dev;
-    if (!d585_dfu_selected(state)) return;
-    mutex_lock(&camera->v2_lock);
-    if (camera->hwmc_owner == state && camera->hwmc_tgid == task_tgid_nr(current)) {
-        camera->hwmc_owner = NULL; camera->hwmc_response_len = 0;
-    }
-    mutex_unlock(&camera->v2_lock);
-}
-static void d585_dfu_hwmc_read_done(struct ds5 *state, u16 reg,
-                                  const void *value, size_t len, int result)
-{
-    struct ds5_dev *camera = state->ds5_dev;
-    if (!d585_dfu_selected(state) || result ||
-        (reg != DS5_HWMC_RESP_LEN && reg != DS5_HWMC_DATA)) return;
-    mutex_lock(&camera->v2_lock);
-    if (camera->hwmc_owner == state && camera->hwmc_tgid == task_tgid_nr(current)) {
-        if (reg == DS5_HWMC_RESP_LEN && len >= 2)
-            camera->hwmc_response_len = get_unaligned_le16(value);
-        else if (reg == DS5_HWMC_DATA && camera->hwmc_response_len &&
-                 len >= camera->hwmc_response_len) {
-            camera->hwmc_owner = NULL; camera->hwmc_response_len = 0;
+    if (camera->v2_owner && !camera->v2_hwmc) {
+        ret = -EBUSY;
+        if ((opcode == 0x10 || opcode == 0x20) &&
+            !d585_v2_read(state, D585_V2_ACK, ack, 0x32414447) &&
+            get_unaligned_le16(ack + 36) == 5 && !get_unaligned_le16(ack + 38) &&
+            !(get_unaligned_le16(ack + 58) & (4 | 8 | 0x40)) &&
+            !(s32)get_unaligned_le32(ack + 52)) {
+            WRITE_ONCE(camera->v2_owner->dfu_dev.manifest_complete, true);
+            ret = 1;
         }
     }
-    mutex_unlock(&camera->v2_lock);
+out:
+    mutex_unlock(&camera->v2_lock); return ret;
+}
+/* A DFU file must not inspect or reuse the temporary HWMC context. The
+ * file owns its DFU context until close; hwmc_lock excludes BEGIN/close races. */
+static bool d585_v2_file_session(struct ds5 *state)
+{
+    bool owned;
+    if (!d585_v2_eligible(state)) return false;
+    mutex_lock(&state->ds5_dev->v2_lock);
+    owned = state->ds5_dev->v2_owner == state && !state->ds5_dev->v2_hwmc && state->dfu_v2;
+    mutex_unlock(&state->ds5_dev->v2_lock); return owned;
 }

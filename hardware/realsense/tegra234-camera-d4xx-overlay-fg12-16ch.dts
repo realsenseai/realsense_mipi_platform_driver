@@ -244,7 +244,7 @@
 				};
 
 				i2c@3180000 {
-					clock-frequency = <100000>;
+					clock-frequency = <400000>;
 					tca9546@70 {
 						status = "okay";
 						reg = <0x70>;
@@ -266,6 +266,7 @@
 								status = "okay";
 								reg = <0x29>;
 								compatible = "maxim,max96712";
+								maxim,fsync-from-mfp;
 								csi-mode = "2x4";
 								/* 4-lane CSI output towards the Jetson (1300 Mbps/lane). */
 								lane_cnt = <4>;

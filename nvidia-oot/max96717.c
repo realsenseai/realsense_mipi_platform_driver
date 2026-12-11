@@ -34,24 +34,27 @@
 #define MAX96717_MIPI_RX0_RESET 0x48
 #define MAX96717_MIPI_RX0_NORMAL 0x40
 
-#define MAX96717_2BE_ADDR 0x02BE
-#define MAX96717_2BF_ADDR 0x02BF
-#define MAX96717_2C0_ADDR 0x02C0
-#define MAX96717_2C1_ADDR 0x02C1
-#define MAX96717_2C2_ADDR 0x02C2
-#define MAX96717_2C3_ADDR 0x02C3
+/* MFPn GPIO_A; GPIO_B and GPIO_C follow it. */
+#define MAX96717_GPIO_A_ADDR(mfp)	(0x02BE + 3 * (mfp))
+#define MAX96717_NUM_MFP		11
+/* MFP6 returns the camera strobe while external sync is on. */
+#define MAX96717_STROBE_MFP		6
 
+#define MAX96717_I2C1_ADDR 0x41
 #define MAX96717_I2C4_ADDR 0x44
 #define MAX96717_I2C5_ADDR 0x45
+#define MAX96717_I2C_MST_BT_MASK 0x70
+#define MAX96717_I2C_FAST_PLUS_MST_BT (7 << 4)
 
-/* GPIO 0 config values - Receives ID 0x17 */
-#define MAX96717_2BE_ESYNC 0x24
-#define MAX96717_2BF_ESYNC 0x60
-#define MAX96717_2C0_ESYNC 0x57
-/* GPIO 1 config values - Receives ID 0x17 */
-#define MAX96717_2C1_ESYNC 0x24
-#define MAX96717_2C2_ESYNC 0x60
-#define MAX96717_2C3_ESYNC 0x57
+/* Sync receiver: RX on GMSL GPIO ID 0x17 (23), pin output enabled */
+#define MAX96717_SYNC_RX_A 0x24
+#define MAX96717_SYNC_RX_B 0x60
+#define MAX96717_SYNC_RX_C 0x57
+/* Released MFPn, its power-on state: high-Z with a 1 MOhm (RES_CFG, bit 7)
+ * pull-down, TX/RX IDs back to n */
+#define MAX96717_MFP_OFF_A		(MAX96717_GPIO_A_HIGH_Z | 0x80)
+#define MAX96717_MFP_OFF_B(mfp)		(0xA0 | (mfp))
+#define MAX96717_MFP_OFF_C(mfp)		(mfp)
 
 #define MAX96717_GPIO7_A_ADDR		0x02D3	/* MFP7 / pass-through SDA1 */
 #define MAX96717_GPIO7_B_ADDR		0x02D4
@@ -78,9 +81,15 @@ struct max96717 {
 	struct max96717_client_ctx g_client;
 	struct mutex lock;
 	bool pixel_mode;
+	bool i2c_fast_plus;
+	u8 i2c_saved_mst_bt;
 	/* bit[ser_vc_id] set while that pipe is streaming (set in set_pipe,
 	 * cleared in stream_stop). When it drops to 0 the MIPI RX is re-armed. */
 	u16 active_vc_mask;
+	/* Last-stream MIPI RX re-arm failed; complete it before arming any VC. */
+	bool rx_rearm_pending;
+	/* bit n: MFPn receives the external sync */
+	u16 sync_mfps;
 };
 
 static int max96717_write_reg(struct device *dev, u16 addr, u8 val)
@@ -98,6 +107,41 @@ static int max96717_write_reg(struct device *dev, u16 addr, u8 val)
 
 	return err;
 }
+
+/* Retain the original timing for teardown and failed-enable rollback. */
+int max96717_set_i2c_fast_plus_mode(struct device *dev, bool enable)
+{
+	struct max96717 *priv;
+	unsigned int value;
+	int err = 0;
+
+	if (!dev)
+		return -EINVAL;
+
+	priv = dev_get_drvdata(dev);
+	if (!priv || !priv->regmap)
+		return -ENODEV;
+
+	mutex_lock(&priv->lock);
+	if (enable || priv->i2c_fast_plus) {
+		err = regmap_read(priv->regmap, MAX96717_I2C1_ADDR, &value);
+		if (!err) {
+			if (enable && !priv->i2c_fast_plus) {
+				priv->i2c_saved_mst_bt = value & MAX96717_I2C_MST_BT_MASK;
+				priv->i2c_fast_plus = true;
+			}
+			value = (value & ~MAX96717_I2C_MST_BT_MASK) |
+				(enable ? MAX96717_I2C_FAST_PLUS_MST_BT :
+				 priv->i2c_saved_mst_bt);
+			err = max96717_write_reg(dev, MAX96717_I2C1_ADDR, value);
+			if (!err && !enable)
+				priv->i2c_fast_plus = false;
+		}
+	}
+	mutex_unlock(&priv->lock);
+	return err;
+}
+EXPORT_SYMBOL(max96717_set_i2c_fast_plus_mode);
 
 int max96717_setup_control(struct device *dev)
 {
@@ -142,6 +186,33 @@ error:
 }
 EXPORT_SYMBOL(max96717_setup_control);
 
+int max96717_check_control(struct device *dev)
+{
+	struct max96717 *priv = dev_get_drvdata(dev);
+	struct gmsl_link_ctx *g_ctx;
+	unsigned int i2c4, i2c5;
+	int err;
+
+	mutex_lock(&priv->lock);
+	g_ctx = priv->g_client.g_ctx;
+	if (!g_ctx) {
+		err = -EINVAL;
+		goto out;
+	}
+
+	err = regmap_read(priv->regmap, MAX96717_I2C4_ADDR, &i2c4);
+	if (!err)
+		err = regmap_read(priv->regmap, MAX96717_I2C5_ADDR, &i2c5);
+	/* A serializer power-cycle restarts it with a zero translation. */
+	if (!err && (i2c4 != (u8)(g_ctx->sdev_reg << 1) ||
+		     i2c5 != (u8)(g_ctx->sdev_def << 1)))
+		err = -ENOLINK;
+out:
+	mutex_unlock(&priv->lock);
+	return err;
+}
+EXPORT_SYMBOL(max96717_check_control);
+
 static int max96717_write_acc(struct device *dev, struct regmap *regmap,
 			     u16 addr, u8 val, int *err)
 {
@@ -157,27 +228,55 @@ static int max96717_write_acc(struct device *dev, struct regmap *regmap,
 	return *err;
 }
 
+static void max96717_write_mfp(struct device *dev, struct regmap *regmap,
+			       unsigned int mfp, u8 a, u8 b, u8 c, int *err)
+{
+	u16 addr = MAX96717_GPIO_A_ADDR(mfp);
+
+	max96717_write_acc(dev, regmap, addr, a, err);
+	max96717_write_acc(dev, regmap, addr + 1, b, err);
+	max96717_write_acc(dev, regmap, addr + 2, c, err);
+}
+
+int max96717_set_sync_mfps(struct device *dev, int mfp_a, int mfp_b)
+{
+	struct max96717 *priv = dev ? dev_get_drvdata(dev) : NULL;
+	int mfps[] = { mfp_a, mfp_b };
+	u16 mask = 0;
+	unsigned int i;
+
+	if (!priv)
+		return -EINVAL;
+
+	for (i = 0; i < ARRAY_SIZE(mfps); i++) {
+		if (mfps[i] == -1)
+			continue;
+		if (mfps[i] < 0 || mfps[i] >= MAX96717_NUM_MFP || mfps[i] == MAX96717_STROBE_MFP)
+			return -EINVAL;
+		mask |= BIT(mfps[i]);
+	}
+
+	mutex_lock(&priv->lock);
+	priv->sync_mfps = mask;
+	mutex_unlock(&priv->lock);
+
+	return 0;
+}
+EXPORT_SYMBOL(max96717_set_sync_mfps);
+
 int max96717_enable_gpio_tunneling(struct device *dev)
 {
 	struct max96717 *priv = dev_get_drvdata(dev);
+	unsigned int mfp;
 	int err = 0;
 
 	mutex_lock(&priv->lock);
 
-	/*
-	 * GPIO0 carries H_VSYNC_TRIG from the deserializer on RX channel 23,
-	 * GPIO1 carries RGB_FSYNC on the same channel (Currently unused),
-	 * GPIO6 returns the camera H_STROBE_OUT_1V8 signal on TX channel 31.
-	 */
-	/* GPIO 0 receiver */
-	max96717_write_acc(dev, priv->regmap, MAX96717_2BE_ADDR, MAX96717_2BE_ESYNC, &err);
-	max96717_write_acc(dev, priv->regmap, MAX96717_2BF_ADDR, MAX96717_2BF_ESYNC, &err);
-	max96717_write_acc(dev, priv->regmap, MAX96717_2C0_ADDR, MAX96717_2C0_ESYNC, &err);
-	/* GPIO 1 receiver */
-	max96717_write_acc(dev, priv->regmap, MAX96717_2C1_ADDR, MAX96717_2C1_ESYNC, &err);
-	max96717_write_acc(dev, priv->regmap, MAX96717_2C2_ADDR, MAX96717_2C2_ESYNC, &err);
-	max96717_write_acc(dev, priv->regmap, MAX96717_2C3_ADDR, MAX96717_2C3_ESYNC, &err);
-	/* GPIO 6 transmitter */
+	for (mfp = 0; mfp < MAX96717_NUM_MFP; mfp++)
+		if (priv->sync_mfps & BIT(mfp))
+			max96717_write_mfp(dev, priv->regmap, mfp, MAX96717_SYNC_RX_A,
+					   MAX96717_SYNC_RX_B, MAX96717_SYNC_RX_C, &err);
+	/* GPIO6 returns the camera H_STROBE_OUT_1V8 signal on TX channel 31. */
 	max96717_write_acc(dev, priv->regmap, MAX96717_GPIO6_A_ADDR, 0x27, &err);
 	max96717_write_acc(dev, priv->regmap, MAX96717_GPIO6_B_ADDR, 0x1F, &err);
 	max96717_write_acc(dev, priv->regmap, MAX96717_GPIO6_C_ADDR, 0x00, &err);
@@ -191,17 +290,16 @@ EXPORT_SYMBOL(max96717_enable_gpio_tunneling);
 int max96717_disable_gpio_tunneling(struct device *dev)
 {
 	struct max96717 *priv = dev_get_drvdata(dev);
+	unsigned int mfp;
 	int err = 0;
 
 	mutex_lock(&priv->lock);
 
-	/* Restore default SRC pin function — plain GPIO, no ESYNC tunneling */
-	max96717_write_acc(dev, priv->regmap, MAX96717_2BE_ADDR, 0x00, &err);
-	max96717_write_acc(dev, priv->regmap, MAX96717_2BF_ADDR, 0x00, &err);
-	max96717_write_acc(dev, priv->regmap, MAX96717_2C0_ADDR, 0x00, &err);
-	max96717_write_acc(dev, priv->regmap, MAX96717_2C1_ADDR, 0x00, &err);
-	max96717_write_acc(dev, priv->regmap, MAX96717_2C2_ADDR, 0x00, &err);
-	max96717_write_acc(dev, priv->regmap, MAX96717_2C3_ADDR, 0x00, &err);
+	/* Released sync pins go back to power-on, so none drives the camera. */
+	for (mfp = 0; mfp < MAX96717_NUM_MFP; mfp++)
+		if (priv->sync_mfps & BIT(mfp))
+			max96717_write_mfp(dev, priv->regmap, mfp, MAX96717_MFP_OFF_A,
+					   MAX96717_MFP_OFF_B(mfp), MAX96717_MFP_OFF_C(mfp), &err);
 	max96717_write_acc(dev, priv->regmap, MAX96717_GPIO6_A_ADDR, 0x99, &err);
 	max96717_write_acc(dev, priv->regmap, MAX96717_GPIO6_B_ADDR, 0xA6, &err);
 	max96717_write_acc(dev, priv->regmap, MAX96717_GPIO6_C_ADDR, 0x46, &err);
@@ -399,6 +497,7 @@ int max96717_init_settings(struct device *dev)
 	 * ensures a deserializer/link reset can't strand a stale bit and
 	 * permanently suppress the last-stream MIPI RX re-arm. */
 	priv->active_vc_mask = 0;
+	priv->rx_rearm_pending = false;
 
 	err |= max96717_set_registers(dev, gpio_release,
 				     ARRAY_SIZE(gpio_release));
@@ -436,6 +535,14 @@ int max96717_set_pipe(struct device *dev, int pipe_id,
 
 	mutex_lock(&priv->lock);
 
+	if (priv->rx_rearm_pending) {
+		err = max96717_mipi_rx_reset_pulse(dev);
+		if (err) {
+			mutex_unlock(&priv->lock);
+			return err;
+		}
+		priv->rx_rearm_pending = false;
+	}
 	priv->active_vc_mask |= (u16)BIT(vc_id);
 	mutex_unlock(&priv->lock);
 
@@ -461,6 +568,7 @@ int max96717_stream_stop(struct device *dev, u32 vc_id)
 		 * idle, so the next stream re-locks cleanly instead of wedging.
 		 */
 		err = max96717_mipi_rx_reset_pulse(dev);
+		priv->rx_rearm_pending = err != 0;
 		dev_dbg(dev, "%s: last stream stopped, MIPI RX re-armed (err %d)\n",
 			__func__, err);
 	}
