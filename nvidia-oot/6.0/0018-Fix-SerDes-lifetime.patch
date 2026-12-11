@@ -1,0 +1,186 @@
+diff --git a/drivers/media/i2c/max9295.c b/drivers/media/i2c/max9295.c
+index eaf1741..6669978 100644
+--- a/drivers/media/i2c/max9295.c
++++ b/drivers/media/i2c/max9295.c
+@@ -787,8 +787,6 @@ static void max9295_remove(struct i2c_client *client)
+ 		}
+ 		mutex_unlock(&max9295_primary_lock);
+ 		mutex_destroy(&priv->lock);
+-		i2c_unregister_device(client);
+-		client = NULL;
+ 	}
+ #if defined(NV_I2C_DRIVER_STRUCT_REMOVE_RETURN_TYPE_INT) /* Linux 6.1 */
+ 	return 0;
+diff --git a/drivers/media/i2c/max9296.c b/drivers/media/i2c/max9296.c
+index eca6f0b..6ba32e7 100644
+--- a/drivers/media/i2c/max9296.c
++++ b/drivers/media/i2c/max9296.c
+@@ -146,30 +146,26 @@ static int max9296_write_reg(struct device *dev,
+ 	return err;
+ }
+ 
+-static int max9296_get_sdev_idx(struct device *dev,
+-			struct device *s_dev, unsigned int *idx)
++static int max9296_get_sdev_idx_locked(struct device *dev,
++				       struct device *s_dev, unsigned int *idx)
+ {
+ 	struct max9296 *priv = dev_get_drvdata(dev);
+ 	unsigned int i;
+-	int err = 0;
+ 
+-	mutex_lock(&priv->lock);
+-	for (i = 0; i < priv->max_src; i++) {
++	lockdep_assert_held(&priv->lock);
++	for (i = 0; i < priv->num_src; i++) {
+ 		if (priv->sources[i].g_ctx->s_dev == s_dev)
+ 			break;
+ 	}
+-	if (i == priv->max_src) {
++	if (i == priv->num_src) {
+ 		dev_err(dev, "no sdev found\n");
+-		err = -EINVAL;
+-		goto ret;
++		return -EINVAL;
+ 	}
+ 
+ 	if (idx)
+ 		*idx = i;
+ 
+-ret:
+-	mutex_unlock(&priv->lock);
+-	return err;
++	return 0;
+ }
+ 
+ static void max9296_pipes_reset(struct max9296 *priv)
+@@ -316,11 +312,10 @@ int max9296_setup_link(struct device *dev, struct device *s_dev)
+ 	int err = 0;
+ 	unsigned int i = 0;
+ 
+-	err = max9296_get_sdev_idx(dev, s_dev, &i);
+-	if (err)
+-		return err;
+-
+ 	mutex_lock(&priv->lock);
++	err = max9296_get_sdev_idx_locked(dev, s_dev, &i);
++	if (err)
++		goto ret;
+ 
+ 	if (!priv->splitter_enabled) {
+ 		err = max9296_write_link(dev,
+@@ -344,11 +339,10 @@ int max9296_setup_control(struct device *dev, struct device *s_dev)
+ 	int err = 0;
+ 	unsigned int i = 0;
+ 
+-	err = max9296_get_sdev_idx(dev, s_dev, &i);
+-	if (err)
+-		return err;
+-
+ 	mutex_lock(&priv->lock);
++	err = max9296_get_sdev_idx_locked(dev, s_dev, &i);
++	if (err)
++		goto error;
+ 
+ 	if (!priv->link_setup) {
+ 		dev_err(dev, "%s: invalid state\n", __func__);
+@@ -441,7 +435,7 @@ int max9296_sdev_register(struct device *dev, struct gmsl_link_ctx *g_ctx)
+ 
+ 	mutex_lock(&priv->lock);
+ 
+-	if (priv->num_src > priv->max_src) {
++	if (priv->num_src >= priv->max_src) {
+ 		dev_err(dev,
+ 			"%s: MAX9296 inputs size exhausted\n", __func__);
+ 		err = -ENOMEM;
+@@ -516,10 +510,8 @@ int max9296_sdev_unregister(struct device *dev, struct device *s_dev)
+ 	}
+ 
+ 	for (i = 0; i < priv->num_src; i++) {
+-		if (s_dev == priv->sources[i].g_ctx->s_dev) {
+-			priv->sources[i].g_ctx = NULL;
++		if (s_dev == priv->sources[i].g_ctx->s_dev)
+ 			break;
+-		}
+ 	}
+ 
+ 	if (i == priv->num_src) {
+@@ -528,7 +520,10 @@ int max9296_sdev_unregister(struct device *dev, struct device *s_dev)
+ 		err = -EINVAL;
+ 		goto error;
+ 	}
++	for (; i + 1 < priv->num_src; i++)
++		priv->sources[i] = priv->sources[i + 1];
+ 	priv->num_src--;
++	memset(&priv->sources[priv->num_src], 0, sizeof(priv->sources[0]));
+ 
+ error:
+ 	mutex_unlock(&priv->lock);
+@@ -677,11 +672,11 @@ int max9296_start_streaming(struct device *dev, struct device *s_dev)
+ 	int err = 0;
+ 	unsigned int i = 0;
+ 
+-	err = max9296_get_sdev_idx(dev, s_dev, &i);
++	mutex_lock(&priv->lock);
++	err = max9296_get_sdev_idx_locked(dev, s_dev, &i);
+ 	if (err)
+-		return err;
++		goto ret;
+ 
+-	mutex_lock(&priv->lock);
+ 	g_ctx = priv->sources[i].g_ctx;
+ 
+ 	for (i = 0; i < g_ctx->num_streams; i++) {
+@@ -691,9 +686,9 @@ int max9296_start_streaming(struct device *dev, struct device *s_dev)
+ 			max9296_write_reg(dev, g_stream->des_pipe,
+ 						g_stream->st_id_sel);
+ 	}
++ret:
+ 	mutex_unlock(&priv->lock);
+-
+-	return 0;
++	return err;
+ }
+ EXPORT_SYMBOL(max9296_start_streaming);
+ 
+@@ -705,11 +700,11 @@ int max9296_stop_streaming(struct device *dev, struct device *s_dev)
+ 	int err = 0;
+ 	unsigned int i = 0;
+ 
+-	err = max9296_get_sdev_idx(dev, s_dev, &i);
++	mutex_lock(&priv->lock);
++	err = max9296_get_sdev_idx_locked(dev, s_dev, &i);
+ 	if (err)
+-		return err;
++		goto ret;
+ 
+-	mutex_lock(&priv->lock);
+ 	g_ctx = priv->sources[i].g_ctx;
+ 
+ 	for (i = 0; i < g_ctx->num_streams; i++) {
+@@ -720,9 +715,9 @@ int max9296_stop_streaming(struct device *dev, struct device *s_dev)
+ 						MAX9296_RESET_ST_ID);
+ 	}
+ 
++ret:
+ 	mutex_unlock(&priv->lock);
+-
+-	return 0;
++	return err;
+ }
+ EXPORT_SYMBOL(max9296_stop_streaming);
+ 
+@@ -734,11 +729,11 @@ int max9296_setup_streaming(struct device *dev, struct device *s_dev)
+ 	unsigned int i = 0;
+ 	u16 lane_ctrl_addr;
+ 
+-	err = max9296_get_sdev_idx(dev, s_dev, &i);
++	mutex_lock(&priv->lock);
++	err = max9296_get_sdev_idx_locked(dev, s_dev, &i);
+ 	if (err)
+-		return err;
++		goto ret;
+ 
+-	mutex_lock(&priv->lock);
+ 	if (priv->sources[i].st_enabled)
+ 		goto ret;
+ 
