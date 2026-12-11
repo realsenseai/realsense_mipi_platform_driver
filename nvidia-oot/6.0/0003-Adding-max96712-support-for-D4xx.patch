@@ -7,11 +7,11 @@ Add MAX96712 deserializer driver support for D4XX/D5XX cameras.
 
 Signed-off-by: ejgoldik <ehud.joseph.goldik@realsenseai.com>
 ---
- drivers/media/i2c/max96712.c | 1251 +++++++++++++++++++++++++++++++++-
- 1 file changed, 1216 insertions(+), 35 deletions(-)
+ drivers/media/i2c/max96712.c | 1275 ++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 1240 insertions(+), 35 deletions(-)
 
 diff --git a/drivers/media/i2c/max96712.c b/drivers/media/i2c/max96712.c
-index 8e237ee..c1e57e2 100644
+index 8e237ee..8e48836 100644
 --- a/drivers/media/i2c/max96712.c
 +++ b/drivers/media/i2c/max96712.c
 @@ -16,32 +16,191 @@
@@ -228,7 +228,7 @@ index 8e237ee..c1e57e2 100644
  	i2c_client = global_priv[channel]->i2c_client;
  	bak = i2c_client->addr;
  	i2c_client->addr = slaveAddr / 2;
-@@ -80,11 +236,56 @@ int max96712_read_reg_Dser(int slaveAddr, int channel,
+@@ -80,11 +236,67 @@ int max96712_read_reg_Dser(int slaveAddr, int channel,
  		dev_err(&i2c_client->dev, "%s: addr = 0x%x, val = 0x%x\n",
  				__func__, addr, *val);
  	}
@@ -260,14 +260,14 @@ index 8e237ee..c1e57e2 100644
 +	return err;
 +}
 +
-+static int max96712_write_slave_reg(struct max96712 *priv,
++/* Caller holds priv->lock. */
++static int __max96712_write_slave_reg(struct max96712 *priv,
 +			int ShortSlaveAddr, u16 addr, unsigned int val)
 +{
 +	struct i2c_client *i2c_client = priv->i2c_client;
 +	int err;
 +	int bak = i2c_client->addr;
 +
-+	mutex_lock(&priv->lock);
 +	i2c_client->addr = ShortSlaveAddr;
 +	err = regmap_write(priv->regmap, addr, val);
 +	i2c_client->addr = bak;
@@ -278,6 +278,17 @@ index 8e237ee..c1e57e2 100644
 +
 +	/* delay before next i2c command as required for SERDES link */
 +	usleep_range(100, 110);
++
++	return err;
++}
++
++static int max96712_write_slave_reg(struct max96712 *priv,
++			int ShortSlaveAddr, u16 addr, unsigned int val)
++{
++	int err;
++
++	mutex_lock(&priv->lock);
++	err = __max96712_write_slave_reg(priv, ShortSlaveAddr, addr, val);
 +	mutex_unlock(&priv->lock);
 +
 +	return err;
@@ -286,7 +297,7 @@ index 8e237ee..c1e57e2 100644
  static int max96712_read_reg(struct max96712 *priv,
  			u16 addr, unsigned int *val)
  {
-@@ -99,6 +300,20 @@ static int max96712_read_reg(struct max96712 *priv,
+@@ -99,6 +311,20 @@ static int max96712_read_reg(struct max96712 *priv,
  	return err;
  }
  
@@ -307,7 +318,7 @@ index 8e237ee..c1e57e2 100644
  
  static int max96712_stats_show(struct seq_file *s, void *data)
  {
-@@ -153,24 +368,6 @@ static const struct file_operations max96712_debugfs_fops = {
+@@ -153,24 +379,6 @@ static const struct file_operations max96712_debugfs_fops = {
  	.release = single_release,
  };
  
@@ -332,7 +343,7 @@ index 8e237ee..c1e57e2 100644
  static int max96712_debugfs_init(const char *dir_name,
  				struct dentry **d_entry,
  				struct dentry **f_entry,
-@@ -225,9 +422,106 @@ static int max96712_debugfs_init(const char *dir_name,
+@@ -225,9 +433,106 @@ static int max96712_debugfs_init(const char *dir_name,
  static  struct regmap_config max96712_regmap_config = {
  	.reg_bits = 16,
  	.val_bits = 8,
@@ -440,7 +451,7 @@ index 8e237ee..c1e57e2 100644
  #if defined(NV_I2C_DRIVER_STRUCT_PROBE_WITHOUT_I2C_DEVICE_ID_ARG) /* Linux 6.3 */
  static int max96712_probe(struct i2c_client *client)
  #else
-@@ -237,10 +531,16 @@ static int max96712_probe(struct i2c_client *client,
+@@ -237,10 +542,16 @@ static int max96712_probe(struct i2c_client *client,
  {
  	struct max96712 *priv;
  	int err = 0;
@@ -457,7 +468,7 @@ index 8e237ee..c1e57e2 100644
  	priv->i2c_client = client;
  	priv->regmap = devm_regmap_init_i2c(priv->i2c_client,
  				&max96712_regmap_config);
-@@ -249,15 +549,59 @@ static int max96712_probe(struct i2c_client *client,
+@@ -249,15 +560,59 @@ static int max96712_probe(struct i2c_client *client,
  			"regmap init failed: %ld\n", PTR_ERR(priv->regmap));
  		return -ENODEV;
  	}
@@ -522,7 +533,7 @@ index 8e237ee..c1e57e2 100644
  	err = max96712_debugfs_init(NULL, NULL, NULL, priv);
  	if (err)
  		return err;
-@@ -274,8 +618,11 @@ static int max96712_remove(struct i2c_client *client)
+@@ -274,8 +629,11 @@ static int max96712_remove(struct i2c_client *client)
  static void max96712_remove(struct i2c_client *client)
  #endif
  {
@@ -535,7 +546,7 @@ index 8e237ee..c1e57e2 100644
  		i2c_unregister_device(client);
  		client = NULL;
  	}
-@@ -284,13 +631,846 @@ static void max96712_remove(struct i2c_client *client)
+@@ -284,13 +642,859 @@ static void max96712_remove(struct i2c_client *client)
  #endif
  }
  
@@ -760,14 +771,23 @@ index 8e237ee..c1e57e2 100644
 +}
 +EXPORT_SYMBOL(max96712_release_pipe);
 +
-+static int max96712_reset_oneshot_link_mask(struct max96712 *priv, uint8_t link_mask)
++/* Caller holds priv->lock and owes the 100 ms settle. */
++static int __max96712_reset_oneshot_link_mask(struct max96712 *priv, uint8_t link_mask)
 +{
-+	int err = max96712_write_reg(priv, MAX96712_CTRL1_ADDR, link_mask);
++	return max96712_write_reg(priv, MAX96712_CTRL1_ADDR, link_mask);
++}
 +
-+	if (err)
-+		return err;
-+	msleep(100);
-+	return 0;
++/* Locks only the CTRL1 write: the slave-register helpers point the client
++ * at a serializer under priv->lock. */
++static void max96712_reset_oneshot_link_mask(struct max96712 *priv, uint8_t link_mask)
++{
++	int err;
++
++	mutex_lock(&priv->lock);
++	err = __max96712_reset_oneshot_link_mask(priv, link_mask);
++	mutex_unlock(&priv->lock);
++	if (!err)
++		msleep(100);
 +}
 +
 +void max96712_reset_oneshot(struct device *dev)
@@ -1253,7 +1273,10 @@ index 8e237ee..c1e57e2 100644
 +				   0xF0 | BIT(link_id));
 +	if (!err) {
 +		msleep(20);
-+		err = max96712_reset_oneshot_link_mask(priv, BIT(link_id));
++		err = __max96712_reset_oneshot_link_mask(priv, BIT(link_id));
++		/* Settled under the lock: the link stays isolated until restored. */
++		if (!err)
++			msleep(100);
 +	}
 +
 +	if (!err)
@@ -1263,8 +1286,9 @@ index 8e237ee..c1e57e2 100644
 +	 * deserializer reports link lock, restore the assigned non-zero alias.
 +	 */
 +	if (!err && target_addr != MAX9295_DEFAULT_ADDR) {
-+		err = max96712_write_slave_reg(priv, MAX9295_DEFAULT_ADDR, 0,
-+					       target_addr << 1);
++		/* priv->lock is held: the locked variant would deadlock. */
++		err = __max96712_write_slave_reg(priv, MAX9295_DEFAULT_ADDR, 0,
++						 target_addr << 1);
 +		if (!err)
 +			msleep(20);
 +	}
@@ -1383,7 +1407,7 @@ index 8e237ee..c1e57e2 100644
  	{ },
  };
  
-@@ -300,6 +1480,7 @@ static struct i2c_driver max96712_i2c_driver = {
+@@ -300,6 +1504,7 @@ static struct i2c_driver max96712_i2c_driver = {
  	.driver = {
  		.name = "max96712",
  		.owner = THIS_MODULE,
