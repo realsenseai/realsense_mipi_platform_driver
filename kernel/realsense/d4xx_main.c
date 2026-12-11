@@ -19,12 +19,14 @@
  */
 
 #include <linux/bitops.h>
+#include <linux/crc32.h>
 #include <linux/delay.h>
 #include <linux/gpio.h>
 #include <linux/i2c.h>
 #include <linux/kernel.h>
 #include <linux/media.h>
 #include <linux/module.h>
+#include <linux/compat.h>
 #include <linux/of_gpio.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
@@ -523,6 +525,7 @@ static void ds5_init_global_slots_once(void)
 	for (i = 0; i < MAX_DS5_NUM; i++) {
 		mutex_init(&ds5_inited[i].lock);
 		mutex_init(&ds5_inited[i].hwmc_lock);
+		mutex_init(&ds5_inited[i].v2_lock);
 	}
 
 	ds5_slots_inited = true;
@@ -651,6 +654,7 @@ static void ds5_init_global_slots_once(void)
 	if (!ds5_slots_inited) {
 		mutex_init(&ds5_inited[0].lock);
 		mutex_init(&ds5_inited[0].hwmc_lock);
+		mutex_init(&ds5_inited[0].v2_lock);
 		ds5_slots_inited = true;
 	}
 	mutex_unlock(&ds5_slots_lock__);
@@ -3441,6 +3445,203 @@ static int ds5_hwmc_send_dfu(struct ds5 *state, u16 cmd_len,
 	return ret;
 }
 
+#define DS5_HWMC_V2_DATA		0x4b00
+#define DS5_HWMC_V2_METADATA		0x4b04
+#define DS5_HWMC_V2_EXEC		0x4b0c
+#define DS5_HWMC_V2_RESPONSE		0x4b10
+#define DS5_HWMC_V2_MAGIC		0x324d5748
+#define DS5_HWMC_V2_STAGED		1
+#define DS5_HWMC_V2_RUNNING		2
+#define DS5_HWMC_V2_COMPLETE		3
+
+struct ds5_hwmc_v2_metadata {
+	__le32 magic;
+	__le32 generation;
+	__le32 phase;
+	__le32 response_len;
+	__le32 request_crc;
+	__le32 response_crc;
+	__le32 metadata_crc;
+};
+
+static u32 ds5_hwmc_v2_crc(const void *buf, size_t len)
+{
+	return crc32_le(~0U, buf, len) ^ ~0U;
+}
+
+static int ds5_hwmc_v2_read_metadata(struct ds5 *state,
+				     struct ds5_hwmc_v2_metadata *meta,
+				     bool probe, bool poll)
+{
+	bool all_ff = true;
+	u16 magic;
+	int attempt, ret;
+
+	for (attempt = 0; attempt < 2; attempt++) {
+		if (probe) {
+			/* Legacy FW may load only one word for an unmapped register.
+			 * Check the low magic word before clocking the full metadata;
+			 * the read below validates the complete magic and CRC.
+			 */
+			ret = ds5_read(state, DS5_HWMC_V2_METADATA, &magic);
+			if (ret)
+				return ret;
+			if (magic != (DS5_HWMC_V2_MAGIC & 0xffff)) {
+				if (magic != 0xffff)
+					all_ff = false;
+				continue;
+			}
+		}
+		if (poll) {
+			ds5_dfu_read_lock(&ds5_io_sem);
+			ret = ds5_check_i2c_access(state, true);
+			if (!ret) {
+				ret = regmap_raw_read(state->regmap, DS5_HWMC_V2_METADATA,
+						      meta, sizeof(*meta));
+				/* Retry bus faults under the completion deadline, but
+				 * preserve permanent admission errors above.
+				 */
+				if (ret == -EIO || ret == -EREMOTEIO || ret == -ETIMEDOUT)
+					ret = -EAGAIN;
+			}
+			ds5_dfu_read_unlock(&ds5_io_sem);
+		} else {
+			ret = ds5_raw_read(state, DS5_HWMC_V2_METADATA, meta, sizeof(*meta));
+		}
+		if (ret)
+			return ret;
+		if (le32_to_cpu(meta->magic) == DS5_HWMC_V2_MAGIC &&
+		    le32_to_cpu(meta->phase) <= DS5_HWMC_V2_COMPLETE &&
+		    le32_to_cpu(meta->metadata_crc) == ds5_hwmc_v2_crc(meta,
+			offsetof(struct ds5_hwmc_v2_metadata, metadata_crc)))
+			return 0;
+		if (memchr_inv(meta, 0xff, sizeof(*meta)))
+			all_ff = false;
+	}
+
+	/* Legacy firmware fills a read of the unimplemented register with FF. */
+	return probe && all_ff ? -EOPNOTSUPP : -EBADMSG;
+}
+
+static int ds5_hwmc_v2_xfer(struct ds5 *state, u16 cmd_len,
+			    const struct hwm_cmd *cmd, unsigned char *data,
+			    u16 data_size, u16 *data_len, bool raw_response,
+			    bool allow_empty,
+			    struct ds5_hwmc_v2_metadata *meta)
+{
+	const u32 before = le32_to_cpu(meta->generation);
+	const u32 request_crc = ds5_hwmc_v2_crc(cmd, cmd_len);
+	const bool want_data = data;
+	unsigned long timeout;
+	u32 generation, response_len, phase;
+	__le32 exec[2], word;
+	bool exec_retried = false;
+	int attempt, ret, exec_ret;
+
+	if (data_len)
+		*data_len = 0;
+	if (le32_to_cpu(meta->phase) == DS5_HWMC_V2_RUNNING)
+		return -EBUSY;
+
+	for (attempt = 0; attempt < 2; attempt++) {
+		ret = ds5_raw_write(state, DS5_HWMC_V2_DATA, cmd, cmd_len);
+		if (ret)
+			return ret;
+		ret = ds5_hwmc_v2_read_metadata(state, meta, false, false);
+		if (ret)
+			return ret;
+		generation = le32_to_cpu(meta->generation);
+		if (generation != before)
+			break;
+	}
+	if (generation == before)
+		return -EIO;
+	if (le32_to_cpu(meta->phase) != DS5_HWMC_V2_STAGED ||
+	    le32_to_cpu(meta->request_crc) != request_crc)
+		return -EBADMSG;
+
+	exec[0] = cpu_to_le32(generation);
+	exec[1] = cpu_to_le32(~generation);
+	timeout = jiffies + msecs_to_jiffies(DS5_HWMC_MAX_TIME);
+	exec_ret = ds5_raw_write(state, DS5_HWMC_V2_EXEC, exec, sizeof(exec));
+
+	for (;;) {
+		ret = ds5_hwmc_v2_read_metadata(state, meta, false, true);
+		if (ret) {
+			if (ret != -EAGAIN)
+				return ret;
+			if (!time_before(jiffies, timeout))
+				return -ETIMEDOUT;
+			msleep_range(1);
+			continue;
+		}
+		if (le32_to_cpu(meta->generation) != generation ||
+		    le32_to_cpu(meta->request_crc) != request_crc)
+			return -EBADMSG;
+
+		phase = le32_to_cpu(meta->phase);
+		if (phase == DS5_HWMC_V2_COMPLETE)
+			break;
+		if (!time_before(jiffies, timeout))
+			return -ETIMEDOUT;
+		if (phase == DS5_HWMC_V2_STAGED) {
+			if (exec_ret)
+				return exec_ret;
+			if (exec_retried)
+				return -EIO;
+			/* DATA is still staged for this generation, so EXEC did not run. */
+			exec_retried = true;
+			exec_ret = ds5_raw_write(state, DS5_HWMC_V2_EXEC, exec, sizeof(exec));
+		} else if (phase == DS5_HWMC_V2_RUNNING) {
+			msleep_range(1);
+		} else {
+			return -EBADMSG;
+		}
+	}
+
+	response_len = le32_to_cpu(meta->response_len);
+	if (want_data && !response_len && allow_empty) {
+		/* The CRC of an empty payload is zero; no response bytes are read. */
+		if (le32_to_cpu(meta->response_crc))
+			return -EBADMSG;
+		memset(data, 0, data_size);
+		return 0;
+	}
+	if (response_len < sizeof(u32))
+		return -ENODATA;
+	if (!want_data) {
+		/*
+		 * Callers without a buffer need only the outcome. FW reports an
+		 * error as one negative word, so a longer response succeeded.
+		 */
+		if (response_len != sizeof(word))
+			return 0;
+		data = (unsigned char *)&word;
+		data_size = sizeof(word);
+	}
+	if (response_len > data_size)
+		return -ENOBUFS;
+
+	for (attempt = 0; attempt < 2; attempt++) {
+		ret = ds5_raw_read(state, DS5_HWMC_V2_RESPONSE, data, response_len);
+		if (ret)
+			return ret;
+		if (ds5_hwmc_v2_crc(data, response_len) == le32_to_cpu(meta->response_crc))
+			break;
+	}
+	if (attempt == 2)
+		return -EBADMSG;
+
+	/* Match the legacy mailbox: only raw controls receive the FW error word. */
+	memcpy(&word, data, sizeof(word));
+	if ((!raw_response || !want_data) && response_len == sizeof(word) &&
+	    (s32)le32_to_cpu(word) < 0)
+		return -EREMOTEIO;
+	if (data_len)
+		*data_len = response_len;
+	return 0;
+}
+
 /*
  * HKR exposes one HW-monitor engine for the whole camera, while Linux exposes
  * it through multiple V4L2 subdevices.  Serialize the complete transaction,
@@ -3450,15 +3651,41 @@ static int ds5_hwmc_send_dfu(struct ds5 *state, u16 cmd_len,
 /* Caller holds hwmc_lock. Native controls return FW errors as errno; raw
  * HWMC controls preserve the firmware response word for librealsense. The
  * native LOG caller opts into empty responses through allow_empty. */
+static bool d585_v2_eligible(struct ds5 *state);
+static int d585_v2_legacy_activation(struct ds5 *state, u32 opcode);
+static int d585_v2_hwmc_xfer(struct ds5 *state, u16 length, const struct hwm_cmd *cmd,
+                           u8 *data, u16 capacity, u16 *data_len,
+                           bool raw_response, bool allow_empty);
+
 static int ds5_hwmc_xfer_locked(struct ds5 *state, u16 cmd_len,
 			      const struct hwm_cmd *cmd, unsigned char *data,
 			      u16 data_size, u16 *data_len, bool raw_response,
 			      bool allow_empty)
 {
+	struct ds5_hwmc_v2_metadata meta;
 	int ret, fw_error;
 
 	if (cmd_len < sizeof(*cmd) || cmd_len > DS5_HWMC_BUFFER_SIZE)
 		return -EINVAL;
+	if (d585_v2_eligible(state)) {
+        ret = d585_v2_legacy_activation(state, cmd->opcode);
+        if (ret < 0) return ret;
+        if (!ret) return d585_v2_hwmc_xfer(state, cmd_len, cmd, data, data_size,
+                                         data_len, raw_response, allow_empty);
+    }
+	/*
+	 * The tagged mailbox runs each command at most once, so lost writes and
+	 * reads of any command can be retried. Legacy FW lacks it.
+	 */
+	if (ds5_is_d58x(state)) {
+		ret = ds5_hwmc_v2_read_metadata(state, &meta, true, false);
+		if (ret != -EOPNOTSUPP) {
+			if (ret)
+				return ret;
+			return ds5_hwmc_v2_xfer(state, cmd_len, cmd, data, data_size,
+					       data_len, raw_response, allow_empty, &meta);
+		}
+	}
 	ret = ds5_hwmc_send(state, cmd_len, cmd);
 	if (ret)
 		return ret;
@@ -8534,7 +8761,7 @@ static int ds5_stop_serdes(struct ds5 *state, struct ds5_sensor *sensor, u16 vc_
 	return ret;
 }
 
-static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on)
+static int ds5_mux_s_stream_raw(struct v4l2_subdev *sd, int on)
 {
 	struct ds5 *state = container_of(sd, struct ds5, mux.sd.subdev);
 	u16 streaming, status;
@@ -8858,6 +9085,29 @@ restore_streaming:
 		state->dser_ops->retrigger_datapath(state->dser_dev);
 #endif
 	return ret;
+}
+
+/* Reserve stream start without holding a mutex over callbacks that use HWMC. */
+static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on)
+{
+    struct ds5 *state = container_of(sd, struct ds5, mux.sd.subdev);
+    bool guarded = on && d585_v2_eligible(state);
+    int ret;
+    if (guarded) {
+        mutex_lock(&state->ds5_dev->v2_lock);
+        if (state->ds5_dev->v2_owner && !state->ds5_dev->v2_hwmc) {
+            mutex_unlock(&state->ds5_dev->v2_lock); return -EBUSY;
+        }
+        state->ds5_dev->dfu_stream_starting++;
+        mutex_unlock(&state->ds5_dev->v2_lock);
+    }
+    ret = ds5_mux_s_stream_raw(sd, on);
+    if (guarded) {
+        mutex_lock(&state->ds5_dev->v2_lock);
+        state->ds5_dev->dfu_stream_starting--;
+        mutex_unlock(&state->ds5_dev->v2_lock);
+    }
+    return ret;
 }
 
 static int ds5_mux_get_frame_desc(struct v4l2_subdev *sd,
@@ -9884,6 +10134,9 @@ static int ds5_dfu_finalize_download(struct ds5 *state)
 	return ret;
 }
 
+#include "d585_dfu_v2_bench.h"
+#include "d585_dfu_compat_bench.h"
+
 static ssize_t ds5_dfu_device_write(struct file *flip,
 		const char __user *buffer, size_t len, loff_t *offset)
 {
@@ -9893,6 +10146,11 @@ static ssize_t ds5_dfu_device_write(struct file *flip,
 
 	if (mutex_lock_interruptible(&state->lock))
 		return -ERESTARTSYS;
+    if (state->dfu_compat || d585_v2_file_session(state)) {
+        ssize_t written = state->dfu_compat ?
+            d585_compat_write(state->dfu_compat, buffer, len) : d585_v2_write(state, buffer, len);
+        mutex_unlock(&state->lock); return written;
+    }
 	/* Only the new Fm+ path waits for a nonempty image write.
 	 * Preserve legacy zero-length write behaviour.
 	 */
@@ -9995,12 +10253,17 @@ static int ds5_dfu_device_open(struct inode *inode, struct file *file)
 			dfu_dev.ds5_cdev);
 	int ret;
 
+    if (!(file->f_mode & FMODE_WRITE) && d585_v2_eligible(state)) {
+        file->private_data = state; return 0;
+    }
 	/* Enumeration may probe an updating camera on its way to another one.
 	 * Do not wait behind the full-image write just to reject an exclusive
 	 * open. Recheck under the lock to serialize competing first opens.
 	 */
 	if (READ_ONCE(state->dfu_dev.device_open_count))
 		return -EBUSY;
+    ret = d585_compat_open(state, file);
+    if (ret) return ret > 0 ? 0 : ret;
 	mutex_lock(&state->lock);
 	if (state->dfu_dev.device_open_count) {
 		mutex_unlock(&state->lock);
@@ -10046,7 +10309,10 @@ static int ds5_dfu_device_flush(struct file *file, fl_owner_t id)
 	int ret = 0;
 
 	(void)id;
+    if (!(file->f_mode & FMODE_WRITE) && d585_v2_eligible(state)) return 0;
+    if (READ_ONCE(state->dfu_compat)) return d585_compat_flush(state);
 	mutex_lock(&state->lock);
+    if (d585_v2_file_session(state)) { mutex_unlock(&state->lock); return 0; }
 	/* A partial block finalizes in write(). Use close as the end signal for an
 	 * aligned image because userspace may split it across multiple writes.
 	 */
@@ -10230,7 +10496,12 @@ static int ds5_dfu_device_release(struct inode *inode, struct file *file)
 {
 	struct ds5 *state = container_of(inode->i_cdev, struct ds5, dfu_dev.ds5_cdev);
 	int ret = 0, retry = 10;
+    if (!(file->f_mode & FMODE_WRITE) && d585_v2_eligible(state)) return 0;
+    if (READ_ONCE(state->dfu_compat)) { d585_compat_release(state); return 0; }
 	mutex_lock(&state->lock);
+    mutex_lock(&state->ds5_dev->hwmc_lock);
+    if (d585_v2_file_session(state)) d585_v2_close(state);
+    mutex_unlock(&state->ds5_dev->hwmc_lock);
 	WRITE_ONCE(state->dfu_dev.device_open_count,
 		   state->dfu_dev.device_open_count - 1);
 	if (state->dfu_dev.dfu_state_flag != DS5_DFU_RECOVERY)
@@ -10267,7 +10538,11 @@ static int ds5_dfu_device_release(struct inode *inode, struct file *file)
 };
 
 static const struct file_operations ds5_device_file_ops = {
-	.owner = THIS_MODULE,
+    .owner = THIS_MODULE,
+    .unlocked_ioctl = d585_v2_ioctl,
+#ifdef CONFIG_COMPAT
+    .compat_ioctl = compat_ptr_ioctl,
+#endif
 	.read = &ds5_dfu_device_read,
 	.write = &ds5_dfu_device_write,
 	.open = &ds5_dfu_device_open,
