@@ -4107,6 +4107,9 @@ static int __ds5_d585_serdes_recover(struct ds5 *primary)
 {
 	int ret;
 
+	/* Link recovery temporarily gates peer links to restore the alias.
+	 * Keep camera I2C paused through serializer setup. */
+	ds5_dfu_write_lock(&ds5_io_sem);
 	ret = primary->ser_ops->reset_control(primary->ser_dev);
 	if (!ret)
 		ret = primary->dser_ops->recover_link(primary->dser_dev,
@@ -4116,6 +4119,7 @@ static int __ds5_d585_serdes_recover(struct ds5 *primary)
 		ret = primary->ser_ops->setup_control(primary->ser_dev);
 	if (!ret)
 		ret = primary->ser_ops->init_settings(primary->ser_dev);
+	ds5_dfu_write_unlock(&ds5_io_sem);
 	return ret;
 }
 
