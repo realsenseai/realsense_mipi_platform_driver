@@ -19,7 +19,6 @@
  */
 
 #include <linux/bitops.h>
-#include <linux/crc32.h>
 #include <linux/delay.h>
 #include <linux/gpio.h>
 #include <linux/i2c.h>
@@ -3445,203 +3444,6 @@ static int ds5_hwmc_send_dfu(struct ds5 *state, u16 cmd_len,
 	return ret;
 }
 
-#define DS5_HWMC_V2_DATA		0x4b00
-#define DS5_HWMC_V2_METADATA		0x4b04
-#define DS5_HWMC_V2_EXEC		0x4b0c
-#define DS5_HWMC_V2_RESPONSE		0x4b10
-#define DS5_HWMC_V2_MAGIC		0x324d5748
-#define DS5_HWMC_V2_STAGED		1
-#define DS5_HWMC_V2_RUNNING		2
-#define DS5_HWMC_V2_COMPLETE		3
-
-struct ds5_hwmc_v2_metadata {
-	__le32 magic;
-	__le32 generation;
-	__le32 phase;
-	__le32 response_len;
-	__le32 request_crc;
-	__le32 response_crc;
-	__le32 metadata_crc;
-};
-
-static u32 ds5_hwmc_v2_crc(const void *buf, size_t len)
-{
-	return crc32_le(~0U, buf, len) ^ ~0U;
-}
-
-static int ds5_hwmc_v2_read_metadata(struct ds5 *state,
-				     struct ds5_hwmc_v2_metadata *meta,
-				     bool probe, bool poll)
-{
-	bool all_ff = true;
-	u16 magic;
-	int attempt, ret;
-
-	for (attempt = 0; attempt < 2; attempt++) {
-		if (probe) {
-			/* Legacy FW may load only one word for an unmapped register.
-			 * Check the low magic word before clocking the full metadata;
-			 * the read below validates the complete magic and CRC.
-			 */
-			ret = ds5_read(state, DS5_HWMC_V2_METADATA, &magic);
-			if (ret)
-				return ret;
-			if (magic != (DS5_HWMC_V2_MAGIC & 0xffff)) {
-				if (magic != 0xffff)
-					all_ff = false;
-				continue;
-			}
-		}
-		if (poll) {
-			ds5_dfu_read_lock(&ds5_io_sem);
-			ret = ds5_check_i2c_access(state, true);
-			if (!ret) {
-				ret = regmap_raw_read(state->regmap, DS5_HWMC_V2_METADATA,
-						      meta, sizeof(*meta));
-				/* Retry bus faults under the completion deadline, but
-				 * preserve permanent admission errors above.
-				 */
-				if (ret == -EIO || ret == -EREMOTEIO || ret == -ETIMEDOUT)
-					ret = -EAGAIN;
-			}
-			ds5_dfu_read_unlock(&ds5_io_sem);
-		} else {
-			ret = ds5_raw_read(state, DS5_HWMC_V2_METADATA, meta, sizeof(*meta));
-		}
-		if (ret)
-			return ret;
-		if (le32_to_cpu(meta->magic) == DS5_HWMC_V2_MAGIC &&
-		    le32_to_cpu(meta->phase) <= DS5_HWMC_V2_COMPLETE &&
-		    le32_to_cpu(meta->metadata_crc) == ds5_hwmc_v2_crc(meta,
-			offsetof(struct ds5_hwmc_v2_metadata, metadata_crc)))
-			return 0;
-		if (memchr_inv(meta, 0xff, sizeof(*meta)))
-			all_ff = false;
-	}
-
-	/* Legacy firmware fills a read of the unimplemented register with FF. */
-	return probe && all_ff ? -EOPNOTSUPP : -EBADMSG;
-}
-
-static int ds5_hwmc_v2_xfer(struct ds5 *state, u16 cmd_len,
-			    const struct hwm_cmd *cmd, unsigned char *data,
-			    u16 data_size, u16 *data_len, bool raw_response,
-			    bool allow_empty,
-			    struct ds5_hwmc_v2_metadata *meta)
-{
-	const u32 before = le32_to_cpu(meta->generation);
-	const u32 request_crc = ds5_hwmc_v2_crc(cmd, cmd_len);
-	const bool want_data = data;
-	unsigned long timeout;
-	u32 generation, response_len, phase;
-	__le32 exec[2], word;
-	bool exec_retried = false;
-	int attempt, ret, exec_ret;
-
-	if (data_len)
-		*data_len = 0;
-	if (le32_to_cpu(meta->phase) == DS5_HWMC_V2_RUNNING)
-		return -EBUSY;
-
-	for (attempt = 0; attempt < 2; attempt++) {
-		ret = ds5_raw_write(state, DS5_HWMC_V2_DATA, cmd, cmd_len);
-		if (ret)
-			return ret;
-		ret = ds5_hwmc_v2_read_metadata(state, meta, false, false);
-		if (ret)
-			return ret;
-		generation = le32_to_cpu(meta->generation);
-		if (generation != before)
-			break;
-	}
-	if (generation == before)
-		return -EIO;
-	if (le32_to_cpu(meta->phase) != DS5_HWMC_V2_STAGED ||
-	    le32_to_cpu(meta->request_crc) != request_crc)
-		return -EBADMSG;
-
-	exec[0] = cpu_to_le32(generation);
-	exec[1] = cpu_to_le32(~generation);
-	timeout = jiffies + msecs_to_jiffies(DS5_HWMC_MAX_TIME);
-	exec_ret = ds5_raw_write(state, DS5_HWMC_V2_EXEC, exec, sizeof(exec));
-
-	for (;;) {
-		ret = ds5_hwmc_v2_read_metadata(state, meta, false, true);
-		if (ret) {
-			if (ret != -EAGAIN)
-				return ret;
-			if (!time_before(jiffies, timeout))
-				return -ETIMEDOUT;
-			msleep_range(1);
-			continue;
-		}
-		if (le32_to_cpu(meta->generation) != generation ||
-		    le32_to_cpu(meta->request_crc) != request_crc)
-			return -EBADMSG;
-
-		phase = le32_to_cpu(meta->phase);
-		if (phase == DS5_HWMC_V2_COMPLETE)
-			break;
-		if (!time_before(jiffies, timeout))
-			return -ETIMEDOUT;
-		if (phase == DS5_HWMC_V2_STAGED) {
-			if (exec_ret)
-				return exec_ret;
-			if (exec_retried)
-				return -EIO;
-			/* DATA is still staged for this generation, so EXEC did not run. */
-			exec_retried = true;
-			exec_ret = ds5_raw_write(state, DS5_HWMC_V2_EXEC, exec, sizeof(exec));
-		} else if (phase == DS5_HWMC_V2_RUNNING) {
-			msleep_range(1);
-		} else {
-			return -EBADMSG;
-		}
-	}
-
-	response_len = le32_to_cpu(meta->response_len);
-	if (want_data && !response_len && allow_empty) {
-		/* The CRC of an empty payload is zero; no response bytes are read. */
-		if (le32_to_cpu(meta->response_crc))
-			return -EBADMSG;
-		memset(data, 0, data_size);
-		return 0;
-	}
-	if (response_len < sizeof(u32))
-		return -ENODATA;
-	if (!want_data) {
-		/*
-		 * Callers without a buffer need only the outcome. FW reports an
-		 * error as one negative word, so a longer response succeeded.
-		 */
-		if (response_len != sizeof(word))
-			return 0;
-		data = (unsigned char *)&word;
-		data_size = sizeof(word);
-	}
-	if (response_len > data_size)
-		return -ENOBUFS;
-
-	for (attempt = 0; attempt < 2; attempt++) {
-		ret = ds5_raw_read(state, DS5_HWMC_V2_RESPONSE, data, response_len);
-		if (ret)
-			return ret;
-		if (ds5_hwmc_v2_crc(data, response_len) == le32_to_cpu(meta->response_crc))
-			break;
-	}
-	if (attempt == 2)
-		return -EBADMSG;
-
-	/* Match the legacy mailbox: only raw controls receive the FW error word. */
-	memcpy(&word, data, sizeof(word));
-	if ((!raw_response || !want_data) && response_len == sizeof(word) &&
-	    (s32)le32_to_cpu(word) < 0)
-		return -EREMOTEIO;
-	if (data_len)
-		*data_len = response_len;
-	return 0;
-}
-
 /*
  * HKR exposes one HW-monitor engine for the whole camera, while Linux exposes
  * it through multiple V4L2 subdevices.  Serialize the complete transaction,
@@ -3662,7 +3464,6 @@ static int ds5_hwmc_xfer_locked(struct ds5 *state, u16 cmd_len,
 			      u16 data_size, u16 *data_len, bool raw_response,
 			      bool allow_empty)
 {
-	struct ds5_hwmc_v2_metadata meta;
 	int ret, fw_error;
 
 	if (cmd_len < sizeof(*cmd) || cmd_len > DS5_HWMC_BUFFER_SIZE)
@@ -3673,19 +3474,6 @@ static int ds5_hwmc_xfer_locked(struct ds5 *state, u16 cmd_len,
         if (!ret) return d585_v2_hwmc_xfer(state, cmd_len, cmd, data, data_size,
                                          data_len, raw_response, allow_empty);
     }
-	/*
-	 * The tagged mailbox runs each command at most once, so lost writes and
-	 * reads of any command can be retried. Legacy FW lacks it.
-	 */
-	if (ds5_is_d58x(state)) {
-		ret = ds5_hwmc_v2_read_metadata(state, &meta, true, false);
-		if (ret != -EOPNOTSUPP) {
-			if (ret)
-				return ret;
-			return ds5_hwmc_v2_xfer(state, cmd_len, cmd, data, data_size,
-					       data_len, raw_response, allow_empty, &meta);
-		}
-	}
 	ret = ds5_hwmc_send(state, cmd_len, cmd);
 	if (ret)
 		return ret;
