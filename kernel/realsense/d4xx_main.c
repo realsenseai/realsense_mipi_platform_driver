@@ -4460,11 +4460,11 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 	}
 
 	/* HKR reboot drops its MIPI TX runtime configuration. */
-	if (d585_proto_reset) {
+	if (dev_type == DS5_DEVICE_TYPE_D58X) {
 		ret = ds5_hw_init(state->client, state);
 		if (ret)
 			return ret;
-	} else if (dev_type != DS5_DEVICE_TYPE_D58X) {
+	} else {
 		/* D4xx FW boots at 1000 Mbps. A failed re-apply must not skip the
 		 * flush and ESYNC below, so it is logged, not returned. */
 		ret = ds5_hw_init(state->client, state);
@@ -4472,13 +4472,6 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 			dev_err(&state->client->dev,
 				"%s(): MIPI TX re-apply after HW reset failed (%d)\n",
 				__func__, ret);
-	} else if (state->d58x_pixel_mode &&
-		   ds5_write(state, DS5_MIPI_SERDES_PIXEL_MODE, 1)) {
-		/* Production D585 skips ds5_hw_init(), so the reboot would
-		 * otherwise leave the FW in tunnel mode against a pixel-mode link.
-		 */
-		dev_warn(&state->client->dev,
-			 "FW has no serdes_pixel_mode support (reg 0x0404)\n");
 	}
 
 	ds5_desc_reload_after_reset(state, dev_type);
