@@ -118,6 +118,8 @@ static int d585_v2_send_block(struct ds5 *state)
     unsigned long deadline = jiffies + msecs_to_jiffies(5000);
     unsigned int attempt;
     u32 crc, count = v->fill;
+    bool commit = v->kind && (get_unaligned_le16(v->cap + 18) & 0x100) &&
+        v->accepted + count == v->total;
     int ret = -EIO;
     memset(v->frame, 0, 32);
     put_unaligned_le32(0x32464447, v->frame);
@@ -126,6 +128,7 @@ static int d585_v2_send_block(struct ds5 *state)
     put_unaligned_le32(v->sequence, v->frame + 16);
     put_unaligned_le32(v->accepted, v->frame + 20);
     put_unaligned_le16(count, v->frame + 24);
+    if (commit) put_unaligned_le16(1, v->frame + 26);
     memcpy(v->frame + 32, v->staging, count);
     crc = d585_v2_crc(v->frame, count + 32, 28);
     put_unaligned_le32(crc, v->frame + 28);
@@ -156,7 +159,8 @@ static int d585_v2_send_block(struct ds5 *state)
         mutex_unlock(&state->ds5_dev->v2_lock);
         if (!ret) {
             u32 next = get_unaligned_le32(ack + 24), bytes = get_unaligned_le32(ack + 28);
-            if (get_unaligned_le16(ack + 36) != 2) return -EIO;
+            u16 phase = get_unaligned_le16(ack + 36);
+            if (phase != 2 && !(commit && (phase == 4 || phase == 5))) return -EIO;
             if (next == v->sequence + 1 && bytes == v->accepted + count &&
                 get_unaligned_le32(ack + 44) == crc) {
                 v->sequence++; v->accepted += count; v->fill = 0; return 0;
@@ -388,6 +392,12 @@ static int d585_v2_finish(struct ds5 *state)
         v->finish_deadline = jiffies + msecs_to_jiffies(v->kind ? DS5_HWMC_MAX_TIME : 330000);
         v->stage_deadline = jiffies + msecs_to_jiffies(5000);
         v->finish_phase = 2; v->finish_attempts = 0;
+        /* DATA commit uses the same retained terminal outcome as FINISH. */
+        if (v->kind && (get_unaligned_le16(v->cap + 18) & 0x100)) {
+            if (get_unaligned_le16(v->last_ack + 36) == 5) return 0;
+            v->finish_phase = get_unaligned_le16(v->last_ack + 36);
+            v->finish_attempts = 1;
+        }
     }
     for (;;) {
         if (signal_pending(current)) return -ERESTARTSYS;
