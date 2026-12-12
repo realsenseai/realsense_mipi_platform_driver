@@ -237,11 +237,12 @@ static int d585_v2_negotiate(struct ds5 *state, u16 mode, u64 boot, u16 pid, u64
     return ret < 0 ? ret : -ETIMEDOUT;
 }
 
-/* Caller holds v2_lock. Owner release always uses positive firmware facts.
- * No session is inferred from a timer, an invalid CAP, or an errno. */
-static int d585_v2_resolve_owner(struct ds5 *state, u64 boot)
+/* Caller holds v2_lock and supplies a validated CAP. Owner release uses
+ * correlated terminal state or a fresh nonce-bound no-active-session proof. */
+static int d585_v2_resolve_owner(struct ds5 *state, const u8 cap[64])
 {
     struct ds5_dev *camera = state->ds5_dev;
+    u64 boot = get_unaligned_le64(cap + 8);
     u8 ack[64];
     u16 phase, flags;
     int ret;
@@ -261,7 +262,18 @@ static int d585_v2_resolve_owner(struct ds5 *state, u64 boot)
         return 0; /* positive same-boot proof that BEGIN was not accepted */
     }
     if (get_unaligned_le64(ack + 16) != camera->v2_quarantine_session ||
-        get_unaligned_le32(ack + 32) != camera->v2_quarantine_total) return -EBUSY;
+        get_unaligned_le32(ack + 32) != camera->v2_quarantine_total) {
+        u64 nonce;
+        /* Lost BEGIN can leave the prior session's ACK. A nonce challenge
+         * proves inactivity without trusting an uncorrelated snapshot. */
+        if (boot != camera->v2_quarantine_boot ||
+            !(get_unaligned_le16(cap + 18) & 0x40)) return -EBUSY;
+        ret = d585_v2_negotiate(state, 2, boot, get_unaligned_le16(cap + 16), &nonce);
+        if (ret) return ret;
+        camera->v2_owner = NULL; camera->v2_hwmc = false;
+        camera->v2_quarantine_boot = camera->v2_quarantine_session = 0;
+        camera->v2_quarantine_total = 0; return 0;
+    }
     if (phase == 5 && (flags & 0x40) && !(flags & (4 | 8)) &&
         !get_unaligned_le16(ack + 38)) {
         camera->v2_owner = NULL; camera->v2_hwmc = false;
@@ -316,7 +328,7 @@ static int d585_v2_begin_kernel(struct ds5 *state, const struct d585_v2_begin *m
     }
     /* Resolve any former session before choosing terms for the next one. */
     if (state->ds5_dev->v2_quarantine_boot) {
-        ret = d585_v2_resolve_owner(state, v->boot);
+        ret = d585_v2_resolve_owner(state, v->cap);
         if (ret) goto free_context;
     }
     if (state->ds5_dev->v2_owner && state->ds5_dev->v2_owner != state) {
@@ -477,8 +489,11 @@ static long d585_v2_ioctl(struct file *file, unsigned int command, unsigned long
         ret = command == D585_V2_CAPS ?
             d585_v2_read(state, D585_V2_CAP, out, 0x32434447) :
             d585_v2_read(state, D585_V2_ACK, out, 0x32414447);
-        if (!ret && command == D585_V2_STATUS && state->ds5_dev->v2_quarantine_boot)
-            (void)d585_v2_resolve_owner(state, get_unaligned_le64(out + 8));
+        if (!ret && command == D585_V2_STATUS && state->ds5_dev->v2_quarantine_boot) {
+            u8 cap[64];
+            if (!d585_v2_cap_probe(state, cap))
+                (void)d585_v2_resolve_owner(state, cap);
+        }
         mutex_unlock(&state->ds5_dev->v2_lock);
         if (!ret && copy_to_user((void __user *)arg, out, 64)) ret = -EFAULT;
         return ret;
@@ -630,7 +645,7 @@ static int d585_v2_legacy_activation(struct ds5 *state, u32 opcode)
     mutex_lock(&camera->v2_lock);
     if (camera->v2_quarantine_boot) {
         ret = d585_v2_cap_probe(state, ack);
-        if (!ret) ret = d585_v2_resolve_owner(state, get_unaligned_le64(ack + 8));
+        if (!ret) ret = d585_v2_resolve_owner(state, ack);
         if (ret && ret != -EALREADY) goto out;
         ret = 0;
     }

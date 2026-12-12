@@ -74,7 +74,7 @@ static int d585_compat_open(struct ds5 *state, struct file *file)
     if (ret) goto out;
     if (state->ds5_dev->v2_quarantine_boot) {
         mutex_lock(&state->ds5_dev->v2_lock);
-        ret = d585_v2_resolve_owner(state, get_unaligned_le64(cap + 8));
+        ret = d585_v2_resolve_owner(state, cap);
         mutex_unlock(&state->ds5_dev->v2_lock);
         if (ret) goto out;
     }
