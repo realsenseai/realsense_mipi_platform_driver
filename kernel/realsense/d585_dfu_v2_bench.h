@@ -152,6 +152,10 @@ static int d585_v2_send_block(struct ds5 *state)
             }
             if (fault != 1)
                 (void)regmap_raw_write(state->regmap, D585_V2_DATA, v->frame, count + 32);
+            /* A full ACK read takes about 2.4 ms on GMSL. Give the HWMC
+             * worker one turn before sampling its result on the first send. */
+            if (commit && !attempt)
+                usleep_range(1500, 1550);
             /* fault2 hides write success; ACK remains authoritative. */
             ret = fault == 4 ? -EIO : d585_v2_ack(state, ack, true);
             if (fault == 3 && !ret) ret = -EBADMSG;
