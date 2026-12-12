@@ -133,6 +133,13 @@ static int d585_v2_send_block(struct ds5 *state)
         if (signal_pending(current)) return -ERESTARTSYS;
         if (time_after_eq(jiffies, v->receive_deadline)) return -ETIMEDOUT;
         if (mutex_lock_interruptible(&state->ds5_dev->v2_lock)) return -ERESTARTSYS;
+        /* HWMC BEGIN allocates synchronously; the first DATA ACK proves both
+         * BEGIN and DATA. Replayed BEGIN retains already accepted data. */
+        if (v->kind && !v->sequence) {
+            state->ds5_dev->v2_owner = state;
+            state->ds5_dev->v2_hwmc = true;
+            (void)regmap_raw_write(state->regmap, D585_V2_CTRL, v->control, 64);
+        }
         /* A write errno is ambiguous: query ACK before deciding to replay. */
         {
             unsigned int fault = 0;
@@ -155,7 +162,8 @@ static int d585_v2_send_block(struct ds5 *state)
                 v->sequence++; v->accepted += count; v->fill = 0; return 0;
             }
             if (next != v->sequence || bytes != v->accepted) return -EIO;
-        } else if (ret == -ENODEV || ret == -ESTALE || ret == -ENOMSG ||
+        } else if (ret == -ENODEV || ret == -ESTALE ||
+                   (ret == -ENOMSG && (!v->kind || v->sequence)) ||
                    ret == -EPROTO) return ret;
         if (attempt < 3) {
             static const unsigned int delay[] = {20, 50, 100};
@@ -269,6 +277,8 @@ static int d585_v2_resolve_owner(struct ds5 *state, u64 boot)
     return -EBUSY; /* bounded RECOVERY_REQUIRED; read-only status stays available. */
 }
 
+/* Caller holds v2_lock. HWMC publishes BEGIN with its first DATA; DFU
+ * completes mode selection and waits for READY before returning. */
 static int d585_v2_begin_kernel(struct ds5 *state, const struct d585_v2_begin *metadata, u64 expected_boot)
 {
     struct d585_v2_begin begin = *metadata;
@@ -308,7 +318,9 @@ static int d585_v2_begin_kernel(struct ds5 *state, const struct d585_v2_begin *m
     if (state->ds5_dev->v2_owner && state->ds5_dev->v2_owner != state) {
         ret = -EBUSY; goto free_context;
     }
-    if (get_unaligned_le16(v->cap + 18) & 0x40) {
+    /* HWMC uses the advertised shared mode directly. Its boot-bound BEGIN
+     * performs admission; pure negotiation is needed for DFU mode selection. */
+    if (!begin.flags && (get_unaligned_le16(v->cap + 18) & 0x40)) {
         ret = d585_v2_negotiate(state, 2, v->boot, get_unaligned_le16(v->cap + 16), &v->negotiation_nonce);
         if (ret) goto free_context;
     }
@@ -323,8 +335,9 @@ static int d585_v2_begin_kernel(struct ds5 *state, const struct d585_v2_begin *m
     put_unaligned_le16(v->kind, v->control + 42);
     put_unaligned_le64(v->boot, v->control + 44);
     put_unaligned_le64(v->negotiation_nonce, v->control + 52); d585_v2_control(v, 1);
-    state->dfu_v2 = v; state->ds5_dev->v2_owner = state;
-    state->ds5_dev->v2_hwmc = !!v->kind;
+    state->dfu_v2 = v;
+    if (v->kind) return 0; /* Publish BEGIN with the first DATA request. */
+    state->ds5_dev->v2_owner = state; state->ds5_dev->v2_hwmc = false;
     {
     unsigned int attempt = 0, polls = 0;
     bool preparing = false;
@@ -379,6 +392,12 @@ static int d585_v2_finish(struct ds5 *state)
     for (;;) {
         if (signal_pending(current)) return -ERESTARTSYS;
         if (mutex_lock_interruptible(&state->ds5_dev->v2_lock)) return -ERESTARTSYS;
+        /* The preceding DATA ACK already proved the complete HWMC request.
+         * Submit FINISH before polling; retries retain the same session. */
+        if (v->kind && !v->finish_attempts) {
+            (void)regmap_raw_write(state->regmap, D585_V2_CTRL, v->control, 64);
+            v->finish_attempts++;
+        }
         ret = d585_v2_ack(state, ack, true);
         if (!ret && get_unaligned_le16(ack + 36) == 2 && v->finish_attempts < 4) {
             (void)regmap_raw_write(state->regmap, D585_V2_CTRL, v->control, 64);
@@ -524,7 +543,6 @@ static int d585_v2_hwmc_xfer(struct ds5 *state, u16 length, const struct hwm_cmd
     struct ds5_dev *camera = state->ds5_dev;
     struct d585_dfu_v2 *v;
     u8 *response;
-    u8 ack[64];
     size_t pos;
     u32 size, crc;
     unsigned int attempt;
@@ -556,14 +574,13 @@ static int d585_v2_hwmc_xfer(struct ds5 *state, u16 length, const struct hwm_cmd
     response = kmalloc(max_t(u32, 1, size), GFP_KERNEL);
     if (!response) { ret = -ENOMEM; goto close; }
     ret = -EBADMSG;
+    /* FINISH's terminal ACK binds the immutable reply length and CRC. The
+     * camera hwmc_lock excludes a successor until this reply is consumed. */
     for (attempt = 0; attempt < 4; attempt++) {
         mutex_lock(&camera->v2_lock);
         ret = size ? regmap_raw_read(state->regmap, D585_V2_RESPONSE, response, size) : 0;
-        if (!ret) ret = d585_v2_ack(state, ack, true);
         mutex_unlock(&camera->v2_lock);
-        if (!ret && get_unaligned_le16(ack + 36) == 5 &&
-            get_unaligned_le32(ack + 48) == size && get_unaligned_le32(ack + 52) == crc &&
-            (crc32_le(~0U, response, size) ^ ~0U) == crc) break;
+        if (!ret && (crc32_le(~0U, response, size) ^ ~0U) == crc) break;
         if (!ret) ret = -EBADMSG;
         if (attempt < 3) msleep(20);
     }
