@@ -224,6 +224,8 @@ struct ds5_mux_subdev {
 };
 #endif
 
+struct d585_dfu_v2;
+struct d585_compat;
 struct ds5_dfu_status;
 
 struct ds5_dfu_dev {
@@ -287,9 +289,20 @@ struct ds5 {
 	bool dser_control_setup;
 #endif
 	struct ds5_dev *ds5_dev; /* pointer to DS5 device struct */
+	struct d585_dfu_v2 *dfu_v2;
+	struct d585_compat *dfu_compat;
+	u8 hwmc_cap[64];
 };
 
 struct ds5_dev {
+    /* hwmc_lock precedes v2_lock; never hold v2_lock over a backend wait. */
+    struct mutex v2_lock;
+    struct ds5 *v2_owner;
+    u64 v2_quarantine_boot, v2_quarantine_session;
+    u32 v2_quarantine_total;
+    unsigned int dfu_stream_starting;
+    u8 dfu_mode;
+    bool v2_hwmc;
 	/* Shared by all sensor roles; protected by ds5_io_sem. */
 	struct ds5_dfu_status *dfu_status;
 	struct mutex lock;
