@@ -117,10 +117,18 @@ static void of_node_put(struct device_node *n) { (void)n; }
 static bool ds5_is_d58x(struct ds5 *s) { return s->d58x; }
 static int i2c_get_adapter_bus_clk_rate(struct i2c_adapter *a) { return a->rate; }
 static int i2c_set_adapter_bus_clk_rate(struct i2c_adapter *a,int r) { a->rate=r; return r==fail_rate ? -EIO : 0; }
+static int stage_writes, stage_reads, exec_writes, invalid_stages;
 static int regmap_raw_read(void *m,u16 r,void *v,size_t n) {
+ if (r==0x4904) {
+  assert(n==2);
+  *(u16 *)v=++stage_reads<=invalid_stages ? 1 : 2;
+  return 0;
+ }
  (void)m;(void)r; memset(v,0,n); transfers++; return transfer_failures-- > 0 ? transfer_error : 0;
 }
 static int regmap_raw_write(void *m,u16 r,const void *v,size_t n) {
+ if (r==0x4900) { assert(n==24); stage_writes++; }
+ if (r==0x490c) { assert(n==2); exec_writes++; }
  (void)m;(void)r;(void)v; transfers++;
  int ret=transfer_failures-- > 0 ? transfer_error : 0;
  if(n==1024) {
@@ -151,7 +159,13 @@ stream_gate = source[source.index('static int ds5_mux_s_stream_guarded('):
                      source.index('static const struct v4l2_subdev_video_ops ds5_sensor_video_ops')]
 ctrl = source[source.index('static int ds5_s_ctrl('):source.index('static int ds5_gvd(')]
 ctrl_entry = ctrl[ctrl.index('\tmutex_lock(&state->lock);'):ctrl.index('\t/* A control the camera published')]
-gates = release + r'''
+reset = source[source.index('#define ds5_write_with_check('):
+               source.index('static const struct hwm_cmd cmd_switch_to_dfu')]
+reset += source[source.index('static const struct hwm_cmd cmd_hw_reset'):
+                source.index('static const struct hwm_cmd log_prepare')]
+reset += source[source.index('static int ds5_hwmc_send('):
+                source.index('static int ds5_hwmc_send_dfu_locked(')]
+gates = reset + release + r'''
 static int normal_calls;
 static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on) {
  (void)sd; (void)on; normal_calls++; return 0;
@@ -469,6 +483,17 @@ int main(void) {
  assert(ds5_raw_write(&cams[2],0,&v,2)==-EBUSY);
  assert(ds5_read_poll(&cams[2],0,&v)==-EBUSY && transfers==before);
  assert(ds5_dfu_session_end(&cams[0])==0); assert_idle();
+ // A successful bus write can still leave the reset mailbox in error.
+ invalid_stages=1;
+ assert(ds5_hwmc_send(&cams[0],sizeof(cmd_hw_reset),&cmd_hw_reset,true)==0);
+ assert(stage_writes==2 && stage_reads==2 && exec_writes==1);
+ invalid_stages=100;stage_reads=stage_writes=exec_writes=0;
+ assert(ds5_hwmc_send(&cams[0],sizeof(cmd_hw_reset),&cmd_hw_reset,true)==-EBADMSG);
+ assert(stage_writes==DS5_I2C_RETRY_COUNT && stage_reads==stage_writes && !exec_writes);
+ stage_reads=stage_writes=0;
+ assert(ds5_hwmc_send(&cams[2],sizeof(cmd_hw_reset),&cmd_hw_reset,false)==0);
+ assert(stage_writes==1 && !stage_reads && exec_writes==1);
+ puts("PASS: retry rejected reset DATA before EXEC, bound failures, preserve legacy reset");
  puts("PASS: production policy, root/mux scope, parallel DFU ownership, peer high-speed controls, legacy IO exclusion, streaming, rollback, recovery and fail-closed restoration");
 }
 '''

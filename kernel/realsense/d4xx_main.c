@@ -1214,8 +1214,17 @@ static int ds5_write(struct ds5 *state, u16 reg, u16 val)
 	return ret;
 }
 
-static int ds5_raw_write(struct ds5 *state, u16 reg,
-		const void *val, size_t val_len)
+#define DS5_HWMC_DATA			0x4900
+#define DS5_HWMC_STATUS			0x4904
+#define DS5_HWMC_RESP_LEN		0x4908
+#define DS5_HWMC_EXEC			0x490C
+
+#define DS5_HWMC_STATUS_OK		0
+#define DS5_HWMC_STATUS_ERR		1
+#define DS5_HWMC_STATUS_WIP		2
+
+static int ds5_raw_write_internal(struct ds5 *state, u16 reg,
+		const void *val, size_t val_len, bool verify_reset)
 {
 	int ret;
 	int retry;
@@ -1228,6 +1237,18 @@ static int ds5_raw_write(struct ds5 *state, u16 reg,
 			return ret;
 		}
 		ret = regmap_raw_write(state->regmap, reg, val, val_len);
+		if (!ret && verify_reset) {
+			u16 status;
+
+			/* D585 stages a validated reset frame as WIP. A silent
+			 * short write can leave an error despite I2C success.
+			 * Retry only DATA here, before sending EXEC.
+			 */
+			ret = regmap_raw_read(state->regmap, DS5_HWMC_STATUS,
+					      &status, sizeof(status));
+			if (!ret && status != DS5_HWMC_STATUS_WIP)
+				ret = -EBADMSG;
+		}
 		ds5_dfu_read_unlock(&ds5_io_sem);
 		if (ret == 0)
 			break;
@@ -1249,6 +1270,12 @@ static int ds5_raw_write(struct ds5 *state, u16 reg,
 			__func__, reg, (int)val_len);
 
 	return ret;
+}
+
+static int ds5_raw_write(struct ds5 *state, u16 reg,
+		const void *val, size_t val_len)
+{
+	return ds5_raw_write_internal(state, reg, val, val_len, false);
 }
 
 static int ds5_read(struct ds5 *state, u16 reg, u16 *val)
@@ -3278,14 +3305,6 @@ static const struct d500_dpp_ctrl_desc *d500_dpp_ctrl_desc(u32 ctrl_id)
 	}
 }
 
-#define DS5_HWMC_DATA			0x4900
-#define DS5_HWMC_STATUS			0x4904
-#define DS5_HWMC_RESP_LEN		0x4908
-#define DS5_HWMC_EXEC			0x490C
-
-#define DS5_HWMC_STATUS_OK		0
-#define DS5_HWMC_STATUS_ERR		1
-#define DS5_HWMC_STATUS_WIP		2
 enum DS5_HWMC_ERR {
 	DS5_HWMC_ERR_SUCCESS = 0,
 	DS5_HWMC_ERR_CMD     = -1,
@@ -3409,7 +3428,7 @@ static int ds5_get_hwmc(struct ds5 *state, unsigned char *data,
 
 static int ds5_hwmc_send(struct ds5 *state,
 			u16 cmdLen,
-			const struct hwm_cmd *cmd)
+			const struct hwm_cmd *cmd, bool verify_reset)
 {
 	dev_dbg(&state->client->dev,
 			"%s(): HWMC header: 0x%x, magic: 0x%x, opcode: 0x%x, "
@@ -3417,7 +3436,14 @@ static int ds5_hwmc_send(struct ds5 *state,
 			__func__, cmd->header, cmd->magic_word, cmd->opcode,
 			cmdLen,	cmd->param1, cmd->param2, cmd->param3, cmd->param4);
 
-	ds5_raw_write_with_check(state, DS5_HWMC_DATA, cmd, cmdLen); /* Write command data */
+	if (verify_reset) {
+		int ret = ds5_raw_write_internal(state, DS5_HWMC_DATA, cmd, cmdLen, true);
+
+		if (ret)
+			return ret;
+	} else {
+		ds5_raw_write_with_check(state, DS5_HWMC_DATA, cmd, cmdLen);
+	}
 
 	ds5_write_with_check(state, DS5_HWMC_EXEC, 0x01); /* execute cmd */
 
@@ -3430,7 +3456,7 @@ static int ds5_hwmc_send_dfu_locked(struct ds5 *state, u16 cmd_len,
 				    const struct hwm_cmd *cmd)
 {
 	atomic_inc(ds5_get_reset_gen(state));
-	return ds5_hwmc_send(state, cmd_len, cmd);
+	return ds5_hwmc_send(state, cmd_len, cmd, false);
 }
 
 static int ds5_hwmc_send_dfu(struct ds5 *state, u16 cmd_len,
@@ -3474,7 +3500,7 @@ static int ds5_hwmc_xfer_locked(struct ds5 *state, u16 cmd_len,
         if (!ret) return d585_v2_hwmc_xfer(state, cmd_len, cmd, data, data_size,
                                          data_len, raw_response, allow_empty);
     }
-	ret = ds5_hwmc_send(state, cmd_len, cmd);
+	ret = ds5_hwmc_send(state, cmd_len, cmd, false);
 	if (ret)
 		return ret;
 	if (data)
@@ -4193,6 +4219,8 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 	u16 d585_product_id = READ_ONCE(state->ds5_dev->d585_product_id);
 	bool d585_proto_reset = d585_product_id == D585_2C_PROTO_PID ||
 				 d585_product_id == D585_3C_PROTO_PID;
+	/* Reset invalidates cached_device_type before the HWMC write. */
+	bool verify_reset = d585_v2_eligible(state);
 	bool post_dfu_reset = d585_proto_reset &&
 		READ_ONCE(state->dfu_dev.manifest_complete);
 	unsigned long ds5_last_reset_jiffies = READ_ONCE(state->ds5_dev->last_reset_jiffies);
@@ -4316,7 +4344,7 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 
 	/* 4. Send HW reset command */
 	memcpy(&reset_cmd, &cmd_hw_reset, sizeof(reset_cmd));
-	ret = ds5_hwmc_send(state, sizeof(reset_cmd), &reset_cmd);
+	ret = ds5_hwmc_send(state, sizeof(reset_cmd), &reset_cmd, verify_reset);
 	if (ret < 0) {
 		dev_err(&state->client->dev,
 			"%s(): Failed to send HW reset command: %d\n",
