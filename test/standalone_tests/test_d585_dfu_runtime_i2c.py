@@ -501,6 +501,7 @@ assert 'i2c_set_adapter_bus_clk_rate' not in read_body
 open_body = source[source.index('static int ds5_dfu_device_open('):
                    source.index('static int ds5_dfu_device_flush(')]
 open_shim = r"""
+#include <stdbool.h>
 #include <assert.h>
 #include <errno.h>
 #include <stddef.h>
@@ -518,7 +519,11 @@ open_shim = r"""
 #define dfuMANIFEST_WAIT_RESET 8
 #define dfuMANIFEST 7
 struct inode { void *i_cdev; };
-struct file { void *private_data; };
+#define FMODE_WRITE 2
+struct file { void *private_data; int f_mode; };
+static bool shared;
+#define d585_v2_eligible(s) shared
+#define d585_compat_open(s,f) 0
 struct client { int dev; };
 struct ds5 { int lock; struct client *client;
  struct { int ds5_cdev, device_open_count, dfu_state_flag, manifest_state;
@@ -544,6 +549,10 @@ open_test = r"""
 int main(void) {
  struct client client={0}; struct ds5 state={.client=&client};
  struct inode inode={.i_cdev=&state.dfu_dev.ds5_cdev}; struct file file={0};
+ shared=true;
+ assert(!ds5_dfu_device_open(&inode,&file) && file.private_data==&state);
+ assert(!lock_calls && !allocations && !state.dfu_dev.device_open_count);
+ shared=false;file=(struct file){.f_mode=FMODE_WRITE};
  target=&state;
  state.lock=1; state.dfu_dev.device_open_count=1;
  assert(ds5_dfu_device_open(&inode,&file)==-EBUSY && lock_calls==0 && !allocations);
@@ -737,7 +746,7 @@ with tempfile.TemporaryDirectory(prefix='dfu-control-cleanup-') as temp:
 
 # Firmware manifestation status is independent of timing cleanup, while close
 # must still retry and report a real communication failure (including EBUSY).
-finalize_body = source[source.index('static int ds5_dfu_finalize_download('):source.index('static ssize_t ds5_dfu_device_write(')]
+finalize_body = source[source.index('static int ds5_dfu_finalize_download('):source.index('#include "d585_dfu_v2_bench.h"')]
 release_body = source[source.index('static int ds5_dfu_device_release('):source.index('static const struct file_operations ds5_device_file_ops')]
 completion_shim = r'''
 #include <assert.h>
@@ -753,11 +762,18 @@ completion_shim = r'''
 #define DS5_DFU_DONE 2
 #define DS5_FW_VERSION 0
 #define DS5_FW_BUILD 1
-struct inode { void *i_cdev; }; struct file { int unused; };
+struct inode { void *i_cdev; }; struct file { int f_mode; };
+#define READ_ONCE(x) (x)
+#define FMODE_WRITE 2
+#define d585_v2_eligible(s) true
+#define d585_compat_release(s) assert(0)
+#define d585_v2_file_session(s) false
+#define d585_v2_close(s) assert(0)
+struct ds5_dev { int hwmc_lock; };
 struct client { int dev; };
 enum dfu_fw_state { dfuMANIFEST_WAIT_RESET=8 };
 struct ds5 {
- int lock, fw_version, fw_build; struct client *client;
+ int lock, fw_version, fw_build; struct client *client; struct ds5_dev *ds5_dev; void *dfu_compat;
  struct { int ds5_cdev, device_open_count, dfu_state_flag;
           void *dfu_msg; bool manifest_complete; enum dfu_fw_state manifest_state; } dfu_dev;
 };
@@ -777,7 +793,8 @@ static int ds5_read(struct ds5 *s,int r,int *v) {
 '''
 completion_test = r'''
 int main(void) {
- struct client c={0};struct ds5 s={.client=&c}; struct inode inode={.i_cdev=&s.dfu_dev.ds5_cdev};
+ struct ds5_dev camera={0};struct file file={0};
+ struct client c={0};struct ds5 s={.client=&c,.ds5_dev=&camera}; struct inode inode={.i_cdev=&s.dfu_dev.ds5_cdev};
  for(int phase=0;phase<4;phase++) {
   s.lock=1;s.dfu_dev.dfu_state_flag=1;s.dfu_dev.manifest_complete=false;
   s.dfu_dev.manifest_state=dfuMANIFEST_WAIT_RESET;end_calls=0;
@@ -790,9 +807,11 @@ int main(void) {
   assert(end_calls==(phase>=2)); s.lock=0;
  }
  restore_error=0;busy_reads=1;reads=0;s.dfu_dev.device_open_count=1;
- assert(ds5_dfu_device_release(&inode,NULL)==0 && reads==3 && !s.lock);
+ assert(ds5_dfu_device_release(&inode,&file)==0 && !reads && s.dfu_dev.device_open_count==1);
+ file.f_mode=FMODE_WRITE;
+ assert(ds5_dfu_device_release(&inode,&file)==0 && reads==3 && !s.lock);
  busy_reads=100;reads=0;s.dfu_dev.device_open_count=1;
- assert(ds5_dfu_device_release(&inode,NULL)==-EBUSY && reads==11 && !s.lock);
+ assert(ds5_dfu_device_release(&inode,&file)==-EBUSY && reads==11 && !s.lock && !camera.hwmc_lock);
  puts("PASS: completed DFU survives timing-cleanup errors; close retries transport EBUSY and reports persistent failures");
 }
 '''
@@ -861,7 +880,8 @@ struct v4l2_subdev { int unused; };
 struct format { int data_type; };
 struct ds5_sensor { bool streaming, ser_stop_pending;
  int pipe_id, pipe_data_type1, pipe_data_type2, pipe_vc_id; struct { struct format *format; } config; };
-struct ds5_dev { int lock; bool depth_streaming,rgb_streaming,ir_streaming,imu_streaming,link_flush_pending; };
+struct ds5_dev { int lock, v2_lock, dfu_stream_starting;
+ struct ds5 *v2_owner; bool v2_hwmc, depth_streaming,rgb_streaming,ir_streaming,imu_streaming,link_flush_pending; };
 struct ser_interface { int (*stream_stop)(struct device *,u32); };
 struct dser_interface { int (*release_pipe)(struct device *,int);
  int (*get_ser_vc_id)(struct device *,u32,u32);
@@ -872,6 +892,7 @@ struct ds5 { struct { struct { struct v4l2_subdev subdev; } sd; struct ds5_senso
  struct { int dev; } *client; struct { u32 dst_vc; } g_ctx;
  struct device *ser_dev,*dser_dev; struct ser_interface *ser_ops;struct dser_interface *dser_ops;u32 gmsl_link;
 };
+#define d585_v2_eligible(s) true
 static int reset_gen, configs, stops, starts, releases, flushes, ser_stops;
 static int stop_error, pending_ticks, stop_delay;
 static bool firmware[4], fail_stop_completion, baseline_reset_case;
@@ -910,6 +931,10 @@ stream_test = r'''
 int main(void) {
  struct ds5_dev shared={0};struct ds5_sensor sensor={.pipe_id=PIPE_NOT_CONFIGURED,.ser_stop_pending=true};
  struct ds5 cam={.ds5_dev=&shared,.is_depth=true,.mux.last_set=&sensor,.ser_ops=&ser_ops,.dser_ops=&dser_ops};
+ shared.v2_owner=&cam;
+ assert(ds5_mux_s_stream(&cam.mux.sd.subdev,1)==-EBUSY && !configs);
+ assert(!shared.v2_lock && !shared.dfu_stream_starting);
+ shared.v2_owner=NULL;
  // State left by a blocked stop: VI down/pipe free, firmware still streaming.
  shared.depth_streaming=true;firmware[0]=true;
  assert(ds5_mux_s_stream(&cam.mux.sd.subdev,1)==0);
@@ -954,7 +979,7 @@ int main(void) {
  old_configs=configs;int old_stops=stops;
  assert(ds5_mux_s_stream(&cam.mux.sd.subdev,0)==0);
  assert(stops==old_stops && configs==old_configs && shared.depth_streaming);
- assert(!shared.lock && !serdes_lock__ && !ds5_io_sem);
+ assert(!shared.lock && !serdes_lock__ && !ds5_io_sem && !shared.v2_lock && !shared.dfu_stream_starting);
  puts("PASS: baseline reset warn-and-reconfigure / duplicate-stop behaviour unchanged; DFU serializer re-arm waits for idle");
  puts("PASS: real stream body restarts/retries blocked stops, waits for firmware idle, preserves active sibling links and reports stop failures without reconfiguration");
 }
@@ -1161,7 +1186,10 @@ write_test = r'''
 #define dev_err(...) ((void)0)
 #define dev_notice(...) ((void)0)
 #define WRITE_ONCE(x,v) ((x)=(v))
-struct ds5 { int lock; bool fast; struct { int dfu_state_flag; bool manifest_complete; void *dfu_msg; } dfu_dev; };
+#define d585_v2_file_session(s) false
+#define d585_compat_write(c,b,n) (assert(0), -EIO)
+#define d585_v2_write(s,b,n) (assert(0), -EIO)
+struct ds5 { int lock; bool fast; void *dfu_compat; struct { int dfu_state_flag; bool manifest_complete; void *dfu_msg; } dfu_dev; };
 struct file { struct ds5 *private_data; };
 static int begins, switches, detaches, blocks;
 static int mutex_lock_interruptible(int *m) { assert(!*m);*m=1;return 0; }
