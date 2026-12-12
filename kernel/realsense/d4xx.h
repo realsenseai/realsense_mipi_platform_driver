@@ -291,6 +291,7 @@ struct ds5 {
 	struct ds5_dev *ds5_dev; /* pointer to DS5 device struct */
 	struct d585_dfu_v2 *dfu_v2;
 	struct d585_compat *dfu_compat;
+	u8 hwmc_cap[64];
 };
 
 struct ds5_dev {

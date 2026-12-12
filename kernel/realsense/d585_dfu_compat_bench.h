@@ -68,7 +68,7 @@ static int d585_compat_open(struct ds5 *state, struct file *file)
     if (!mutex_trylock(&state->lock)) return -EBUSY;
     if (state->dfu_dev.device_open_count) { ret = -EBUSY; goto out; }
     mutex_lock(&state->ds5_dev->v2_lock);
-    ret = d585_v2_cap_probe(state, cap);
+    ret = d585_v2_cap_probe(state, cap, false);
     mutex_unlock(&state->ds5_dev->v2_lock);
     /* Explicit opt-in requires a valid CAP; a read fault never selects basic. */
     if (ret) goto out;

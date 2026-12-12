@@ -59,15 +59,6 @@ static u32 d585_v2_crc(u8 *frame, size_t length, unsigned int off)
 static int d585_v2_read(struct ds5 *state, u16 reg, u8 *out, u32 magic)
 {
     int ret;
-    u8 word[2];
-    if (reg == D585_V2_CAP) {
-        ret = regmap_raw_read(state->regmap, reg, word, 2);
-        if (ret) return ret;
-        if (get_unaligned_le16(word) != (u16)magic) return -EOPNOTSUPP;
-        ret = regmap_raw_read(state->regmap, reg + 2, word, 2);
-        if (ret) return ret;
-        if (get_unaligned_le16(word) != (u16)(magic >> 16)) return -EOPNOTSUPP;
-    }
     ret = regmap_raw_read(state->regmap, reg, out, 64);
     if (ret) return ret;
     if (get_unaligned_le32(out) != magic || get_unaligned_le16(out + 4) != 2 ||
@@ -76,13 +67,41 @@ static int d585_v2_read(struct ds5 *state, u16 reg, u8 *out, u32 magic)
         return -EBADMSG;
     return 0;
 }
-static int d585_v2_cap_probe(struct ds5 *state, u8 cap[64])
+static int d585_v2_read_cap(struct ds5 *state, u8 *out, bool hwmc)
+{
+    u8 *saved = state->hwmc_cap;
+    u8 word[2], header[20];
+    const u32 magic = 0x32434447;
+    int ret;
+
+    /* Keep both safe short probes even when the last command succeeded. */
+    ret = regmap_raw_read(state->regmap, D585_V2_CAP, word, 2);
+    if (ret) return ret;
+    if (get_unaligned_le16(word) != (u16)magic) return -EOPNOTSUPP;
+    ret = regmap_raw_read(state->regmap, D585_V2_CAP + 2, word, 2);
+    if (ret) return ret;
+    if (get_unaligned_le16(word) != (u16)(magic >> 16)) return -EOPNOTSUPP;
+
+    /* CAP is immutable within a boot. Reuse a CRC-checked copy only on
+     * an exact match through the boot nonce, product ID and flags.
+     * BEGIN still checks the nonce and PID on the device. */
+    if (hwmc && get_unaligned_le64(saved + 8)) {
+        ret = regmap_raw_read(state->regmap, D585_V2_CAP, header, sizeof(header));
+        if (ret) return ret;
+        if (!memcmp(header, saved, sizeof(header))) {
+            memcpy(out, saved, 64);
+            return 0;
+        }
+    }
+    return d585_v2_read(state, D585_V2_CAP, out, magic);
+}
+static int d585_v2_cap_probe(struct ds5 *state, u8 cap[64], bool hwmc)
 {
     unsigned long deadline = jiffies + msecs_to_jiffies(2000);
     unsigned int attempt;
     int ret = -ETIMEDOUT;
     for (attempt = 0; attempt < 4 && time_before(jiffies, deadline); attempt++) {
-        ret = d585_v2_read(state, D585_V2_CAP, cap, 0x32434447);
+        ret = d585_v2_read_cap(state, cap, hwmc);
         if (!ret || ret == -EOPNOTSUPP) return ret;
         if (signal_pending(current)) return -ERESTARTSYS;
         if (attempt < 3 && msleep_interruptible(20)) return -ERESTARTSYS;
@@ -155,7 +174,7 @@ static int d585_v2_send_block(struct ds5 *state)
             /* A full ACK read takes about 2.4 ms on GMSL. Give the HWMC
              * worker one turn before sampling its result on the first send. */
             if (commit && !attempt)
-                usleep_range(1500, 1550);
+                usleep_range(1750, 1800);
             /* fault2 hides write success; ACK remains authoritative. */
             ret = fault == 4 ? -EIO : d585_v2_ack(state, ack, true);
             if (fault == 3 && !ret) ret = -EBADMSG;
@@ -315,7 +334,7 @@ static int d585_v2_begin_kernel(struct ds5 *state, const struct d585_v2_begin *m
         READ_ONCE(state->ds5_dev->ir_streaming) || READ_ONCE(state->ds5_dev->imu_streaming))) return -EBUSY;
     v = kzalloc(sizeof(*v), GFP_KERNEL);
     if (!v) return -ENOMEM;
-    ret = d585_v2_cap_probe(state, v->cap);
+    ret = d585_v2_cap_probe(state, v->cap, begin.flags);
     if (ret) goto free_context;
     if ((READ_ONCE(state->ds5_dev->d585_product_id) &&
          get_unaligned_le16(v->cap + 16) != READ_ONCE(state->ds5_dev->d585_product_id)) ||
@@ -330,6 +349,7 @@ static int d585_v2_begin_kernel(struct ds5 *state, const struct d585_v2_begin *m
         get_unaligned_le32(v->cap + 48) != 1024 || get_unaligned_le32(v->cap + 52) != 1024)) {
         ret = -EOPNOTSUPP; goto free_context;
     }
+    if (begin.flags) memcpy(state->hwmc_cap, v->cap, 64);
     /* Resolve any former session before choosing terms for the next one. */
     if (state->ds5_dev->v2_quarantine_boot) {
         ret = d585_v2_resolve_owner(state, v->cap);
@@ -491,11 +511,11 @@ static long d585_v2_ioctl(struct file *file, unsigned int command, unsigned long
     if (command == D585_V2_CAPS || command == D585_V2_STATUS) {
         if (mutex_lock_interruptible(&state->ds5_dev->v2_lock)) return -ERESTARTSYS;
         ret = command == D585_V2_CAPS ?
-            d585_v2_read(state, D585_V2_CAP, out, 0x32434447) :
+            d585_v2_read_cap(state, out, false) :
             d585_v2_read(state, D585_V2_ACK, out, 0x32414447);
         if (!ret && command == D585_V2_STATUS && state->ds5_dev->v2_quarantine_boot) {
             u8 cap[64];
-            if (!d585_v2_cap_probe(state, cap))
+            if (!d585_v2_cap_probe(state, cap, false))
                 (void)d585_v2_resolve_owner(state, cap);
         }
         mutex_unlock(&state->ds5_dev->v2_lock);
@@ -519,7 +539,7 @@ static long d585_v2_ioctl(struct file *file, unsigned int command, unsigned long
     if (mutex_lock_interruptible(&state->ds5_dev->v2_lock)) { ret = -ERESTARTSYS; goto out; }
     switch (command) {
     case D585_V2_CAPS:
-        ret = d585_v2_read(state, D585_V2_CAP, out, 0x32434447);
+        ret = d585_v2_read_cap(state, out, false);
         if (!ret && copy_to_user((void __user *)arg, out, 64)) ret = -EFAULT;
         break;
     case D585_V2_STATUS:
@@ -648,7 +668,7 @@ static int d585_v2_legacy_activation(struct ds5 *state, u32 opcode)
     int ret = 0;
     mutex_lock(&camera->v2_lock);
     if (camera->v2_quarantine_boot) {
-        ret = d585_v2_cap_probe(state, ack);
+        ret = d585_v2_cap_probe(state, ack, false);
         if (!ret) ret = d585_v2_resolve_owner(state, ack);
         if (ret && ret != -EALREADY) goto out;
         ret = 0;
