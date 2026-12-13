@@ -57,7 +57,8 @@ struct dser_interface {
 	int (*get_ser_vc_id)(struct device *dev, u32 link, u32 dser_vc);
 	/* Allocate/return a sticky multi-VC pipe for a link. Used for MAX96717
 	 * serializers, which funnel all of a camera's VCs through one pipe.
-	 * Optional - NULL if the deserializer has no multi-VC support. */
+	 * Optional - NULL, or -EOPNOTSUPP in a mode without one (max96724
+	 * tunnel), and the stream takes a pipe of its own. */
 	int (*get_multi_vc_pipe_id)(struct device *dev, u32 link);
 	int (*bind_ser_to_dser_pipe)(struct device *dev, int dser_pipe_id, int ser_pipe_id,
 				     u32 link);
@@ -580,6 +581,7 @@ static const struct dser_interface max96724_interface = {
 	.set_i2c_fast_plus_mode = max96724_set_i2c_fast_plus_mode,
 	.get_available_pipe_id = max96724_get_available_pipe_id,
 	.get_ser_vc_id = max96724_get_ser_vc_id,
+	.get_multi_vc_pipe_id = max96724_get_multi_vc_pipe_id,
 	.bind_ser_to_dser_pipe = max96724_bind_ser_to_dser_pipe,
 	.set_pipe = max96724_set_pipe,
 	.release_pipe = max96724_release_pipe,
@@ -2797,12 +2799,13 @@ static int ds5_configure(struct ds5 *state, bool *ser_pipe_setup_attempted)
 		 * and reuse it for every stream. All other serializers (MAX9295)
 		 * keep allocating a fresh deserializer pipe per stream.
 		 */
+		pipe_id = -EOPNOTSUPP;
 		if (state->ser_ops == &max96717_interface &&
 		    state->dser_ops->get_multi_vc_pipe_id)
 			pipe_id =
 				state->dser_ops->get_multi_vc_pipe_id(state->dser_dev,
 								      state->gmsl_link);
-		else
+		if (pipe_id == -EOPNOTSUPP)
 			pipe_id =
 				state->dser_ops->get_available_pipe_id(state->dser_dev, (int)vc_id);
 		mutex_unlock(&serdes_lock__);

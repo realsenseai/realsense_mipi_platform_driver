@@ -2,7 +2,8 @@
 // Copyright (c) 2026 RealSense, Inc.
 /*
  * MAX96724 GMSL2 quad deserializer driver: tunnel mode, or with
- * adi,pixel-mode, pixel mode with one video pipe per stream.
+ * adi,pixel-mode, pixel mode with one video pipe per stream (MAX9295) or
+ * per camera (MAX96717).
  */
 
 #include <linux/gpio/consumer.h>
@@ -66,6 +67,12 @@
 #define MAX96724_MIPI_TX10_ADDR(x)	(0x090A + 0x40 * (x))
 #define MAX96724_MIPI_TX51_ADDR(x)	(0x0933 + 0x40 * (x))
 #define MAX96724_ALT2_MEM_MAP8		BIT(4)
+#define MAX96724_MIPI_TX12_ADDR(x)	(0x090C + 0x40 * (x))
+/* MIPI_TX13 + 2n / MIPI_TX14 + 2n: block x's MAP_SRC_n / MAP_DST_n. */
+#define MAX96724_MAP_SRC_ADDR(x, n)	(0x090D + 0x40 * (x) + 2 * (n))
+#define MAX96724_MAP_DST_ADDR(x, n)	(0x090E + 0x40 * (x) + 2 * (n))
+#define MAX96724_MIPI_TX_EXT_ADDR(x, n)	(0x0800 + 0x10 * (x) + (n))
+#define MAX96724_MAP_SLOTS		16
 
 /* Pipe X registers; subsequent pipes use a 0x40 stride. */
 #define MAX96724_TX11_PIPE_X_EN_ADDR		0x090B
@@ -192,6 +199,10 @@ struct max96724 {
 	bool pixel_mode;
 	/* Serializer VC -> deserializer VC, or MAX96724_VC_UNMAPPED. */
 	u8 vc_remap[MAX96724_MAX_LINKS][MAX96724_MAX_SER_VCS];
+	/* Pixel mode: the pipe carrying every VC of a MAX96717 link (-1 = none),
+	 * kept until the soft reset; its mapping is written once per init. */
+	int link_multi_vc_pipe[MAX96724_MAX_LINKS];
+	bool multi_vc_configured[MAX96724_MAX_PIPES];
 	/* One generator feeds every link, so it runs while any link is still
 	 * slaved to it, at the rate the first of them asked for. */
 	u8 fsync_links;
@@ -369,8 +380,12 @@ static void max96724_pipes_reset(struct max96724 *priv)
 		{ .id = MAX96724_PIPE_Z, .dt_type = GMSL_CSI_DT_EMBED },
 		{ .id = MAX96724_PIPE_U, .dt_type = GMSL_CSI_DT_EMBED },
 	};
+	unsigned int i;
 
 	memcpy(priv->pipe, pipe_defaults, sizeof(pipe_defaults));
+	for (i = 0; i < MAX96724_MAX_LINKS; i++)
+		priv->link_multi_vc_pipe[i] = -1;
+	memset(priv->multi_vc_configured, 0, sizeof(priv->multi_vc_configured));
 }
 
 static void max96724_reset_ctx(struct max96724 *priv)
@@ -1167,6 +1182,53 @@ int max96724_get_available_pipe_id(struct device *dev, int vc_id)
 EXPORT_SYMBOL(max96724_get_available_pipe_id);
 
 /* Caller holds priv->lock. */
+static bool max96724_pipe_is_multi_vc(struct max96724 *priv, int pipe_id)
+{
+	unsigned int link;
+
+	for (link = 0; link < MAX96724_MAX_LINKS; link++)
+		if (priv->link_multi_vc_pipe[link] == pipe_id)
+			return true;
+
+	return false;
+}
+
+/* A MAX96717 sends all of its camera's VCs through one serializer pipe, so
+ * its link keeps one deserializer pipe that every stream reuses. */
+int max96724_get_multi_vc_pipe_id(struct device *dev, u32 link)
+{
+	struct max96724 *priv = dev_get_drvdata(dev);
+	int pipe_id = -ENOSR;
+	int i;
+
+	/* A tunnel already carries every VC of its link. */
+	if (!priv->pixel_mode)
+		return -EOPNOTSUPP;
+	if (link >= MAX96724_MAX_LINKS)
+		return -EINVAL;
+
+	mutex_lock(&priv->lock);
+	if (priv->link_multi_vc_pipe[link] >= 0) {
+		pipe_id = priv->link_multi_vc_pipe[link];
+		goto out;
+	}
+
+	for (i = 0; i < MAX96724_MAX_PIPES; i++) {
+		if (!priv->pipe[i].st_count) {
+			priv->pipe[i].st_count++;
+			priv->link_multi_vc_pipe[link] = i;
+			pipe_id = i;
+			break;
+		}
+	}
+out:
+	mutex_unlock(&priv->lock);
+
+	return pipe_id;
+}
+EXPORT_SYMBOL(max96724_get_multi_vc_pipe_id);
+
+/* Caller holds priv->lock. */
 static int __max96724_bind_ser_to_dser_pipe(struct device *dev, int dser_pipe_id,
 					    int ser_pipe_id, u32 link)
 {
@@ -1224,7 +1286,9 @@ int max96724_release_pipe(struct device *dev, int pipe_id)
 
 	mutex_lock(&priv->lock);
 	if (priv->pixel_mode) {
-		err = max96724_release_pixel_pipe(dev, pipe_id);
+		/* A stream stop must not take its siblings' multi-VC pipe down. */
+		err = max96724_pipe_is_multi_vc(priv, pipe_id) ? 0 :
+		      max96724_release_pixel_pipe(dev, pipe_id);
 		mutex_unlock(&priv->lock);
 		return err;
 	}
@@ -1367,6 +1431,12 @@ static int __max96724_set_pipe(struct device *dev, int pipe_id,
 	return err;
 }
 
+/* MIPI_TX_EXT<n>: the VC bits above the two that a mapping slot holds. */
+static u8 max96724_ext_vc(u32 src_vc, u32 dst_vc)
+{
+	return ((src_vc >> 2) << 5) | ((dst_vc >> 2) << 2);
+}
+
 /* Caller holds priv->lock. vc_id is the serializer VC. */
 static int __max96724_set_pixel_pipe(struct device *dev, int pipe_id,
 				     u8 data_type1, u8 data_type2, u32 link,
@@ -1376,7 +1446,7 @@ static int __max96724_set_pixel_pipe(struct device *dev, int pipe_id,
 	u32 dser_vc = priv->vc_remap[link][vc_id];
 	u8 src = (vc_id & 0x3) << 6;
 	u8 dst = (dser_vc & 0x3) << 6;
-	u8 ext_vc = ((vc_id >> 2) << 5) | ((dser_vc >> 2) << 2);
+	u8 ext_vc = max96724_ext_vc(vc_id, dser_vc);
 	u16 ext_addr = MAX96724_MIPI_TX_EXT0_ADDR + 0x10 * pipe_id;
 	u16 off = 0x40 * pipe_id;
 	unsigned int pipe_en;
@@ -1393,7 +1463,6 @@ static int __max96724_set_pixel_pipe(struct device *dev, int pipe_id,
 		{MAX96724_PIPE_X_DST_2_MAP_ADDR + off, dst | 0x01},
 		{MAX96724_PIPE_X_SRC_3_MAP_ADDR + off, src | data_type2},
 		{MAX96724_PIPE_X_DST_3_MAP_ADDR + off, dst | data_type2},
-		/* MIPI_TX_EXT<n>: the VC bits above the two in mappings 0..3 */
 		{ext_addr + 0, ext_vc},
 		{ext_addr + 1, ext_vc},
 		{ext_addr + 2, ext_vc},
@@ -1409,6 +1478,93 @@ static int __max96724_set_pixel_pipe(struct device *dev, int pipe_id,
 	if (!err)
 		err = max96724_write_reg(dev, MAX96724_PIPE_EN_ADDR,
 					 pipe_en | BIT(pipe_id));
+
+	return err;
+}
+
+/* Multi-VC pipe slots, as on the max96712: per serializer VC its pixel DT,
+ * frame start (0x00) and frame end (0x01); VC2 adds RAW16 calibration. */
+static const struct {
+	u8 vc;
+	u8 dt;
+} max96724_multi_vc_slots[MAX96724_MAP_SLOTS] = {
+	{0, GMSL_CSI_DT_YUV422_8}, {0, 0x00}, {0, 0x01}, {0, GMSL_CSI_DT_EMBED},
+	{1, GMSL_CSI_DT_YUV422_8}, {1, 0x00}, {1, 0x01}, {1, GMSL_CSI_DT_EMBED},
+	{2, GMSL_CSI_DT_YUV422_8}, {2, 0x00}, {2, 0x01}, {2, GMSL_CSI_DT_EMBED},
+	{2, GMSL_CSI_DT_RAW_16},
+	{3, GMSL_CSI_DT_RAW_8}, {3, 0x00}, {3, 0x01},
+};
+
+/* Caller holds priv->lock. Maps all four serializer VCs of the link. */
+static int __max96724_set_multi_vc_pipe(struct device *dev, int pipe_id,
+					u32 link)
+{
+	struct max96724 *priv = dev_get_drvdata(dev);
+	u16 off = 0x40 * pipe_id;
+	unsigned int pipe_en;
+	unsigned int n;
+	int err;
+
+	for (n = 0; n < MAX96724_MAX_SER_VCS; n++) {
+		if (priv->vc_remap[link][n] == MAX96724_VC_UNMAPPED) {
+			dev_err(dev, "%s: link %u serializer vc %u unmapped\n",
+				__func__, link, n);
+			return -EINVAL;
+		}
+	}
+
+	err = max96724_write_reg(dev, MAX96724_TX11_PIPE_X_EN_ADDR + off, 0xFF);
+	err |= max96724_write_reg(dev, MAX96724_MIPI_TX12_ADDR(pipe_id), 0xFF);
+	for (n = 0; !err && n < MAX96724_MAP_SLOTS; n++) {
+		u8 vc = max96724_multi_vc_slots[n].vc;
+		u8 dt = max96724_multi_vc_slots[n].dt;
+		u8 dser_vc = priv->vc_remap[link][vc];
+
+		err = max96724_write_reg(dev, MAX96724_MAP_SRC_ADDR(pipe_id, n),
+					 ((vc & 0x3) << 6) | dt);
+		err |= max96724_write_reg(dev, MAX96724_MAP_DST_ADDR(pipe_id, n),
+					  ((dser_vc & 0x3) << 6) | dt);
+		err |= max96724_write_reg(dev,
+					  MAX96724_MIPI_TX_EXT_ADDR(pipe_id, n),
+					  max96724_ext_vc(vc, dser_vc));
+	}
+	err |= max96724_write_reg(dev, MAX96724_TX45_PIPE_X_DST_CTRL_ADDR + off,
+				  MAX96724_ALL_MAP_CTRL1);
+	err |= max96724_write_reg(dev, MAX96724_TX46_PIPE_X_ADDR + off,
+				  MAX96724_ALL_MAP_CTRL1);
+	err |= max96724_write_reg(dev, MAX96724_TX47_PIPE_X_ADDR + off,
+				  MAX96724_ALL_MAP_CTRL1);
+	err |= max96724_write_reg(dev, MAX96724_TX48_PIPE_X_ADDR + off,
+				  MAX96724_ALL_MAP_CTRL1);
+	err |= max96724_write_reg(dev,
+		MAX96724_VID_RX0_P0_ADDR + MAX96724_VID_RX_STRIDE * pipe_id,
+		MAX96724_VID_RX0_PIXEL_VAL);
+	if (!err)
+		err = regmap_read(priv->regmap, MAX96724_PIPE_EN_ADDR, &pipe_en);
+	if (!err)
+		err = max96724_write_reg(dev, MAX96724_PIPE_EN_ADDR,
+					 pipe_en | BIT(pipe_id));
+
+	return err;
+}
+
+/* Caller holds priv->lock. Slots 0/4/8 follow the stream's DT; an unmapped DT
+ * overflows the pipe's line memory. VC2 RAW16 keeps its own slot 12. */
+static int __max96724_update_multi_vc_pipe(struct device *dev, int pipe_id,
+					   u32 link, u32 vc_id, u8 data_type1)
+{
+	struct max96724 *priv = dev_get_drvdata(dev);
+	u8 dser_vc = priv->vc_remap[link][vc_id];
+	unsigned int n = 4 * vc_id;
+	int err;
+
+	if (vc_id > 2 || (vc_id == 2 && data_type1 == GMSL_CSI_DT_RAW_16))
+		return 0;
+
+	err = max96724_write_reg(dev, MAX96724_MAP_SRC_ADDR(pipe_id, n),
+				 ((vc_id & 0x3) << 6) | data_type1);
+	err |= max96724_write_reg(dev, MAX96724_MAP_DST_ADDR(pipe_id, n),
+				  ((dser_vc & 0x3) << 6) | data_type1);
 
 	return err;
 }
@@ -1526,6 +1682,9 @@ int max96724_init_settings(struct device *dev)
 
 	if (priv->pixel_mode) {
 		err = max96724_configure_pixel_datapath(dev);
+		/* PIPE_EN is now clear, so every multi-VC mapping must be rewritten. */
+		memset(priv->multi_vc_configured, 0,
+		       sizeof(priv->multi_vc_configured));
 		mutex_unlock(&priv->lock);
 		return err;
 	}
@@ -1615,12 +1774,21 @@ int max96724_set_pipe(struct device *dev, int pipe_id,
 
 	mutex_lock(&priv->lock);
 
-	if (priv->pixel_mode)
+	if (priv->pixel_mode && max96724_pipe_is_multi_vc(priv, pipe_id)) {
+		if (!priv->multi_vc_configured[pipe_id]) {
+			err = __max96724_set_multi_vc_pipe(dev, pipe_id, link);
+			priv->multi_vc_configured[pipe_id] = !err;
+		}
+		if (!err)
+			err = __max96724_update_multi_vc_pipe(dev, pipe_id, link,
+							      vc_id, data_type1);
+	} else if (priv->pixel_mode) {
 		err = __max96724_set_pixel_pipe(dev, pipe_id, data_type1,
 						data_type2, link, vc_id);
-	else
+	} else {
 		err = __max96724_set_pipe(dev, pipe_id, data_type1, data_type2,
 					  vc_id);
+	}
 
 	mutex_unlock(&priv->lock);
 
