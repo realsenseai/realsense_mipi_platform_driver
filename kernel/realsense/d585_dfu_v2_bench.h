@@ -152,18 +152,30 @@ static int d585_v2_send_block(struct ds5 *state)
     u32 crc, count = v->fill;
     bool commit = v->kind && (get_unaligned_le16(v->cap + 18) & 0x100) &&
         v->accepted + count == v->total;
+    bool inline_request = commit && !v->sequence &&
+        (get_unaligned_le16(v->cap + 18) & 0x200) && count <= sizeof(v->frame) - 64;
+    u16 reg = inline_request ? D585_V2_CTRL : D585_V2_DATA;
+    u32 header = inline_request ? 64 : 32;
     int ret = -EIO;
-    memset(v->frame, 0, 32);
-    put_unaligned_le32(0x32464447, v->frame);
-    put_unaligned_le16(2, v->frame + 4); put_unaligned_le16(32, v->frame + 6);
-    put_unaligned_le64(v->session, v->frame + 8);
-    put_unaligned_le32(v->sequence, v->frame + 16);
-    put_unaligned_le32(v->accepted, v->frame + 20);
-    put_unaligned_le16(count, v->frame + 24);
-    if (commit) put_unaligned_le16(1, v->frame + 26);
-    memcpy(v->frame + 32, v->staging, count);
-    crc = d585_v2_crc(v->frame, count + 32, 28);
-    put_unaligned_le32(crc, v->frame + 28);
+
+    if (inline_request) {
+        /* BEGIN flag 1 commits the complete HWMC in one CRC-covered write.
+         * Keep the original control header intact for cancellation. */
+        memcpy(v->frame, v->control, header);
+        put_unaligned_le16(1, v->frame + 18);
+    } else {
+        memset(v->frame, 0, 32);
+        put_unaligned_le32(0x32464447, v->frame);
+        put_unaligned_le16(2, v->frame + 4); put_unaligned_le16(32, v->frame + 6);
+        put_unaligned_le64(v->session, v->frame + 8);
+        put_unaligned_le32(v->sequence, v->frame + 16);
+        put_unaligned_le32(v->accepted, v->frame + 20);
+        put_unaligned_le16(count, v->frame + 24);
+        if (commit) put_unaligned_le16(1, v->frame + 26);
+    }
+    memcpy(v->frame + header, v->staging, count);
+    crc = d585_v2_crc(v->frame, count + header, header - 4);
+    put_unaligned_le32(crc, v->frame + header - 4);
     for (attempt = 0; attempt < 4 && time_before(jiffies, deadline); attempt++) {
         if (signal_pending(current)) return -ERESTARTSYS;
         if (time_after_eq(jiffies, v->receive_deadline)) return -ETIMEDOUT;
@@ -173,7 +185,8 @@ static int d585_v2_send_block(struct ds5 *state)
         if (v->kind && !v->sequence) {
             state->ds5_dev->v2_owner = state;
             state->ds5_dev->v2_hwmc = true;
-            (void)regmap_raw_write(state->regmap, D585_V2_CTRL, v->control, 64);
+            if (!inline_request)
+                (void)regmap_raw_write(state->regmap, D585_V2_CTRL, v->control, 64);
         }
         /* A write errno is ambiguous: query ACK before deciding to replay. */
         {
@@ -183,7 +196,7 @@ static int d585_v2_send_block(struct ds5 *state)
                 dev_notice(&state->client->dev, "D585_COMPAT fault=%u sequence=%u\n", fault, v->sequence);
             }
             if (fault != 1)
-                (void)regmap_raw_write(state->regmap, D585_V2_DATA, v->frame, count + 32);
+                (void)regmap_raw_write(state->regmap, reg, v->frame, count + header);
             /* A full ACK read takes about 2.4 ms on GMSL. Give the HWMC
              * worker one turn before sampling its result on the first send. */
             if (commit && !attempt)
