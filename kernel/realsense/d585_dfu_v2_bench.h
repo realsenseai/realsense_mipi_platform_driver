@@ -31,6 +31,12 @@ module_param(d585_compat_fault, uint, 0600);
 module_param(d585_compat_fault_seq, uint, 0600);
 module_param_named(d585_dfu_v2_bench, d585_dfu_v2_bench, bool, 0444);
 MODULE_PARM_DESC(d585_dfu_v2_bench, "Opt-in shared HWMC/DFU reliable transport; requires matching FW");
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+static char *d585_dfu_v2_serializer;
+module_param(d585_dfu_v2_serializer, charp, 0444);
+MODULE_PARM_DESC(d585_dfu_v2_serializer,
+    "Limit d585_dfu_v2_bench to one serializer I2C device name (e.g. 9-0041)");
+#endif
 struct d585_dfu_v2 {
     u8 cap[64], control[64], staging[D585_V2_PAYLOAD], frame[1024];
     u64 session, boot, negotiation_nonce;
@@ -43,8 +49,15 @@ struct d585_dfu_v2 {
 };
 static bool d585_v2_eligible(struct ds5 *state)
 {
-    return d585_dfu_v2_bench && ds5_is_d58x(state) &&
-        state->dfu_dev.dfu_state_flag != DS5_DFU_RECOVERY;
+    if (!d585_dfu_v2_bench || !ds5_is_d58x(state) ||
+        state->dfu_dev.dfu_state_flag == DS5_DFU_RECOVERY)
+        return false;
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+    /* All roles on a camera share its serializer, even across VC remaps. */
+    if (d585_dfu_v2_serializer)
+        return !strcmp(d585_dfu_v2_serializer, dev_name(state->ser_dev));
+#endif
+    return true;
 }
 static u32 d585_v2_crc(u8 *frame, size_t length, unsigned int off)
 {

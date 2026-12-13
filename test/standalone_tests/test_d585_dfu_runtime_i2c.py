@@ -78,7 +78,7 @@ static void list_add(struct list_head *n, struct list_head *h) {
 }
 static void list_del(struct list_head *n) { n->prev->next=n->next; n->next->prev=n->prev; }
 struct device_node { const char *compatible; struct device_node *parent; };
-struct device { struct device *parent; struct device_node *of_node; int refs, fast, fail_enable, fail_restore; };
+struct device { struct device *parent; struct device_node *of_node; int refs, fast, fail_enable, fail_restore; const char *name; };
 struct i2c_adapter { struct device dev; struct i2c_adapter *parent; int rate, nr; };
 struct i2c_client { struct device dev; struct i2c_adapter *adapter; };
 struct ds5_dfu_status;
@@ -177,7 +177,14 @@ static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on) {
  return 0;
 }
 '''
+transport = (ROOT / 'kernel/realsense/d585_dfu_v2_bench.h').read_text()
+eligible = transport[transport.index('static bool d585_v2_eligible('):
+                     transport.index('static u32 d585_v2_crc(')]
 TEST = r'''
+static bool d585_dfu_v2_bench;
+static char *d585_dfu_v2_serializer;
+#define dev_name(dev) ((dev)->name)
+''' + eligible + r'''
 static struct i2c_adapter root={.rate=100000,.nr=2}, other={.rate=400000,.nr=3};
 static struct device_node mux={.compatible="i2c-mux-gpio"}, channel={.parent=&mux};
 static struct device_node d585_node={.compatible="realsense,d5xx"}, d400_node={.compatible="intel,d4xx"};
@@ -225,6 +232,20 @@ static void *peer_reader(void *arg) {
 int main(void) {
  // Direct admission predicates run without concurrent state changes.
  u16 v=0; init();
+ ser[0].name="9-0040"; ser[1].name="9-0041"; ser[2].name="9-0042";
+ assert(!d585_v2_eligible(&cams[1]));
+ d585_dfu_v2_bench=true;
+ assert(d585_v2_eligible(&cams[0]) && d585_v2_eligible(&cams[1]));
+ assert(!d585_v2_eligible(&cams[2]));
+ d585_dfu_v2_serializer="9-0041";
+ assert(!d585_v2_eligible(&cams[0]) && d585_v2_eligible(&cams[1]));
+ struct ds5 other_role={.ser_dev=&ser[1],.d58x=true};
+ assert(d585_v2_eligible(&other_role));
+ other_role.dfu_dev.dfu_state_flag=DS5_DFU_RECOVERY;
+ assert(!d585_v2_eligible(&other_role));
+ d585_dfu_v2_bench=false;
+ assert(!d585_v2_eligible(&cams[1]));
+ puts("PASS: opt-in scope follows the camera serializer across sensor roles");
  assert(ds5_check_i2c_access(&cams[2], false)==0);
  assert(ds5_raw_write(&cams[2],0,&v,2)==0); assert(transfers==1);
  // Drain in-flight camera IO before publishing the fast session.
