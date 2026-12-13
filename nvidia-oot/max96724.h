@@ -24,7 +24,7 @@
  * @b Description: Defines elements used to set up and use an
  *  Analog Devices MAX96724 quad GMSL2 deserializer in Tunnel Mode or, with
  *  the adi,pixel-mode DT property, in Pixel Mode (one of the four video
- *  pipes per stream).
+ *  pipes per MAX9295 stream, or per MAX96717 camera).
  */
 
 #ifndef __MAX96724_H__
@@ -43,12 +43,17 @@
  */
 
 int max96724_get_available_pipe_id(struct device *dev, int vc_id);
+/* Pixel mode: the pipe all of a MAX96717 link's VCs share. -EOPNOTSUPP in
+ * tunnel mode. */
+int max96724_get_multi_vc_pipe_id(struct device *dev, u32 link);
 int max96724_set_pipe(struct device *dev, int pipe_id, u8 data_type1,
 		      u8 data_type2, u32 link, u32 vc_id);
 int max96724_release_pipe(struct device *dev, int pipe_id);
 void max96724_reset_oneshot(struct device *dev);
 /* Pixel mode: flush one link's line buffer. No-op in tunnel mode. */
 void max96724_reset_oneshot_link(struct device *dev, u32 link);
+/* True when the DT selects pixel mode (adi,pixel-mode). */
+bool max96724_pixel_mode(struct device *dev);
 /* Serializer VC that arrives on the CSI output as dser_vc. */
 int max96724_get_ser_vc_id(struct device *dev, u32 link, u32 dser_vc);
 void max96724_retrigger_datapath(struct device *dev);
