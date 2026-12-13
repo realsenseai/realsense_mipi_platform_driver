@@ -57,8 +57,11 @@ struct dser_interface {
 	int (*get_ser_vc_id)(struct device *dev, u32 link, u32 dser_vc);
 	/* Allocate/return a sticky multi-VC pipe for a link. Used for MAX96717
 	 * serializers, which funnel all of a camera's VCs through one pipe.
-	 * Optional - NULL if the deserializer has no multi-VC support. */
+	 * Optional - NULL, or -EOPNOTSUPP in a mode without one (max96724
+	 * tunnel), and the stream takes a pipe of its own. */
 	int (*get_multi_vc_pipe_id)(struct device *dev, u32 link);
+	/* Optional: the link mode of a deserializer that has both (max96724). */
+	bool (*pixel_mode)(struct device *dev);
 	int (*bind_ser_to_dser_pipe)(struct device *dev, int dser_pipe_id, int ser_pipe_id,
 				     u32 link);
 
@@ -580,6 +583,8 @@ static const struct dser_interface max96724_interface = {
 	.set_i2c_fast_plus_mode = max96724_set_i2c_fast_plus_mode,
 	.get_available_pipe_id = max96724_get_available_pipe_id,
 	.get_ser_vc_id = max96724_get_ser_vc_id,
+	.get_multi_vc_pipe_id = max96724_get_multi_vc_pipe_id,
+	.pixel_mode = max96724_pixel_mode,
 	.bind_ser_to_dser_pipe = max96724_bind_ser_to_dser_pipe,
 	.set_pipe = max96724_set_pipe,
 	.release_pipe = max96724_release_pipe,
@@ -2790,19 +2795,16 @@ static int ds5_configure(struct ds5 *state, bool *ser_pipe_setup_attempted)
 		/* Serialize pipe allocation across the d4xx instances sharing the
 		 * deserializer; ds5_setup_pipeline() serializes the configuration. */
 		mutex_lock(&serdes_lock__);
-		/*
-		 * A MAX96717 serializer funnels all of a camera's streams through
-		 * a single serializer pipe carrying multiple VCs, so the
-		 * deserializer must dedicate one sticky pipe to this camera's link
-		 * and reuse it for every stream. All other serializers (MAX9295)
-		 * keep allocating a fresh deserializer pipe per stream.
-		 */
+		/* A MAX96717 sends all its VCs through one serializer pipe, so the
+		 * deserializer keeps one pipe per link where it has the scheme;
+		 * MAX9295, and a mode without it (-EOPNOTSUPP), take one per stream. */
+		pipe_id = -EOPNOTSUPP;
 		if (state->ser_ops == &max96717_interface &&
 		    state->dser_ops->get_multi_vc_pipe_id)
 			pipe_id =
 				state->dser_ops->get_multi_vc_pipe_id(state->dser_dev,
 								      state->gmsl_link);
-		else
+		if (pipe_id == -EOPNOTSUPP)
 			pipe_id =
 				state->dser_ops->get_available_pipe_id(state->dser_dev, (int)vc_id);
 		mutex_unlock(&serdes_lock__);
@@ -9565,9 +9567,11 @@ static int ds5_fixed_configuration(struct i2c_client *client, struct ds5 *state)
 
 	state->d58x_pixel_mode = false;
 #ifdef CONFIG_VIDEO_D4XX_SERDES
-	/* D58x on a MAX96712 deserializer runs the serdes link in PIXEL mode. */
+	/* A MAX96712 always runs its links in PIXEL mode, a MAX96724 per its DT. */
 	state->d58x_pixel_mode = (dev_type == DS5_DEVICE_TYPE_D58X) &&
-				 (state->dser_ops == &max96712_interface);
+				 (state->dser_ops == &max96712_interface ||
+				  (state->dser_ops->pixel_mode &&
+				   state->dser_ops->pixel_mode(state->dser_dev)));
 	/* The FW serves only the formats valid for the serdes link mode, which
 	 * the host alone knows: tell it before asking for the descriptor.
 	 * Non-fatal, as in ds5_hw_init(): FW without this register rejects the
