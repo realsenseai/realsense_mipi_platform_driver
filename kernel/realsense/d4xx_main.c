@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
+// Copyright (c) 2026 RealSense, Inc.
 /*
  * d4xx_main.c - Intel(R) RealSense(TM) D4XX camera driver
  *
@@ -32,6 +33,7 @@
 #include <linux/videodev2.h>
 #include <linux/version.h>
 #include <linux/mutex.h>
+#include <linux/rwsem.h>
 #include <media/media-entity.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -47,6 +49,7 @@
 #ifdef CONFIG_VIDEO_D4XX_SERDES
 /* Deserializer interface structure for abstraction */
 struct dser_interface {
+	int (*set_i2c_fast_plus_mode)(struct device *dev, u32 link, bool enable);
 	/* Pipeline management. */
 	int (*get_available_pipe_id)(struct device *dev, int vc_id);
 	/* Reverse the link's VC map: Optional - NULL on
@@ -65,7 +68,9 @@ struct dser_interface {
 	void (*reset_oneshot)(struct device *dev);
 	/* Flush one link's pixel line buffer, after a camera HW reset and on
 	 * link cold bring-up; NULL if the deser leaves no stale buffer
-	 * (max9296). Must not be called while the link has live streams. */
+	 * (max9296), a no-op in a mode without one (max96724 tunnel).
+	 * Must not be called while the link has live streams.
+	 */
 	void (*reset_oneshot_link)(struct device *dev, u32 link);
 	void (*retrigger_datapath)(struct device *dev);
 
@@ -74,8 +79,10 @@ struct dser_interface {
 	int (*setup_control)(struct device *dev, struct device *s_dev);
 	int (*reset_control)(struct device *dev, struct device *s_dev);
 	int (*recover_link)(struct device *dev, struct device *ser_dev, u32 link);
-	int (*setup_fsync)(struct device *dev, u32 fps);
-	int (*disable_fsync)(struct device *dev);
+	/* Slave/release one link to the deserializer's own FSYNC generator.
+	 * The generator is shared, so it stops with the last slaved link. */
+	int (*setup_fsync)(struct device *dev, u32 link, u32 fps);
+	int (*disable_fsync)(struct device *dev, u32 link);
 
 	/* Device registration */
 	int (*sdev_register)(struct device *dev, struct gmsl_link_ctx *g_ctx);
@@ -92,6 +99,7 @@ struct dser_interface {
 
 /* Serializer interface structure for abstraction */
 struct ser_interface {
+	int (*set_i2c_fast_plus_mode)(struct device *dev, bool enable);
 	/* Pipeline management */
 	int (*set_pipe)(struct device *dev, int pipe_id, u8 data_type1, u8 data_type2, u32 vc_id);
 	/* Notify serializer a stream stopped; re-arms MIPI RX on last stop.
@@ -101,6 +109,9 @@ struct ser_interface {
 	/* Setup and control */
 	int (*setup_control)(struct device *dev);
 	int (*reset_control)(struct device *dev);
+	/* 0 while the camera I2C translation is intact, else an errno.
+	 * Optional - NULL if the serializer is not reset with the camera. */
+	int (*check_control)(struct device *dev);
 	int (*init_settings)(struct device *dev);
 
 	/* Device pairing */
@@ -110,6 +121,9 @@ struct ser_interface {
 	/* GPIO tunneling (external frame sync) */
 	int (*enable_gpio_tunneling)(struct device *dev);
 	int (*disable_gpio_tunneling)(struct device *dev);
+	/* External-sync input MFPs (-1 = none), set before the two calls above.
+	 * Optional - NULL if the serializer has fixed sync pins. */
+	int (*set_sync_mfps)(struct device *dev, int mfp_a, int mfp_b);
 
 	/* Identification */
 	const char *name;
@@ -160,6 +174,12 @@ struct ser_interface {
 #define D585_GVD_PID_OFFSET		18
 #define D585_2C_PROTO_PID		0x0C07
 #define D585_3C_PROTO_PID		0x0C08
+
+/* max96717 MFPs that receive the external sync */
+#define SER_SYNC_MFP_NONE		(-1)
+#define D585_PROTO_SYNC_MFP		0	/* HKR GP_40 */
+#define D585_SYNC_MFP_A			3	/* HKR GP_52 */
+#define D585_SYNC_MFP_B			4	/* HKR GP_75 */
 
 #define DS5_MIPI_LANE_NUMS		0x0400
 #define DS5_MIPI_LANE_DATARATE		0x0402
@@ -276,7 +296,7 @@ struct ser_interface {
 #define DS5_STATUS_INVALID_RES		0x4
 #define DS5_STATUS_INVALID_FPS		0x8
 
-#define MIPI_LANE_RATE_DS5			1000
+#define MIPI_LANE_RATE_DS5			1254
 #define MIPI_LANE_RATE_HKR			1200
 
 #define MAX_DEPTH_EXP			200000
@@ -327,6 +347,7 @@ struct ser_interface {
 #define DFU_I2C_STANDARD_MODE		100000
 #define DFU_I2C_FAST_MODE			400000
 #define DFU_I2C_BUS_CLK_RATE		DFU_I2C_FAST_MODE
+#define D585_DFU_I2C_RATE		980000
 #endif
 #define ds5_read_with_check(state, addr, val) {\
 	if (ds5_read(state, addr, val))	\
@@ -480,8 +501,11 @@ static bool ds5_slots_inited;
 
 #define MAX_DSER_NUM 4
 struct dser_control {
-	struct mutex lock;
+	/* All fields are protected by serdes_lock__. */
 	struct device *dser_dev;
+	bool powered;
+	unsigned int users;
+	unsigned int teardown_users;
 };
 static struct dser_control dser_inited[MAX_DSER_NUM];
 
@@ -500,9 +524,6 @@ static void ds5_init_global_slots_once(void)
 		mutex_init(&ds5_inited[i].lock);
 		mutex_init(&ds5_inited[i].hwmc_lock);
 	}
-
-	for (i = 0; i < MAX_DSER_NUM; i++)
-		mutex_init(&dser_inited[i].lock);
 
 	ds5_slots_inited = true;
 }
@@ -532,6 +553,7 @@ static const struct dser_interface max9296_interface = {
 
 /* MAX96712 deserializer interface implementation */
 static const struct dser_interface max96712_interface = {
+	.set_i2c_fast_plus_mode = max96712_set_i2c_fast_plus_mode,
 	.get_available_pipe_id = max96712_get_available_pipe_id,
 	.get_ser_vc_id = max96712_get_ser_vc_id,
 	.get_multi_vc_pipe_id = max96712_get_multi_vc_pipe_id,
@@ -544,6 +566,8 @@ static const struct dser_interface max96712_interface = {
 	.setup_control = max96712_setup_control,
 	.reset_control = max96712_reset_control,
 	.recover_link = max96712_recover_link,
+	.setup_fsync = max96712_setup_fsync,
+	.disable_fsync = max96712_disable_fsync,
 	.sdev_register = max96712_sdev_register,
 	.sdev_unregister = max96712_sdev_unregister,
 	.power_on = max96712_power_on,
@@ -553,11 +577,14 @@ static const struct dser_interface max96712_interface = {
 };
 
 static const struct dser_interface max96724_interface = {
+	.set_i2c_fast_plus_mode = max96724_set_i2c_fast_plus_mode,
 	.get_available_pipe_id = max96724_get_available_pipe_id,
+	.get_ser_vc_id = max96724_get_ser_vc_id,
 	.bind_ser_to_dser_pipe = max96724_bind_ser_to_dser_pipe,
 	.set_pipe = max96724_set_pipe,
 	.release_pipe = max96724_release_pipe,
 	.reset_oneshot = max96724_reset_oneshot,
+	.reset_oneshot_link = max96724_reset_oneshot_link,
 	.retrigger_datapath = max96724_retrigger_datapath,
 	.setup_link = max96724_setup_link,
 	.setup_control = max96724_setup_control,
@@ -588,15 +615,18 @@ static const struct ser_interface max9295_interface = {
 
 /* MAX96717 serializer interface implementation */
 static const struct ser_interface max96717_interface = {
+	.set_i2c_fast_plus_mode = max96717_set_i2c_fast_plus_mode,
 	.set_pipe = max96717_set_pipe,
 	.stream_stop = max96717_stream_stop,
 	.setup_control = max96717_setup_control,
 	.reset_control = max96717_reset_control,
+	.check_control = max96717_check_control,
 	.init_settings = max96717_init_settings,
 	.sdev_pair = max96717_sdev_pair,
 	.sdev_unpair = max96717_sdev_unpair,
 	.enable_gpio_tunneling = max96717_enable_gpio_tunneling,
 	.disable_gpio_tunneling = max96717_disable_gpio_tunneling,
+	.set_sync_mfps = max96717_set_sync_mfps,
 	.name = "max96717",
 };
 /* Max96717 only has one pipe, and its ID is 2 */
@@ -686,6 +716,458 @@ static inline void msleep_range(unsigned int delay_base)
 #endif
 #endif
 
+#if defined(CONFIG_TEGRA_CAMERA_PLATFORM) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 8, 0)
+#define ds5_dfu_read_lock(sem) down_read(sem)
+#define ds5_dfu_read_unlock(sem) up_read(sem)
+#define ds5_dfu_write_lock(sem) down_write(sem)
+#define ds5_dfu_write_unlock(sem) up_write(sem)
+
+/*
+ * Wait for ongoing camera operations to finish before changing I2C speed.
+ *
+ * maintenance_sem protects a complete probe, control operation or stream
+ * start/stop, so the speed cannot change halfway through that operation.
+ * io_sem keeps the access check and its I2C transfer together. For example,
+ * a D400 request checked at normal speed must not run after a switch to 980 kHz.
+ *
+ * These are Linux read/write semaphores. Normal operations take shared
+ * (read) locks; speed changes take exclusive (write) locks. "Read" and
+ * "write" describe the lock, not the direction of the I2C command.
+ * Neither semaphore is held across the whole firmware download.
+ *
+ * Lock order: state->lock -> maintenance_sem -> serdes_lock__ -> io_sem.
+ * Skip locks that the current path does not use.
+ */
+static DECLARE_RWSEM(ds5_maintenance_sem);
+static DECLARE_RWSEM(ds5_io_sem);
+/* DFU state per physical I2C bus: original speed and active sessions. */
+static LIST_HEAD(ds5_dfu_buses);
+
+struct ds5_dfu_status {
+	struct list_head list;
+	struct i2c_adapter *root;
+	unsigned int users;
+	int normal_rate;
+	bool fast_plus;
+	bool fault;
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+	/* Pin the endpoints actually prepared, independent of probe/DFU state. */
+	unsigned int num_links;
+	struct {
+		struct device *ser_dev, *dser_dev;
+		const struct ser_interface *ser_ops;
+		const struct dser_interface *dser_ops;
+		u32 link;
+	} links[MAX_DS5_NUM];
+#endif
+};
+
+/* Mux branches share the physical controller clock and its DFU owner count. */
+static struct i2c_adapter *ds5_get_i2c_root_adapter(struct ds5 *state)
+{
+	struct i2c_adapter *root = state->client->adapter;
+	struct i2c_adapter *parent;
+
+	while ((parent = i2c_parent_is_i2c_adapter(root)))
+		root = parent;
+	return root;
+}
+
+/* Readers pin session state through admission and the regmap transfer.
+ * Writers drain transfers before changing timing or session ownership.
+ * I2C core serializes each bus; independent adapters may transfer in parallel.
+ */
+static struct ds5_dfu_status *ds5_find_root_dfu_status(struct ds5 *state)
+{
+	struct ds5_dfu_status *bus;
+	struct i2c_adapter *root = ds5_get_i2c_root_adapter(state);
+
+	list_for_each_entry(bus, &ds5_dfu_buses, list)
+		if (bus->root == root)
+			return bus;
+	return NULL;
+}
+
+/* Caller holds ds5_io_sem for read through the subsequent regmap transfer.
+ * The legacy 400 kHz DFU rate admits both families; only 980 kHz excludes D400. An
+ * updating D585 rejects normal controls on every sensor role; peers need
+ * not join DFU.
+ * Internal transfers may serve the DFU owner; normal controls may not.
+ * Both still require a prepared link at 980 kHz.
+ * Blocking means -EBUSY, not electrical SCL stretching.
+ */
+static int ds5_check_i2c_access(struct ds5 *state, bool internal)
+{
+	struct ds5_dfu_status *bus = ds5_find_root_dfu_status(state);
+
+	if (bus && bus->fault)
+		return -EIO;
+	if (bus && bus->fast_plus) {
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+		unsigned int i;
+
+		if (!internal && state->ds5_dev && state->ds5_dev->dfu_status)
+			return -EBUSY;
+		/* Admission follows the prepared link, not the changing DFU state. */
+		for (i = 0; i < bus->num_links; i++)
+			if (bus->links[i].ser_dev == state->ser_dev &&
+			    bus->links[i].dser_dev == state->dser_dev &&
+			    bus->links[i].link == state->gmsl_link)
+				return 0;
+#endif
+		return -EBUSY;
+	}
+	return 0;
+}
+
+#else
+/* Builds without runtime clock switching keep the original access path. */
+#define ds5_dfu_read_lock(sem) do { } while (0)
+#define ds5_dfu_read_unlock(sem) do { } while (0)
+#define ds5_dfu_write_lock(sem) do { } while (0)
+#define ds5_dfu_write_unlock(sem) do { } while (0)
+static int ds5_check_i2c_access(struct ds5 *state, bool internal) { return 0; }
+#endif
+
+/* Only qualified GPIO mux paths may run above 400 kHz. In particular do not
+ * overclock the PCA9546/PCA9548 select/deselect path on other board profiles.
+ */
+static bool d5xx_i2c_fast_plus_capable(struct ds5 *state)
+{
+#if defined(CONFIG_TEGRA_CAMERA_PLATFORM) && defined(CONFIG_VIDEO_D4XX_SERDES) && \
+	LINUX_VERSION_CODE < KERNEL_VERSION(6, 8, 0)
+	struct i2c_adapter *adap = state->client->adapter;
+	struct i2c_adapter *parent;
+	u16 pid = state->ds5_dev ? READ_ONCE(state->ds5_dev->d585_product_id) : 0;
+	bool identity = ds5_is_d58x(state) &&
+		(pid == D585_2C_PROTO_PID || pid == D585_3C_PROTO_PID);
+
+	/* Recovery has no GVD/device-type response. Require the supported D5xx
+	 * DT plus MAX96717; never infer a legacy camera from partial enumeration.
+	 */
+	if (state->dfu_dev.dfu_state_flag == DS5_DFU_RECOVERY)
+		identity = of_device_is_compatible(state->client->dev.of_node,
+						  "realsense,d5xx");
+	if (!identity || !state->ser_ops || !state->dser_ops ||
+	    !state->ser_ops->set_i2c_fast_plus_mode ||
+	    !state->dser_ops->set_i2c_fast_plus_mode)
+		return false;
+	while ((parent = i2c_parent_is_i2c_adapter(adap))) {
+		struct device_node *mux = of_get_parent(adap->dev.of_node);
+		bool gpio_mux = of_device_is_compatible(mux, "i2c-mux-gpio");
+
+		/* dev.parent is the parent adapter, not the mux device. */
+		of_node_put(mux);
+		if (!gpio_mux)
+			return false;
+		adap = parent;
+	}
+	return true;
+#else
+	return false;
+#endif
+}
+
+#if defined(CONFIG_TEGRA_CAMERA_PLATFORM) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 8, 0)
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+/* Pin each eligible endpoint before preparing it, including a failed attempt,
+ * so rollback and the final restore use exactly the same links. Caller holds
+ * serdes_lock__ and ds5_io_sem exclusively; the host is still at baseline.
+ */
+static int d5xx_prepare_root_links(struct ds5_dfu_status *bus)
+{
+	unsigned int i;
+
+	for (i = 0; i < MAX_DS5_NUM; i++) {
+		struct ds5 *peer = ds5_inited[i].ds5_primary;
+		unsigned int slot;
+		int ret;
+
+		if (!peer || !ds5_inited[i].serdes_setup_complete ||
+		    ds5_get_i2c_root_adapter(peer) != bus->root ||
+		    !d5xx_i2c_fast_plus_capable(peer))
+			continue;
+		slot = bus->num_links++;
+		bus->links[slot].ser_dev = get_device(peer->ser_dev);
+		bus->links[slot].dser_dev = get_device(peer->dser_dev);
+		bus->links[slot].ser_ops = peer->ser_ops;
+		bus->links[slot].dser_ops = peer->dser_ops;
+		bus->links[slot].link = peer->gmsl_link;
+		ret = peer->ser_ops->set_i2c_fast_plus_mode(peer->ser_dev, true);
+		if (!ret)
+			ret = peer->dser_ops->set_i2c_fast_plus_mode(peer->dser_dev,
+								 peer->gmsl_link, true);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+/* Restore both endpoints of every saved link, even after an earlier error.
+ * Endpoint helpers no-op if setup failed before changing their timing.
+ */
+static int d5xx_restore_root_links(struct ds5_dfu_status *bus)
+{
+	unsigned int i;
+	int ret = 0;
+
+	for (i = 0; i < bus->num_links; i++) {
+		int err, other;
+
+		err = bus->links[i].ser_ops->set_i2c_fast_plus_mode(bus->links[i].ser_dev, false);
+		other = bus->links[i].dser_ops->set_i2c_fast_plus_mode(
+			bus->links[i].dser_dev, bus->links[i].link, false);
+		if (!ret)
+			ret = err ? err : other;
+		put_device(bus->links[i].ser_dev);
+		put_device(bus->links[i].dser_dev);
+	}
+	bus->num_links = 0;
+	return ret;
+}
+
+#else
+static int d5xx_prepare_root_links(struct ds5_dfu_status *bus) { return 0; }
+static int d5xx_restore_root_links(struct ds5_dfu_status *bus) { return 0; }
+#endif
+
+static void ds5_free_dfu_status(struct ds5_dfu_status *bus)
+{
+	list_del(&bus->list);
+	put_device(&bus->root->dev);
+	kfree(bus);
+}
+
+/* Join this camera to the shared clock session. Caller holds state->lock.
+ * Preserve legacy 400 kHz entry at open; qualified
+ * D585 enters only on the first nonempty write, at 980 kHz.
+ * Drain complete normal operations and camera transfers before changing speed.
+ * Require an idle target for 980 kHz; legacy information opens keep working
+ * while streaming, as before. Leave other cameras' video paths alone.
+ * One root context owns the saved clock for concurrent same-rate participants;
+ * the first owner prepares all capable links; later owners only join the count.
+ */
+static int ds5_dfu_session_begin(struct ds5 *state)
+{
+	struct ds5_dfu_status *bus;
+	bool fast_plus;
+	int ret = 0, restore;
+
+	down_write(&ds5_maintenance_sem);
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+	mutex_lock(&serdes_lock__);
+#endif
+	down_write(&ds5_io_sem);
+	/* Single-pass block: every failure reaches the same unlock sequence. */
+	do {
+		if (state->ds5_dev->dfu_status)
+			break;
+		fast_plus = d5xx_i2c_fast_plus_capable(state);
+		/* The old 400 kHz path applies only behind a mux; keep direct adapters unchanged. */
+		if (!fast_plus && !i2c_parent_is_i2c_adapter(state->client->adapter))
+			break;
+		bus = ds5_find_root_dfu_status(state);
+		if (bus && (bus->fault || bus->fast_plus != fast_plus)) {
+			ret = bus->fault ? -EIO : -EBUSY;
+			break;
+		}
+		if (bus && fast_plus) {
+			/* A joining DFU owner must use a link prepared by the first owner. */
+			ret = ds5_check_i2c_access(state, true);
+			if (ret)
+				break;
+		}
+		/* Normal stream transitions have drained; the DFU target must be idle. */
+		if (fast_plus && state->ds5_dev &&
+		    (state->ds5_dev->depth_streaming || state->ds5_dev->rgb_streaming ||
+		     state->ds5_dev->ir_streaming || state->ds5_dev->imu_streaming)) {
+			ret = -EBUSY;
+			break;
+		}
+		if (!bus) {
+			bus = kzalloc(sizeof(*bus), GFP_KERNEL);
+			if (!bus) {
+				ret = -ENOMEM;
+				break;
+			}
+			bus->root = ds5_get_i2c_root_adapter(state);
+			get_device(&bus->root->dev);
+			bus->normal_rate = i2c_get_adapter_bus_clk_rate(bus->root);
+			if (fast_plus && (bus->normal_rate <= 0 ||
+				     bus->normal_rate > DFU_I2C_FAST_MODE)) {
+				put_device(&bus->root->dev);
+				kfree(bus);
+				ret = -EINVAL;
+				break;
+			}
+			bus->fast_plus = fast_plus;
+			list_add(&bus->list, &ds5_dfu_buses);
+		}
+		if (!bus->users) {
+			/* Only 980 kHz needs matched SerDes timing; retain legacy 400 kHz DFU. */
+			if (fast_plus) {
+				ret = d5xx_prepare_root_links(bus);
+				/* Refuse to raise the host unless the target link was prepared. */
+				if (!ret)
+					ret = ds5_check_i2c_access(state, true);
+			}
+			if (!ret)
+				ret = i2c_set_adapter_bus_clk_rate(bus->root,
+						fast_plus ? D585_DFU_I2C_RATE : DFU_I2C_BUS_CLK_RATE);
+			if (ret) {
+				bus->fault = !!i2c_set_adapter_bus_clk_rate(bus->root,
+									bus->normal_rate);
+				restore = fast_plus ? d5xx_restore_root_links(bus) : 0;
+				if (restore)
+					dev_warn(&state->client->dev,
+						 "DFU link timing rollback failed: %d\n", restore);
+				if (!bus->users && !bus->fault)
+					ds5_free_dfu_status(bus);
+				break;
+			}
+		}
+		bus->users++;
+		state->ds5_dev->dfu_status = bus;
+		if (fast_plus)
+			dev_info(&state->client->dev, "DFU I2C begin: root=%d rate=%d users=%u\n",
+				 bus->root->nr, D585_DFU_I2C_RATE, bus->users);
+	} while (0);
+	up_write(&ds5_io_sem);
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+	mutex_unlock(&serdes_lock__);
+#endif
+	up_write(&ds5_maintenance_sem);
+	return ret;
+}
+
+/* Caller holds state->lock. Idempotently release this camera's session after
+ * manifestation, an error, close or teardown. Keep every capable link at Fm+
+ * while another owner remains; the last owner restores all links and the host.
+ * Only a failed host-clock restore blocks the shared bus. Link restore errors
+ * are logged separately; once the host clock is restored they do not fault peers.
+ * This releases clock ownership; it does not reset a camera or SerDes link.
+ */
+static int ds5_dfu_session_end(struct ds5 *state)
+{
+	struct ds5_dfu_status *bus;
+	int ret = 0, other;
+
+	/* remove() also calls this for RGB/IR/IMU: they must not release
+	 * the depth instance's shared clock ownership.
+	 */
+	if (!state->is_depth || !state->ds5_dev)
+		return 0;
+
+	down_write(&ds5_maintenance_sem);
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+	mutex_lock(&serdes_lock__);
+#endif
+	down_write(&ds5_io_sem);
+	bus = state->ds5_dev->dfu_status;
+	if (bus) {
+		if (bus->users == 1) {
+			ret = i2c_set_adapter_bus_clk_rate(bus->root, bus->normal_rate);
+			other = bus->fast_plus ? d5xx_restore_root_links(bus) : 0;
+			if (other)
+				dev_warn(&state->client->dev,
+					 "DFU link timing restore failed: %d\n", other);
+		}
+		bus->fault |= !!ret;
+		bus->users--;
+		state->ds5_dev->dfu_status = NULL;
+		if (bus->fast_plus)
+			dev_info(&state->client->dev, "DFU I2C end: root=%d users=%u restore=%d\n",
+				 bus->root->nr, bus->users, ret);
+		/* Fail closed after a host-clock restore failure. Retain only the adapter reference,
+		 * never a camera pointer; module reload/reboot recovers the faulted bus.
+		 */
+		if (!bus->users && !bus->fault)
+			ds5_free_dfu_status(bus);
+	}
+	up_write(&ds5_io_sem);
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+	mutex_unlock(&serdes_lock__);
+#endif
+	up_write(&ds5_maintenance_sem);
+	return ret;
+}
+/* RSDSO-21053: DS5 FW before the RSDSO-21558 i2c-slave irq drain (5.17.5.4) wedges at
+ * 400 kHz, so the first such camera drops the shared bus to 100 kHz until a reload.
+ * The check cannot see the build field, hence 5.17.6. */
+#define DS5_FAST_I2C_FW_MIN	DS5_FW_VER(5, 17, 6)
+#define DS5_SLOW_I2C_RATE	100000
+
+static DEFINE_MUTEX(ds5_fast_i2c_lock);
+/* One camera i2c root is assumed: every overlay puts all cameras behind one controller. */
+static int ds5_fast_i2c_dt_rate;
+/* The root adapter, held once the slowdown is set: live, or at an open DFU session's
+ * close. Module exit restores the DT rate. */
+static struct i2c_adapter *ds5_fast_i2c_root;
+
+/* D58x runs the HKR stack, which never carried the defect, so its DS5 version is
+ * not comparable; a camera in the bootloader reports none and votes against. */
+static bool ds5_fast_i2c_ok(struct ds5 *state)
+{
+	if (state->dfu_dev.dfu_state_flag == DS5_DFU_RECOVERY)
+		return false;
+	return ds5_is_d58x(state) || ds5_fw_at_least(state, DS5_FAST_I2C_FW_MIN);
+}
+
+/* Called when this camera's firmware version becomes known: at the end of probe,
+ * and again after a HW reset, which a DFU may have moved below the floor. */
+static void ds5_fast_i2c_check(struct ds5 *state)
+{
+	struct ds5_dfu_status *bus;
+	struct i2c_adapter *root;
+	int ret = 0;
+
+	if (!state->is_depth)
+		return;
+	mutex_lock(&ds5_fast_i2c_lock);
+	root = ds5_get_i2c_root_adapter(state);
+	if (!ds5_fast_i2c_dt_rate)
+		ds5_fast_i2c_dt_rate = i2c_get_adapter_bus_clk_rate(root);
+	if (!ds5_fast_i2c_root && !ds5_fast_i2c_ok(state)) {
+		/* An open DFU session restores its saved rate on close: lower that one. */
+		ds5_dfu_write_lock(&ds5_io_sem);
+		bus = ds5_find_root_dfu_status(state);
+		if (bus)
+			bus->normal_rate = DS5_SLOW_I2C_RATE;
+		else
+			ret = i2c_set_adapter_bus_clk_rate(root, DS5_SLOW_I2C_RATE);
+		ds5_dfu_write_unlock(&ds5_io_sem);
+		if (ret) {
+			dev_warn(&state->client->dev, "camera i2c slowdown failed\n");
+		} else {
+			get_device(&root->dev);
+			ds5_fast_i2c_root = root;
+			dev_info(&state->client->dev,
+				 "camera i2c %s %d Hz: fw %u.%u.%u is below the floor\n",
+				 bus ? "drops at the DFU session's close to" : "dropped to",
+				 DS5_SLOW_I2C_RATE, state->fw_version >> 8,
+				 state->fw_version & 0xff, state->fw_build >> 8);
+		}
+	}
+	mutex_unlock(&ds5_fast_i2c_lock);
+}
+
+/* Called from module exit, once every instance is gone, so a reload re-evaluates
+ * the bus after a camera has been given firmware that can take it. */
+static void ds5_fast_i2c_teardown(void)
+{
+	if (!ds5_fast_i2c_root)
+		return;
+	if (ds5_fast_i2c_dt_rate > 0)
+		i2c_set_adapter_bus_clk_rate(ds5_fast_i2c_root, ds5_fast_i2c_dt_rate);
+	put_device(&ds5_fast_i2c_root->dev);
+	ds5_fast_i2c_root = NULL;
+}
+#else
+static int ds5_dfu_session_begin(struct ds5 *state) { return 0; }
+static int ds5_dfu_session_end(struct ds5 *state) { return 0; }
+static void ds5_fast_i2c_check(struct ds5 *state) { }
+#endif
+
 static int ds5_write(struct ds5 *state, u16 reg, u16 val)
 {
 	int ret;
@@ -700,11 +1182,18 @@ static int ds5_write(struct ds5 *state, u16 reg, u16 val)
 			__func__, reg, value[1], value[0]);
 
 	for (retry = 0; retry < DS5_I2C_RETRY_COUNT; retry++) {
+		ds5_dfu_read_lock(&ds5_io_sem);
+		ret = ds5_check_i2c_access(state, true);
+		if (ret) {
+			ds5_dfu_read_unlock(&ds5_io_sem);
+			return ret;
+		}
 		ret = regmap_raw_write(state->regmap, reg, value, sizeof(value));
+		ds5_dfu_read_unlock(&ds5_io_sem);
 		if (ret == 0)
 			break;
 		if (retry < DS5_I2C_RETRY_COUNT - 1) {
-			dev_warn(&state->client->dev,
+			dev_warn_ratelimited(&state->client->dev,
 				"%s(): i2c write retry %d, 0x%04x = 0x%x, err %d\n",
 				__func__, retry + 1, reg, val, ret);
 			usleep_range(DS5_I2C_RETRY_DELAY_US,
@@ -712,7 +1201,7 @@ static int ds5_write(struct ds5 *state, u16 reg, u16 val)
 		}
 	}
 	if (ret < 0)
-		dev_err(&state->client->dev,
+		dev_err_ratelimited(&state->client->dev,
 			"%s(): i2c write failed after %d retries, 0x%04x = 0x%x, err %d\n",
 			__func__, DS5_I2C_RETRY_COUNT, reg, val, ret);
 	else if (state->dfu_dev.dfu_state_flag == DS5_DFU_IDLE)
@@ -729,11 +1218,18 @@ static int ds5_raw_write(struct ds5 *state, u16 reg,
 	int retry;
 
 	for (retry = 0; retry < DS5_I2C_RETRY_COUNT; retry++) {
+		ds5_dfu_read_lock(&ds5_io_sem);
+		ret = ds5_check_i2c_access(state, true);
+		if (ret) {
+			ds5_dfu_read_unlock(&ds5_io_sem);
+			return ret;
+		}
 		ret = regmap_raw_write(state->regmap, reg, val, val_len);
+		ds5_dfu_read_unlock(&ds5_io_sem);
 		if (ret == 0)
 			break;
 		if (retry < DS5_I2C_RETRY_COUNT - 1) {
-			dev_warn(&state->client->dev,
+			dev_warn_ratelimited(&state->client->dev,
 				"%s(): i2c raw write retry %d, 0x%04x size(%d), err %d\n",
 				__func__, retry + 1, reg, (int)val_len, ret);
 			usleep_range(DS5_I2C_RETRY_DELAY_US,
@@ -741,7 +1237,7 @@ static int ds5_raw_write(struct ds5 *state, u16 reg,
 		}
 	}
 	if (ret < 0)
-		dev_err(&state->client->dev,
+		dev_err_ratelimited(&state->client->dev,
 			"%s(): i2c raw write failed after %d retries, 0x%04x size(%d), err %d\n",
 			__func__, DS5_I2C_RETRY_COUNT, reg, (int)val_len, ret);
 	else if (state->dfu_dev.dfu_state_flag == DS5_DFU_IDLE)
@@ -758,11 +1254,18 @@ static int ds5_read(struct ds5 *state, u16 reg, u16 *val)
 	int retry;
 
 	for (retry = 0; retry < DS5_I2C_RETRY_COUNT; retry++) {
+		ds5_dfu_read_lock(&ds5_io_sem);
+		ret = ds5_check_i2c_access(state, true);
+		if (ret) {
+			ds5_dfu_read_unlock(&ds5_io_sem);
+			return ret;
+		}
 		ret = regmap_raw_read(state->regmap, reg, val, 2);
+		ds5_dfu_read_unlock(&ds5_io_sem);
 		if (ret == 0)
 			break;
 		if (retry < DS5_I2C_RETRY_COUNT - 1) {
-			dev_warn(&state->client->dev,
+			dev_warn_ratelimited(&state->client->dev,
 				"%s(): i2c read retry %d, 0x%04x, err %d\n",
 				__func__, retry + 1, reg, ret);
 			usleep_range(DS5_I2C_RETRY_DELAY_US,
@@ -770,7 +1273,7 @@ static int ds5_read(struct ds5 *state, u16 reg, u16 *val)
 		}
 	}
 	if (ret < 0)
-		dev_err(&state->client->dev,
+		dev_err_ratelimited(&state->client->dev,
 			"%s(): i2c read failed after %d retries, 0x%04x, err %d\n",
 			__func__, DS5_I2C_RETRY_COUNT, reg, ret);
 	else if (state->dfu_dev.dfu_state_flag == DS5_DFU_IDLE)
@@ -782,7 +1285,14 @@ static int ds5_read(struct ds5 *state, u16 reg, u16 *val)
 
 static int ds5_read_poll(struct ds5 *state, u16 reg, u16 *val)
 {
-	return regmap_raw_read(state->regmap, reg, val, 2);
+	int ret;
+
+	ds5_dfu_read_lock(&ds5_io_sem);
+	ret = ds5_check_i2c_access(state, true);
+	if (!ret)
+		ret = regmap_raw_read(state->regmap, reg, val, 2);
+	ds5_dfu_read_unlock(&ds5_io_sem);
+	return ret;
 }
 
 int ds5_raw_read(struct ds5 *state, u16 reg, void *val, size_t val_len)
@@ -791,11 +1301,18 @@ int ds5_raw_read(struct ds5 *state, u16 reg, void *val, size_t val_len)
 	int retry;
 
 	for (retry = 0; retry < DS5_I2C_RETRY_COUNT; retry++) {
+		ds5_dfu_read_lock(&ds5_io_sem);
+		ret = ds5_check_i2c_access(state, true);
+		if (ret) {
+			ds5_dfu_read_unlock(&ds5_io_sem);
+			return ret;
+		}
 		ret = regmap_raw_read(state->regmap, reg, val, val_len);
+		ds5_dfu_read_unlock(&ds5_io_sem);
 		if (ret == 0)
 			break;
 		if (retry < DS5_I2C_RETRY_COUNT - 1) {
-			dev_warn(&state->client->dev,
+			dev_warn_ratelimited(&state->client->dev,
 				"%s(): i2c raw read retry %d, 0x%04x size(%d), err %d\n",
 				__func__, retry + 1, reg, (int)val_len, ret);
 			usleep_range(DS5_I2C_RETRY_DELAY_US,
@@ -803,7 +1320,7 @@ int ds5_raw_read(struct ds5 *state, u16 reg, void *val, size_t val_len)
 		}
 	}
 	if (ret < 0)
-		dev_err(&state->client->dev,
+		dev_err_ratelimited(&state->client->dev,
 			"%s(): i2c raw read failed after %d retries, 0x%04x size(%d), err %d\n",
 			__func__, DS5_I2C_RETRY_COUNT, reg, (int)val_len, ret);
 
@@ -1311,7 +1828,7 @@ static const struct ds5_format ds5_y_formats_ds5u[] = {
 	}, {
 		.data_type = DS5_FW_DT_R8L8,		/* Y8I */
 		.override_data_type = GMSL_CSI_DT_YUV422_8,
-		.mbus_code = MEDIA_BUS_FMT_VYUY8_1X16,
+		.mbus_code = MEDIA_BUS_FMT_RS_Y8I_1X16,
 		.n_resolutions = ARRAY_SIZE(y8_sizes),
 		.resolutions = y8_sizes,
 	}, {
@@ -1332,7 +1849,7 @@ static const struct ds5_format ds5_y_formats_40x[] = {
 	}, {
 		.data_type = DS5_FW_DT_R8L8,		/* Y8I */
 		.override_data_type = GMSL_CSI_DT_YUV422_8,
-		.mbus_code = MEDIA_BUS_FMT_VYUY8_1X16,
+		.mbus_code = MEDIA_BUS_FMT_RS_Y8I_1X16,
 		.n_resolutions = ARRAY_SIZE(d40x_y8_sizes),
 		.resolutions = d40x_y8_sizes,
 	}, {
@@ -1359,7 +1876,7 @@ static const struct ds5_format ds5_y_formats_41x[] = {
 	}, {
 		.data_type = DS5_FW_DT_R8L8,		/* Y8I */
 		.override_data_type = GMSL_CSI_DT_YUV422_8,
-		.mbus_code = MEDIA_BUS_FMT_VYUY8_1X16,
+		.mbus_code = MEDIA_BUS_FMT_RS_Y8I_1X16,
 		.n_resolutions = ARRAY_SIZE(y8_41x_sizes),
 		.resolutions = y8_41x_sizes,
 	}, {
@@ -1380,7 +1897,7 @@ static const struct ds5_format ds5_y_formats_45x[] = {
 	}, {
 		.data_type = DS5_FW_DT_R8L8,		/* Y8I */
 		.override_data_type = GMSL_CSI_DT_YUV422_8,
-		.mbus_code = MEDIA_BUS_FMT_VYUY8_1X16,
+		.mbus_code = MEDIA_BUS_FMT_RS_Y8I_1X16,
 		.n_resolutions = ARRAY_SIZE(y8_sizes),
 		.resolutions = y8_sizes,
 	}, {
@@ -1393,7 +1910,7 @@ static const struct ds5_format ds5_y_formats_45x[] = {
 
 static const struct ds5_format ds5_41x_rgb_format = {
 	.data_type = GMSL_CSI_DT_YUV422_8,	/* UYVY */
-	.mbus_code = MEDIA_BUS_FMT_YUYV8_1X16,
+	.mbus_code = MEDIA_BUS_FMT_RS_YUYV8_1X16,
 	.n_resolutions = ARRAY_SIZE(ds5_41x_rgb_sizes),
 	.resolutions = ds5_41x_rgb_sizes,
 };
@@ -1401,7 +1918,7 @@ static const struct ds5_format ds5_41x_rgb_format = {
 static const struct ds5_format ds5_40x_rgb_formats[] = {
 	{
 		.data_type = GMSL_CSI_DT_YUV422_8,	/* UYVY */
-		.mbus_code = MEDIA_BUS_FMT_YUYV8_1X16,
+		.mbus_code = MEDIA_BUS_FMT_RS_YUYV8_1X16,
 		.n_resolutions = ARRAY_SIZE(d40x_rgb_sizes),
 		.resolutions = d40x_rgb_sizes,
 	}, {
@@ -1415,7 +1932,7 @@ static const struct ds5_format ds5_40x_rgb_formats[] = {
 
 static const struct ds5_format ds5_rlt_rgb_format = {
 	.data_type = GMSL_CSI_DT_YUV422_8,	/* UYVY */
-	.mbus_code = MEDIA_BUS_FMT_YUYV8_1X16,
+	.mbus_code = MEDIA_BUS_FMT_RS_YUYV8_1X16,
 	.n_resolutions = ARRAY_SIZE(ds5_rlt_rgb_sizes),
 	.resolutions = ds5_rlt_rgb_sizes,
 };
@@ -1423,7 +1940,7 @@ static const struct ds5_format ds5_rlt_rgb_format = {
 
 static const struct ds5_format ds5_onsemi_rgb_format = {
 	.data_type = GMSL_CSI_DT_YUV422_8,	/* UYVY */
-	.mbus_code = MEDIA_BUS_FMT_YUYV8_1X16,
+	.mbus_code = MEDIA_BUS_FMT_RS_YUYV8_1X16,
 	.n_resolutions = ARRAY_SIZE(ds5_onsemi_rgb_sizes),
 	.resolutions = ds5_onsemi_rgb_sizes,
 };
@@ -1490,7 +2007,7 @@ static const struct ds5_format ds5_y_formats_d58x[] = {
 	}, {
 		.data_type = DS5_FW_DT_R8L8,		/* Y8I */
 		.override_data_type = GMSL_CSI_DT_YUV422_8,
-		.mbus_code = MEDIA_BUS_FMT_VYUY8_1X16,
+		.mbus_code = MEDIA_BUS_FMT_RS_Y8I_1X16,
 		.n_resolutions = ARRAY_SIZE(d58x_y8_sizes),
 		.resolutions = d58x_y8_sizes,
 	}, {
@@ -1505,7 +2022,7 @@ static const struct ds5_format ds5_rgb_formats_d58x[] = {
 	{
 		/* First format: default */
 		.data_type = GMSL_CSI_DT_YUV422_8,	/* UYVY */
-		.mbus_code = MEDIA_BUS_FMT_YUYV8_1X16,
+		.mbus_code = MEDIA_BUS_FMT_RS_YUYV8_1X16,
 		.n_resolutions = ARRAY_SIZE(d58x_rgb_sizes),
 		.resolutions = d58x_rgb_sizes,
 	}, {
@@ -2068,7 +2585,7 @@ static int ds5_sensor_set_fmt(struct v4l2_subdev *sd,
  *
  * The ser_pipe_id mapping depends both on the serializer and deserializer identity:
  *   - MAX96717 serializer:       ser_pipe_id = 2 (fixed)
- *   - MAX9295 + MAX96712 dser:   ser_pipe_id = ser_vc_id
+ *   - MAX9295 + MAX96712/MAX96724 dser: ser_pipe_id = ser_vc_id
  *   - MAX9295 + MAX9296 dser:    ser_pipe_id = dser_pipe_id
  */
 static int serdes_get_ser_pipe_id(struct ds5 *state, int dser_pipe_id,
@@ -2078,22 +2595,26 @@ static int serdes_get_ser_pipe_id(struct ds5 *state, int dser_pipe_id,
 		return MAX96717_PIPE_ID;
 
 	/* MAX9295 serializer: mapping depends on the deserializer */
-	if (state->dser_ops == &max96712_interface)
+	if (state->dser_ops == &max96712_interface ||
+	    state->dser_ops == &max96724_interface)
 		return ser_vc_id;
 
 	/* MAX9295 + MAX9296 deserializer */
 	return dser_pipe_id;
 }
 
+/* Takes serdes_lock__ itself: the serializer write may wait out a sibling's link
+ * one-shot, and must not hold back the siblings' deserializer setup meanwhile. */
 static int ds5_setup_pipeline(struct ds5 *state, u8 data_type1, u8 data_type2,
 			      int pipe_id, u32 vc_id, int ser_vc_id,
-			      bool *ser_pipe_armed)
+			      bool *ser_pipe_setup_attempted)
 {
 	int ret = 0;
 	/* ser_pipe_id depends on both the serializer and the deserializer
 	 * (see serdes_get_ser_pipe_id()). */
 	int ser_pipe_id = serdes_get_ser_pipe_id(state, pipe_id, ser_vc_id);
 
+	mutex_lock(&serdes_lock__);
 	ret |= state->dser_ops->bind_ser_to_dser_pipe(state->dser_dev, pipe_id, ser_pipe_id,
 				state->gmsl_link);
 	dev_dbg(&state->client->dev,
@@ -2102,11 +2623,15 @@ static int ds5_setup_pipeline(struct ds5 *state, u8 data_type1, u8 data_type2,
 			ser_vc_id, vc_id);
 	/* A failed set_pipe may still arm the VC. Keep this attempt across
 	 * retries so a later allocation error cannot skip its cleanup. */
-	*ser_pipe_armed = true;
-	ret |= state->ser_ops->set_pipe(state->ser_dev, ser_pipe_id,
-				data_type1, data_type2, ser_vc_id);
+	*ser_pipe_setup_attempted = true;
 	ret |= state->dser_ops->set_pipe(state->dser_dev, pipe_id,
 				data_type1, data_type2, state->gmsl_link, ser_vc_id);
+	mutex_unlock(&serdes_lock__);
+	/* The serializer is reached over the link, which a one-shot drops (RSDSO-21053). */
+	ds5_dfu_read_lock(&ds5_io_sem);
+	ret |= state->ser_ops->set_pipe(state->ser_dev, ser_pipe_id,
+				data_type1, data_type2, ser_vc_id);
+	ds5_dfu_read_unlock(&ds5_io_sem);
 	if (ret)
 		dev_warn(&state->client->dev,
 			 "failed to set pipe %d, data_type1: 0x%x, data_type2: 0x%x, vc_id: %u\n",
@@ -2146,7 +2671,39 @@ static u8 ds5_wire_data_type(const struct ds5_format *format)
 		format->data_type;
 }
 
-static int ds5_configure(struct ds5 *state, bool *ser_pipe_armed)
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+static int ds5_release_pipe_for_reconfigure(struct ds5 *state,
+					    struct ds5_sensor *sensor)
+{
+	int ret;
+
+	if (sensor->pipe_id < 0)
+		return 0;
+	mutex_lock(&serdes_lock__);
+	ret = state->dser_ops->release_pipe(state->dser_dev, sensor->pipe_id);
+	mutex_unlock(&serdes_lock__);
+	if (ret < 0)
+		dev_warn(&state->client->dev, "release pipe %d before reconfigure failed: %d\n",
+			 sensor->pipe_id, ret);
+	return ret;
+}
+
+/* One-shot reset of this camera's GMSL link; false if the deserializer has no
+ * such op. A reset drops the link (~43 ms), so camera transfers wait it out
+ * (RSDSO-21053).
+ */
+static bool ds5_reset_oneshot_link(struct ds5 *state)
+{
+	if (!state->dser_ops->reset_oneshot_link)
+		return false;
+	ds5_dfu_write_lock(&ds5_io_sem);
+	state->dser_ops->reset_oneshot_link(state->dser_dev, state->gmsl_link);
+	ds5_dfu_write_unlock(&ds5_io_sem);
+	return true;
+}
+#endif
+
+static int ds5_configure(struct ds5 *state, bool *ser_pipe_setup_attempted)
 {
 	struct ds5_sensor *sensor;
 	u16 md_fmt, vc_id;
@@ -2226,18 +2783,12 @@ static int ds5_configure(struct ds5 *state, bool *ser_pipe_armed)
 			sensor->pipe_vc_id != vc_id) {
 		/* Release old pipe only if it changed and was valid */
 		if (sensor->pipe_id >= 0) {
-			mutex_lock(&serdes_lock__);
-			ret = state->dser_ops->release_pipe(state->dser_dev, sensor->pipe_id);
-			mutex_unlock(&serdes_lock__);
-			dev_warn(&state->client->dev, "release pipe %d (%d)\n", sensor->pipe_id, ret);
+			ret = ds5_release_pipe_for_reconfigure(state, sensor);
+			if (ret < 0)
+				return ret;
 		}
-		/*
-		* Serialize SERDES pipe allocation and configuration
-		* across all d4xx instances sharing the same GMSL link.
-		* Without this, concurrent pipe setups race on the shared
-		* Serializer/Deserializer hardware, causing I2C NACKs (-121) that
-		* take down the entire bus.
-		*/
+		/* Serialize pipe allocation across the d4xx instances sharing the
+		 * deserializer; ds5_setup_pipeline() serializes the configuration. */
 		mutex_lock(&serdes_lock__);
 		/*
 		 * A MAX96717 serializer funnels all of a camera's streams through
@@ -2263,14 +2814,16 @@ static int ds5_configure(struct ds5 *state, bool *ser_pipe_armed)
 			return -ENOSR;
 		}
 		sensor->pipe_id = pipe_id;
-		mutex_lock(&serdes_lock__);
 		ret = ds5_setup_pipeline(state, data_type1, data_type2,
 					 sensor->pipe_id, vc_id, ser_vc_id,
-					 ser_pipe_armed);
+					 ser_pipe_setup_attempted);
 		// reset data path when switching to Y12I
-		if (is_calib)
-			state->dser_ops->reset_oneshot(state->dser_dev);
-		mutex_unlock(&serdes_lock__);
+		if (is_calib) {
+			mutex_lock(&serdes_lock__);
+			if (!ds5_reset_oneshot_link(state))
+				state->dser_ops->reset_oneshot(state->dser_dev);
+			mutex_unlock(&serdes_lock__);
+		}
 		if (ret < 0)
 			return ret;
 		dev_dbg(&state->client->dev,
@@ -2407,6 +2960,40 @@ static int ds5_sensor_s_stream(struct v4l2_subdev *sd, int on)
 	sensor->streaming = on;
 
 	return 0;
+}
+
+static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on);
+static int ds5_release_dser_pipe(struct ds5 *state, struct ds5_sensor *sensor,
+				 bool reset_oneshot);
+
+static int ds5_mux_s_stream_guarded(struct v4l2_subdev *sd, int on)
+{
+	struct ds5 *state = container_of(sd, struct ds5, mux.sd.subdev);
+	int ret;
+
+	ds5_dfu_read_lock(&ds5_maintenance_sem);
+	ds5_dfu_read_lock(&ds5_io_sem);
+	ret = ds5_check_i2c_access(state, false);
+	ds5_dfu_read_unlock(&ds5_io_sem);
+	if (!ret) {
+		ret = ds5_mux_s_stream(sd, on);
+	} else if (!on) {
+		struct ds5_sensor *sensor = state->mux.last_set;
+
+		/* mux_init/SerDes setup initialize sensor and ops before registration. */
+		/* VI tears down capture even when s_stream(0) returns an error.
+		 * Release its host pipe and defer serializer stop until FW is idle.
+		 * Retain the camera streaming flag so the link is not flushed.
+		 */
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+		if (sensor->pipe_id >= 0) {
+			(void)ds5_release_dser_pipe(state, sensor, false);
+		}
+#endif
+		sensor->streaming = false;
+	}
+	ds5_dfu_read_unlock(&ds5_maintenance_sem);
+	return ret;
 }
 
 static const struct v4l2_subdev_video_ops ds5_sensor_video_ops = {
@@ -3373,6 +3960,12 @@ static int ds5_set_calibration_data(struct ds5 *state,
  */
 #define DS5_D585_DFU_SERDES_SETTLE_MS	1500
 
+/* The PWDNB cycle can also land after the first recovery (reset while
+ * streaming), so the readiness poll re-recovers, spaced and capped: each
+ * recover_link() switches off the other links of the deserializer. */
+#define DS5_D585_SERDES_RETRY_MS	300
+#define DS5_D585_SERDES_MAX_RETRIES	3
+
 /* Minimum interval between consecutive HW resets (ms).
  * Rapid back-to-back resets degrade the GMSL link.
  */
@@ -3451,6 +4044,18 @@ static int ds5_set_ser_esync_tunneling(struct ds5 *state, bool enable)
 		"%s(): serializer ESYNC %s requested\n",
 		__func__, enable ? "enable" : "disable");
 
+	if (state->ser_ops->set_sync_mfps) {
+		u16 pid = state->ds5_dev ?
+			  READ_ONCE(state->ds5_dev->d585_product_id) : 0;
+		bool proto = pid == D585_2C_PROTO_PID || pid == D585_3C_PROTO_PID;
+
+		ret = state->ser_ops->set_sync_mfps(state->ser_dev,
+				proto ? D585_PROTO_SYNC_MFP : D585_SYNC_MFP_A,
+				proto ? SER_SYNC_MFP_NONE : D585_SYNC_MFP_B);
+		if (ret)
+			return ret;
+	}
+
 	if (enable)
 		ret = state->ser_ops->enable_gpio_tunneling(state->ser_dev);
 	else
@@ -3471,8 +4076,10 @@ static int ds5_set_ser_esync_tunneling(struct ds5 *state, bool enable)
 			fps = state->mux.last_set->config.framerate;
 		}
 		ret = enable ?
-			state->dser_ops->setup_fsync(state->dser_dev, fps) :
-			state->dser_ops->disable_fsync(state->dser_dev);
+			state->dser_ops->setup_fsync(state->dser_dev,
+						     state->gmsl_link, fps) :
+			state->dser_ops->disable_fsync(state->dser_dev,
+						       state->gmsl_link);
 	}
 
 	if (ret)
@@ -3492,6 +4099,55 @@ static int ds5_set_ser_esync_tunneling(struct ds5 *state, bool enable)
 
 static int ds5_sync_mode_serdes(struct ds5 *state, struct v4l2_ctrl *ctrl,
 				s32 mode);
+
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+/* Restore a D585 prototype's serializer alias and control tunnel.
+ * Caller holds serdes_lock__. */
+static int __ds5_d585_serdes_recover(struct ds5 *primary)
+{
+	int ret;
+
+	ret = primary->ser_ops->reset_control(primary->ser_dev);
+	if (!ret)
+		ret = primary->dser_ops->recover_link(primary->dser_dev,
+						      primary->ser_dev,
+						      primary->gmsl_link);
+	if (!ret)
+		ret = primary->ser_ops->setup_control(primary->ser_dev);
+	if (!ret)
+		ret = primary->ser_ops->init_settings(primary->ser_dev);
+	return ret;
+}
+
+static int ds5_d585_serdes_recover(struct ds5 *primary)
+{
+	int ret;
+
+	mutex_lock(&serdes_lock__);
+	ret = __ds5_d585_serdes_recover(primary);
+	mutex_unlock(&serdes_lock__);
+	return ret;
+}
+
+/* 1 if the translation is intact, else the recovery result. Under one lock,
+ * so a sibling's recover_link() link isolation cannot fake a lost check.
+ * @force skips the check: an intact translation does not undo a failed
+ * init_settings(). */
+static int ds5_d585_serdes_retry(struct ds5 *primary, bool force)
+{
+	const struct ser_interface *ops = primary->ser_ops;
+	int ret;
+
+	mutex_lock(&serdes_lock__);
+	if (!force && ops->check_control &&
+	    !ops->check_control(primary->ser_dev))
+		ret = 1;
+	else
+		ret = __ds5_d585_serdes_recover(primary);
+	mutex_unlock(&serdes_lock__);
+	return ret;
+}
+#endif
 
 /*
  * ds5_hw_reset_with_recovery - Perform hardware reset with readiness polling
@@ -3526,6 +4182,12 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 		READ_ONCE(state->dfu_dev.manifest_complete);
 	unsigned long ds5_last_reset_jiffies = READ_ONCE(state->ds5_dev->last_reset_jiffies);
 	unsigned long ts, timeout;
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+	struct ds5 *serdes_primary = NULL;
+	unsigned long serdes_ts = 0;
+	int serdes_ret = 0;
+	int serdes_retries = 0;
+#endif
 
 	dev_info(&state->client->dev, "%s(): Initiating HW reset with recovery\n",
 		__func__);
@@ -3563,17 +4225,7 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 		if (!primary || !primary->dser_ops->recover_link)
 			return -ENODEV;
 
-		mutex_lock(&serdes_lock__);
-		ret = primary->ser_ops->reset_control(primary->ser_dev);
-		if (!ret)
-			ret = primary->dser_ops->recover_link(primary->dser_dev,
-						      primary->ser_dev,
-						      primary->gmsl_link);
-		if (!ret)
-			ret = primary->ser_ops->setup_control(primary->ser_dev);
-		if (!ret)
-			ret = primary->ser_ops->init_settings(primary->ser_dev);
-		mutex_unlock(&serdes_lock__);
+		ret = ds5_d585_serdes_recover(primary);
 		if (ret) {
 			dev_err(&state->client->dev,
 				"%s(): pre-HW-reset D585 SerDes recovery failed (%d)\n",
@@ -3683,23 +4335,13 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 			msleep(DS5_D585_DFU_SERDES_SETTLE_MS);
 		}
 
-		mutex_lock(&serdes_lock__);
-		ret = primary->ser_ops->reset_control(primary->ser_dev);
-		if (!ret)
-			ret = primary->dser_ops->recover_link(primary->dser_dev,
-						      primary->ser_dev,
-						      primary->gmsl_link);
-		if (!ret)
-			ret = primary->ser_ops->setup_control(primary->ser_dev);
-		if (!ret)
-			ret = primary->ser_ops->init_settings(primary->ser_dev);
-		mutex_unlock(&serdes_lock__);
-		if (ret) {
-			dev_err(&state->client->dev,
-				"%s(): D585 prototype SerDes recovery failed (%d)\n",
-				__func__, ret);
-			return ret;
-		}
+		serdes_primary = primary;
+		serdes_ret = ds5_d585_serdes_recover(primary);
+		serdes_ts = jiffies;
+		if (serdes_ret)
+			dev_warn(&state->client->dev,
+				 "%s(): D585 prototype SerDes recovery failed (%d), retrying until ready\n",
+				 __func__, serdes_ret);
 	}
 #endif
 
@@ -3707,6 +4349,12 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 	for (retry = 0, timeout = ts + msecs_to_jiffies(DS5_HW_RESET_TIMEOUT_MS);
 			; retry++, msleep_range(DS5_HW_RESET_POLL_INTERVAL_MS)) {
 		if (!time_before(jiffies, timeout)) {
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+			if (serdes_primary && serdes_ret)
+				dev_err(&state->client->dev,
+					"%s(): D585 prototype SerDes recovery failed (%d)\n",
+					__func__, serdes_ret);
+#endif
 			dev_err(&state->client->dev,
 				"%s(): Device isn't ready after %d ms (last control-status: 0x%04x, i2c ret: %d)\n",
 				__func__, jiffies_to_msecs(jiffies - ts), ready_status, ret);
@@ -3719,6 +4367,26 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 			dev_dbg(&state->client->dev,
 				"%s(): Device not responding (resetting), retry %d\n",
 				__func__, retry);
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+			/* -EBUSY/-EIO come from admission or a latched clock
+			 * fault, not the wire: nothing to recover. */
+			if (serdes_primary && ret != -EBUSY && ret != -EIO &&
+			    serdes_retries < DS5_D585_SERDES_MAX_RETRIES &&
+			    time_after_eq(jiffies, serdes_ts +
+					  msecs_to_jiffies(DS5_D585_SERDES_RETRY_MS))) {
+				int r = ds5_d585_serdes_retry(serdes_primary,
+							      serdes_ret != 0);
+
+				serdes_ts = jiffies;
+				if (r <= 0)
+					serdes_retries++;
+				if (!r)
+					dev_info(&state->client->dev,
+						 "%s(): D585 prototype SerDes re-recovered after %d ms\n",
+						 __func__, jiffies_to_msecs(jiffies - ts));
+				serdes_ret = r > 0 ? 0 : r;
+			}
+#endif
 			continue;
 		}
 		if (ready_status == DS5_HW_RESET_READY_EXPECTED_VAL) {
@@ -3743,6 +4411,15 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 		}
 	}
 
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+	/* The camera answers, but the serializer setup never completed. */
+	if (serdes_primary && serdes_ret) {
+		dev_err(&state->client->dev,
+			"%s(): D585 prototype SerDes recovery failed (%d)\n",
+			__func__, serdes_ret);
+		return serdes_ret;
+	}
+#endif
 
 	/* 7. Wait for DEVICE_TYPE to confirm GMSL link recovery.
 	 *    Step 6 confirmed reset completion via control-status defaults.
@@ -3787,6 +4464,14 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 		ret = ds5_hw_init(state->client, state);
 		if (ret)
 			return ret;
+	} else if (dev_type != DS5_DEVICE_TYPE_D58X) {
+		/* D4xx FW boots at 1000 Mbps. A failed re-apply must not skip the
+		 * flush and ESYNC below, so it is logged, not returned. */
+		ret = ds5_hw_init(state->client, state);
+		if (ret)
+			dev_err(&state->client->dev,
+				"%s(): MIPI TX re-apply after HW reset failed (%d)\n",
+				__func__, ret);
 	} else if (state->d58x_pixel_mode &&
 		   ds5_write(state, DS5_MIPI_SERDES_PIXEL_MODE, 1)) {
 		/* Production D585 skips ds5_hw_init(), so the reboot would
@@ -3805,10 +4490,11 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 		(state->fw_version >> 8) & 0xff, state->fw_version & 0xff,
 		(state->fw_build >> 8) & 0xff, state->fw_build & 0xff);
 
+	ds5_fast_i2c_check(state);
+
 	/* RSDEV-12608: drop the stale partial frame a mid-stream camera reset leaves
 	 * in this link's line buffer (NULL-safe; max9296 leaves none). */
-	if (state->dser_ops->reset_oneshot_link)
-		state->dser_ops->reset_oneshot_link(state->dser_dev, state->gmsl_link);
+	ds5_reset_oneshot_link(state);
 
 	/* Re-apply ESYNC tunneling to match cached sync_mode control; a
 	 * re-sync on a sibling node may swap the pointer meanwhile.
@@ -3855,7 +4541,6 @@ static int ds5_hw_reset_with_recovery(struct ds5 *state)
 	return ret;
 }
 
-static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on);
 
 /* --- Descriptor-published controls: generic executors ---------------------
  * docs/camera-control-descriptor.md §12.3. A control the camera published is
@@ -4082,6 +4767,40 @@ static int ds5_ctrl_wire_to_menu(const struct ds5_desc_ctrl *c, u16 wire,
 	return -EBADMSG;
 }
 
+/* Check that the I2C adapter can carry a REG window in one transaction.
+ * regmap may split a raw transfer to accommodate adapter quirks, but a
+ * descriptor REG window is atomic: refuse rather than publish a prefix.
+ * The callers have already matched the control to its record
+ * (ds5_ctrl_record_fits()) and the parser bounded the extent.
+ */
+static int ds5_ctrl_reg_size(struct ds5 *state, const struct ds5_desc_ctrl *c,
+			     bool set)
+{
+	struct i2c_adapter *adapter = state->client->adapter;
+	const struct i2c_adapter_quirks *q = adapter->quirks;
+	u32 extent = c->reg.extent;
+
+	if (c->flags & (RS_CTRL_F_LSW_LATCH | RS_CTRL_F_MSW_FIRST))
+		extent = sizeof(u16);
+	if (extent > I2C_SMBUS_BLOCK_MAX &&
+	    !i2c_check_functionality(adapter, I2C_FUNC_I2C))
+		return -EOPNOTSUPP;
+	if (!q)
+		return 0;
+	if (set) {
+		if (q->max_write_len && extent + sizeof(u16) > q->max_write_len)
+			return -EMSGSIZE;
+	} else if ((q->max_read_len && extent > q->max_read_len) ||
+		   (q->max_write_len && sizeof(u16) > q->max_write_len) ||
+		   (q->max_num_msgs && q->max_num_msgs < 2) ||
+		   (q->max_comb_1st_msg_len &&
+		    sizeof(u16) > q->max_comb_1st_msg_len) ||
+		   (q->max_comb_2nd_msg_len && extent > q->max_comb_2nd_msg_len)) {
+		return -EMSGSIZE;
+	}
+	return 0;
+}
+
 /* REG transport (§5): extent bytes at the resolved address. A scalar is
  * little-endian in a 1/2/4-byte register, an array is the payload verbatim.
  * F_LSW_LATCH is two 16-bit writes, high half first, because firmware acts
@@ -4091,14 +4810,19 @@ static int ds5_ctrl_wire_to_menu(const struct ds5_desc_ctrl *c, u16 wire,
 static int ds5_ctrl_reg_set(struct ds5 *state, const struct ds5_desc_ctrl *c,
 			    struct v4l2_ctrl *ctrl)
 {
-	u8 buf[RS_CTRL_MAX_EXTENT] = { 0 };
+	u8 scalar[sizeof(u32)] = { 0 };
+	u8 *buf = scalar;
 	u16 seq0 = 0;
 	int ret;
 
-	/* A U8/U16/U32 control keeps even a single value behind p_new */
+	ret = ds5_ctrl_reg_size(state, c, true);
+	if (ret)
+		return ret;
+	/* A U8/U16/U32 control keeps even a single value behind p_new; the
+	 * write only reads it, so the window goes out straight from there
+	 */
 	if (ctrl->is_ptr) {
-		memcpy(buf, ctrl->p_new.p_u8, min_t(u32, c->reg.extent,
-						    ctrl->elems * ctrl->elem_size));
+		buf = ctrl->p_new.p_u8;
 	} else {
 		u32 val = c->type == V4L2_CTRL_TYPE_MENU ?
 			  ds5_ctrl_menu_to_wire(c, ctrl->val) : (u32)ctrl->val;
@@ -4110,21 +4834,19 @@ static int ds5_ctrl_reg_set(struct ds5 *state, const struct ds5_desc_ctrl *c,
 	}
 
 	mutex_lock(&state->ds5_dev->lock);
-	if (c->status_addr) {
+	if (c->status_addr)
 		ret = ds5_read(state, c->status_addr - RS_CTRL_SEQ_BELOW, &seq0);
-		if (ret)
-			goto unlock;
-	}
-	if (c->flags & RS_CTRL_F_LSW_LATCH) {
-		ret = ds5_raw_write(state, c->reg.addr + 2, buf + 2, 2);
-		if (!ret)
-			ret = ds5_raw_write(state, c->reg.addr, buf, 2);
-	} else {
-		ret = ds5_raw_write(state, c->reg.addr, buf, c->reg.extent);
+	if (!ret) {
+		if (c->flags & RS_CTRL_F_LSW_LATCH) {
+			ret = ds5_raw_write(state, c->reg.addr + 2, buf + 2, 2);
+			if (!ret)
+				ret = ds5_raw_write(state, c->reg.addr, buf, 2);
+		} else {
+			ret = ds5_raw_write(state, c->reg.addr, buf, c->reg.extent);
+		}
 	}
 	if (!ret && c->status_addr)
 		ret = ds5_ctrl_seq_status(state, c->status_addr, seq0);
-unlock:
 	mutex_unlock(&state->ds5_dev->lock);
 	return ret;
 }
@@ -4132,10 +4854,19 @@ unlock:
 static int ds5_ctrl_reg_get(struct ds5 *state, const struct ds5_desc_ctrl *c,
 			    struct v4l2_ctrl *ctrl)
 {
-	u8 buf[RS_CTRL_MAX_EXTENT] = { 0 };
+	u8 scalar[sizeof(u32)] = { 0 };
+	u8 *buf = scalar;
 	u32 val;
 	int ret;
 
+	ret = ds5_ctrl_reg_size(state, c, false);
+	if (ret)
+		return ret;
+	if (ctrl->is_ptr) {
+		buf = kzalloc(c->reg.extent, GFP_KERNEL);
+		if (!buf)
+			return -ENOMEM;
+	}
 	/* The register file loads one 16-bit word per read; clocking past it
 	 * returns that word again and risks wedging the I2C slave.
 	 */
@@ -4151,22 +4882,24 @@ static int ds5_ctrl_reg_get(struct ds5 *state, const struct ds5_desc_ctrl *c,
 	} else {
 		ret = ds5_raw_read(state, c->reg.addr, buf, c->reg.extent);
 	}
-	if (ret)
-		return ret;
-	if (ctrl->is_ptr) {
-		memcpy(ctrl->p_new.p_u8, buf, min_t(u32, c->reg.extent,
-						    ctrl->elems * ctrl->elem_size));
-		return 0;
+	if (!ret && ctrl->is_ptr) {
+		memcpy(ctrl->p_new.p_u8, buf, c->reg.extent);
+	} else if (!ret) {
+		val = (u32)buf[0] | (u32)buf[1] << 8 |
+		      (u32)buf[2] << 16 | (u32)buf[3] << 24;
+		if (c->type == V4L2_CTRL_TYPE_MENU) {
+			ret = val > U16_MAX ? -EBADMSG :
+			       ds5_ctrl_wire_to_menu(c, val, &ctrl->val);
+		} else {
+			/* a negative range means a narrow register holds a signed value */
+			if (c->min < 0 && c->reg.extent < 4)
+				val = sign_extend32(val, c->reg.extent * 8 - 1);
+			ctrl->val = val;
+		}
 	}
-	val = buf[0] | buf[1] << 8 | buf[2] << 16 | buf[3] << 24;
-	if (c->type == V4L2_CTRL_TYPE_MENU)
-		return val > U16_MAX ? -EBADMSG :
-		       ds5_ctrl_wire_to_menu(c, val, &ctrl->val);
-	/* a negative range means a narrow register holds a signed value */
-	if (c->min < 0 && c->reg.extent < 4)
-		val = sign_extend32(val, c->reg.extent * 8 - 1);
-	ctrl->val = val;
-	return 0;
+	if (buf != scalar)
+		kfree(buf);
+	return ret;
 }
 
 /* HWMC transport (§5): a hwm_cmd built from the record. The value rides in
@@ -4347,6 +5080,15 @@ static int ds5_s_ctrl(struct v4l2_ctrl *ctrl)
 		__func__, ds5_get_sensor_name(state), ctrl->name, ctrl->val);
 
 	mutex_lock(&state->lock);
+	ds5_dfu_read_lock(&ds5_maintenance_sem);
+	ds5_dfu_read_lock(&ds5_io_sem);
+	ret = ds5_check_i2c_access(state, false);
+	ds5_dfu_read_unlock(&ds5_io_sem);
+	if (ret) {
+		ds5_dfu_read_unlock(&ds5_maintenance_sem);
+		mutex_unlock(&state->lock);
+		return ret;
+	}
 	/* A control the camera published is operated from its record; the
 	 * four hooked ones are served by their switch arms below.
 	 */
@@ -4872,6 +5614,7 @@ unlock_dpp:
 	}
 
 unlock:
+	ds5_dfu_read_unlock(&ds5_maintenance_sem);
 	mutex_unlock(&state->lock);
 
 	return ret;
@@ -4937,14 +5680,13 @@ static int ds5_gvd(struct ds5 *state, unsigned char *data, u32 buf_len)
 	return 0;
 }
 
-static int ds5_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
+static int ds5_g_volatile_ctrl_impl(struct ds5 *state, struct v4l2_ctrl *ctrl,
+				  struct ds5_sensor *sensor)
 {
-	struct ds5 *state = ds5_ctrl_state(ctrl);
 	u32 data;
 	const struct ds5_desc_ctrl *desc_ctrl;
 	const struct d500_dpp_ctrl_desc *dpp_desc;
 	int ret = 0;
-	struct ds5_sensor *sensor = (struct ds5_sensor *)ctrl->priv;
 	u16 base;
 	u16 reg;
 
@@ -5366,6 +6108,22 @@ static int ds5_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 			ds5_read(state, base | DS5_READOUT_SHAPING, ctrl->p_new.p_u16);  /* FW may return 0xFFFF if register uninitialised; surfaced as-is to userspace */
 		break;
 	}
+	return ret;
+}
+
+static int ds5_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct ds5 *state = ds5_ctrl_state(ctrl);
+	struct ds5_sensor *sensor = (struct ds5_sensor *)ctrl->priv;
+	int ret;
+
+	ds5_dfu_read_lock(&ds5_maintenance_sem);
+	ds5_dfu_read_lock(&ds5_io_sem);
+	ret = ds5_check_i2c_access(state, false);
+	ds5_dfu_read_unlock(&ds5_io_sem);
+	if (!ret)
+		ret = ds5_g_volatile_ctrl_impl(state, ctrl, sensor);
+	ds5_dfu_read_unlock(&ds5_maintenance_sem);
 	return ret;
 }
 
@@ -5907,7 +6665,8 @@ static int ds5_mux_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 		return -EBUSY;
 	}
 
-	state->dfu_dev.device_open_count++;
+	WRITE_ONCE(state->dfu_dev.device_open_count,
+		   state->dfu_dev.device_open_count + 1);
 	mutex_unlock(&state->lock);
 
 	return 0;
@@ -5919,7 +6678,8 @@ static int ds5_mux_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 
 	dev_dbg(sd->dev, "%s(): %s (%p)\n", __func__, sd->name, fh);
 	mutex_lock(&state->lock);
-	state->dfu_dev.device_open_count--;
+	WRITE_ONCE(state->dfu_dev.device_open_count,
+		   state->dfu_dev.device_open_count - 1);
 	mutex_unlock(&state->lock);
 	return 0;
 };
@@ -5946,18 +6706,15 @@ static void ds5_init_ds5_dev(struct ds5 *state, struct ds5_dev *ds5_dev)
 	ds5_reset_streaming_flags(ds5_dev);
 }
 
-/* Caller must hold serdes_lock__. */
-static bool ds5_release_slot(struct ds5 *state)
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+/* Caller holds serdes_lock__ to retire the slot and claim last-user power-off. */
+static bool ds5_release_slot_locked(struct ds5 *state)
 {
 	struct dser_control *dser_control;
-	bool has_other_users = false;
 	bool released = false;
-	int i;
 
 	if (!state->ds5_dev)
 		return false;
-
-	mutex_lock(&serdes_lock__);
 
 	mutex_lock(&state->ds5_dev->lock);
 	if (state->ds5_dev->ds5_primary == state) {
@@ -5971,36 +6728,73 @@ static bool ds5_release_slot(struct ds5 *state)
 	}
 	mutex_unlock(&state->ds5_dev->lock);
 
-	if (!released || !dser_control) {
-		mutex_unlock(&serdes_lock__);
-		return released;
+	if (!released || !dser_control)
+		return false;
+
+	/* Power belongs to the shared DES until its last camera leaves. */
+	if (--dser_control->users == 0 && dser_control->powered) {
+		dser_control->powered = false;
+		return true;
 	}
-
-	for (i = 0; i < MAX_DS5_NUM; i++) {
-		bool in_use;
-
-		mutex_lock(&ds5_inited[i].lock);
-		in_use = ds5_inited[i].ds5_primary &&
-			ds5_inited[i].dser_control == dser_control;
-		mutex_unlock(&ds5_inited[i].lock);
-		if (in_use) {
-			has_other_users = true;
-			break;
-		}
-	}
-
-	if (!has_other_users) {
-		mutex_lock(&dser_control->lock);
-		if (dser_control->dser_dev == state->dser_dev)
-			dser_control->dser_dev = NULL;
-		mutex_unlock(&dser_control->lock);
-	}
-
-	mutex_unlock(&serdes_lock__);
-	return released;
+	return false;
 }
 
-#ifdef CONFIG_VIDEO_D4XX_SERDES
+static void ds5_serdes_cleanup(struct ds5 *state)
+{
+	struct device *dev = &state->client->dev;
+	struct dser_control *dser_control;
+	bool power_off;
+	int ret;
+
+	if (!state->ser_primary)
+		return;
+
+	mutex_lock(&serdes_lock__);
+	if (!state->ds5_dev || state->ds5_dev->ds5_primary != state) {
+		mutex_unlock(&serdes_lock__);
+		return;
+	}
+	mutex_lock(&state->ds5_dev->lock);
+	state->ds5_dev->serdes_setup_complete = false;
+	mutex_unlock(&state->ds5_dev->lock);
+	dser_control = state->ds5_dev->dser_control;
+	if (dser_control)
+		dser_control->teardown_users++;
+	mutex_unlock(&serdes_lock__);
+
+	/* Keep the slot reserved while I2C teardown runs outside the global lock. */
+	if (state->ser_control_setup) {
+		state->ser_ops->reset_control(state->ser_dev);
+		state->ser_control_setup = false;
+	}
+	if (state->ser_paired) {
+		ret = state->ser_ops->sdev_unpair(state->ser_dev, state->g_ctx.s_dev);
+		if (ret)
+			dev_warn(dev, "serializer unpair failed: %d\n", ret);
+		state->ser_paired = false;
+	}
+	if (state->dser_control_setup) {
+		state->dser_ops->reset_control(state->dser_dev, state->g_ctx.s_dev);
+		state->dser_control_setup = false;
+	}
+	if (state->dser_registered) {
+		ret = state->dser_ops->sdev_unregister(state->dser_dev, state->g_ctx.s_dev);
+		if (ret)
+			dev_warn(dev, "deserializer unregister failed: %d\n", ret);
+		state->dser_registered = false;
+	}
+	mutex_lock(&serdes_lock__);
+	power_off = ds5_release_slot_locked(state);
+	mutex_unlock(&serdes_lock__);
+	if (power_off)
+		state->dser_ops->power_off(state->dser_dev);
+	mutex_lock(&serdes_lock__);
+	if (dser_control && --dser_control->teardown_users == 0 &&
+	    dser_control->users == 0)
+		dser_control->dser_dev = NULL;
+	mutex_unlock(&serdes_lock__);
+}
+
 static int ds5_setup_and_link(struct ds5 *state)
 {
 	int i;
@@ -6012,6 +6806,14 @@ static int ds5_setup_and_link(struct ds5 *state)
 	state->ds5_dev = NULL;
 	state->ser_primary = false;
 	state->dser_primary = false;
+	/* A retiring DES stays reserved until its final hardware operation ends. */
+	for (i = 0; i < MAX_DSER_NUM; i++) {
+		if (dser_inited[i].dser_dev == state->dser_dev &&
+		    dser_inited[i].teardown_users) {
+			err = -EPROBE_DEFER;
+			goto out_unlock;
+		}
+	}
 	/* Look for existing DS5 instances */
 	for (i = 0; i < MAX_DS5_NUM; i++) {
 		bool match;
@@ -6047,23 +6849,19 @@ static int ds5_setup_and_link(struct ds5 *state)
 				/* Look for matching deserializer */
 				state->ds5_dev->dser_control = NULL;
 				for (j = 0; j < MAX_DSER_NUM; j++) {
-					mutex_lock(&dser_inited[j].lock);
 					if (dser_inited[j].dser_dev == state->dser_dev)
 						state->ds5_dev->dser_control = &dser_inited[j];
-					mutex_unlock(&dser_inited[j].lock);
 					if (state->ds5_dev->dser_control)
 						break;
 				}
 				if (NULL == state->ds5_dev->dser_control) {
 				/* Setup and link new deserializer */
 					for (j = 0; j < MAX_DSER_NUM; j++) {
-						mutex_lock(&dser_inited[j].lock);
 						if (NULL == dser_inited[j].dser_dev) {
 							dser_inited[j].dser_dev = state->dser_dev;
 							state->ds5_dev->dser_control = &dser_inited[j];
 							state->dser_primary = true;
 						}
-						mutex_unlock(&dser_inited[j].lock);
 						if (state->ds5_dev->dser_control)
 							break;
 					}
@@ -6073,6 +6871,7 @@ static int ds5_setup_and_link(struct ds5 *state)
 					err = -ENOSPC;
 					goto out_unlock;
 				} else {
+					state->ds5_dev->dser_control->users++;
 					dev_info(dev, "Deserializer %s linked\n", dev_name(state->dser_dev));
 				}
 				break;
@@ -6467,7 +7266,10 @@ static int ds5_gmsl_serdes_setup(struct ds5 *state)
 	if (state->dser_primary) {
 		state->dser_ops->power_off(state->dser_dev);
 		/* For now no separate power on required for serializer device */
-		state->dser_ops->power_on(state->dser_dev);
+		err = state->dser_ops->power_on(state->dser_dev);
+		if (err)
+			goto error;
+		state->ds5_dev->dser_control->powered = true;
 		/* Allow deserializer to stabilize after power cycle before I2C access.
 		 * With REGCACHE_NONE the first register write goes straight to I2C;
 		 * if the chip is still booting after XCLR deassert the write fails.
@@ -6505,14 +7307,16 @@ static int ds5_gmsl_serdes_setup(struct ds5 *state)
 		err = -EPROBE_DEFER;
 		goto error;
 	}
+	state->ser_control_setup = true;
 
-	if (state->dser_primary) {
-		/* proceed even if ser setup failed, to setup deser correctly */
+	/* Reference-counted backends acquire control once per physical camera. */
+	if (state->dser_primary || state->dser_ops != &max96712_interface) {
 		des_err = state->dser_ops->setup_control(state->dser_dev, &state->client->dev);
 		if (des_err) {
 			dev_err(dev, "gmsl deserializer setup failed\n");
-			/* overwrite err only if deser setup also failed */
 			err = des_err;
+		} else {
+			state->dser_control_setup = true;
 		}
 	}
 
@@ -6548,6 +7352,7 @@ static int ds5_serdes_setup(struct ds5 *state)
 		dev_err(&c->dev, "gmsl ser pairing failed\n");
 		goto serdes_setup_end;
 	}
+	state->ser_paired = true;
 
 	/* Register sensor to deserializer dev */
 	ret = state->dser_ops->sdev_register(state->dser_dev, &state->g_ctx);
@@ -6555,6 +7360,7 @@ static int ds5_serdes_setup(struct ds5 *state)
 		dev_err(&c->dev, "gmsl deserializer register failed\n");
 		goto serdes_setup_end;
 	}
+	state->dser_registered = true;
 
 	ret = ds5_gmsl_serdes_setup(state);
 	if (ret) {
@@ -6579,21 +7385,8 @@ static int ds5_serdes_setup(struct ds5 *state)
 	}
 
 serdes_setup_end:
-	/* Set/clear serdes_setup_complete from the same exit gate: error branch
-	 * clears it, success branch sets it. This ensures flag state is
-	 * synchronized with actual setup completion status.
-	 */
-	if (ret) {
-		state->ser_ops->sdev_unpair(state->ser_dev, state->g_ctx.s_dev);
-		state->dser_ops->sdev_unregister(state->dser_dev, state->g_ctx.s_dev);
-		if (state->ser_primary)
-			ds5_release_slot(state);
-	} else if (state->ser_primary) {
-		mutex_lock(&state->ds5_dev->lock);
-		if (state->ds5_dev->ds5_primary == state)
-			state->ds5_dev->serdes_setup_complete = true;
-		mutex_unlock(&state->ds5_dev->lock);
-	}
+	if (ret)
+		ds5_serdes_cleanup(state);
 
 	return ret;
 }
@@ -7645,8 +8438,7 @@ static int ds5_mux_s_frame_interval(struct v4l2_subdev *sd,
 
 #ifdef CONFIG_VIDEO_D4XX_SERDES
 /* RSDSO-21786: fire the link flush at most once per cold bring-up. The flag is
- * consumed under ds5_dev->lock, but the op itself (CTRL1 write plus a 100 ms
- * settle) must run unlocked so it cannot stall a sibling's start. */
+ * consumed under ds5_dev->lock; the flush itself runs outside it. */
 static void ds5_flush_idle_link(struct ds5 *state)
 {
 	bool flush;
@@ -7660,9 +8452,87 @@ static void ds5_flush_idle_link(struct ds5 *state)
 	mutex_unlock(&state->ds5_dev->lock);
 
 	if (flush)
-		state->dser_ops->reset_oneshot_link(state->dser_dev, state->gmsl_link);
+		ds5_reset_oneshot_link(state);
 }
 #endif
+
+/*
+ * A pipe release marks serializer stream-stop pending when supported, even if
+ * the release fails. The optional Y8/RGB888 one-shot reset drops the camera's
+ * link (every link without a per-link reset), so it must not be requested
+ * when FW may still be active.
+ */
+static int ds5_release_dser_pipe(struct ds5 *state, struct ds5_sensor *sensor,
+				 bool reset_oneshot)
+{
+	int ret = 0;
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+	mutex_lock(&serdes_lock__);
+	if (sensor->pipe_id >= 0) {
+		sensor->ser_stop_pending = state->ser_ops->stream_stop != NULL;
+		ret = state->dser_ops->release_pipe(state->dser_dev, sensor->pipe_id);
+		if (ret < 0) {
+			/* A partial release can disable the pipe; rebuild it on retry. */
+			sensor->pipe_data_type1 = 0;
+			sensor->pipe_data_type2 = 0;
+			sensor->pipe_vc_id = 0xFFFF;
+			dev_warn(&state->client->dev, "release pipe %d failed: %d\n",
+				 sensor->pipe_id, ret);
+		} else {
+			sensor->pipe_id = PIPE_NOT_CONFIGURED;
+		}
+	}
+	if (reset_oneshot && state->is_y8 &&
+	    state->ir.sensor.config.format->data_type == GMSL_CSI_DT_RGB_888 &&
+	    !ds5_reset_oneshot_link(state))
+		state->dser_ops->reset_oneshot(state->dser_dev);
+	mutex_unlock(&serdes_lock__);
+#else
+	(void)state;
+	(void)sensor;
+	(void)reset_oneshot;
+#endif
+	return ret;
+}
+
+/* Release host SerDes resources and retry any pending serializer stop. */
+static int ds5_stop_serdes(struct ds5 *state, struct ds5_sensor *sensor, u16 vc_id,
+			   bool reset_oneshot)
+{
+	int ret = 0;
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+	int err;
+
+	if (sensor->pipe_id < 0 && !sensor->ser_stop_pending && !reset_oneshot)
+		return 0;
+	ret = ds5_release_dser_pipe(state, sensor, reset_oneshot);
+
+	if (sensor->ser_stop_pending) {
+		int ser_vc_id = state->dser_ops->get_ser_vc_id ?
+			state->dser_ops->get_ser_vc_id(state->dser_dev,
+						    state->gmsl_link, vc_id) :
+			(int)vc_id;
+
+		if (ser_vc_id < 0) {
+			err = ser_vc_id;
+		} else {
+			/* The serializer is reached over the link (RSDSO-21053). */
+			ds5_dfu_read_lock(&ds5_io_sem);
+			err = state->ser_ops->stream_stop(state->ser_dev, ser_vc_id);
+			ds5_dfu_read_unlock(&ds5_io_sem);
+		}
+		if (err < 0)
+			dev_warn(&state->client->dev, "serializer stream %u stop failed: %d\n",
+				 vc_id, err);
+		else
+			sensor->ser_stop_pending = false;
+		if (!ret)
+			ret = err;
+	}
+	msleep_range(100);
+#endif
+	return ret;
+}
 
 static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on)
 {
@@ -7677,8 +8547,9 @@ static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on)
 	struct ds5_sensor *sensor = state->mux.last_set;
 	u16 expected_streaming_state;
 	bool ds5_config_done = !on; /* for stop, skip config */
-	bool ser_pipe_armed = false;
+	bool ser_pipe_setup_attempted = false;
 	bool reset_invalidated = false;
+	bool fw_stop_pending;
 	bool *streaming_flag = NULL;
 	int cur_ds5 = atomic_read(ds5_get_reset_gen(state));
 
@@ -7694,9 +8565,6 @@ static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on)
 		state->reset_ref_ds5 = cur_ds5;
 	}
 
-	// spare duplicate calls
-	if (sensor->streaming == on)
-		return 0;
 	if (state->is_depth) {
 		config_status_base = DS5_DEPTH_CONFIG_STATUS;
 		stream_status_base = DS5_DEPTH_STREAM_STATUS;
@@ -7724,11 +8592,50 @@ static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on)
 	} else {
 		return -EINVAL;
 	}
+	/* Only a DFU-blocked or timed-out stop leaves host capture off but
+	 * firmware active. Reset invalidation keeps its original recovery
+	 * behaviour below.
+	 */
+	fw_stop_pending = !reset_invalidated && !sensor->streaming && *streaming_flag;
+
 #ifdef CONFIG_TEGRA_CAMERA_PLATFORM
 #ifdef CONFIG_VIDEO_D4XX_SERDES
 	vc_id = state->g_ctx.dst_vc;
 #endif
 #endif
+	/* A duplicate stop does not confirm FW idle; do not reset the link. */
+	if (sensor->streaming == on && !fw_stop_pending)
+		return on ? 0 : ds5_stop_serdes(state, sensor, vc_id, false);
+
+	if (on && fw_stop_pending) {
+		/* Finish the blocked stop before configuring or flushing the link. */
+		ret = ds5_write(state, DS5_START_STOP_STREAM, DS5_STREAM_STOP | stream_id);
+		if (ret < 0)
+			return ret;
+		streaming = DS5_STREAM_STREAMING;
+		for (timeout = jiffies + msecs_to_jiffies(DS5_START_MAX_TIME);
+		     time_before(jiffies, timeout); msleep_range(DS5_START_POLL_TIME)) {
+			ret = ds5_read(state, stream_status_base, &streaming);
+			if (ret < 0 || streaming == DS5_STREAM_IDLE)
+				break;
+		}
+		if (ret < 0 || streaming != DS5_STREAM_IDLE)
+			return ret < 0 ? ret : -ETIMEDOUT;
+		/* The camera is idle now; complete the deferred SerDes cleanup. */
+		ret = ds5_stop_serdes(state, sensor, vc_id, true);
+		if (ret < 0)
+			return ret;
+		mutex_lock(&state->ds5_dev->lock);
+		*streaming_flag = false;
+		mutex_unlock(&state->ds5_dev->lock);
+	}
+
+	if (on && sensor->ser_stop_pending) {
+		ret = ds5_stop_serdes(state, sensor, vc_id, false);
+		if (ret < 0)
+			return ret;
+	}
+
 	dev_dbg(&state->client->dev, "s_stream for stream %s, vc:%d, SENSOR=%s on = %d\n",
 			sensor->sd.name, vc_id, ds5_get_sensor_name(state), on);
 
@@ -7802,7 +8709,7 @@ static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on)
 			if (on && state->dser_ops->retrigger_datapath)
 				state->dser_ops->retrigger_datapath(state->dser_dev);
 #endif
-			return 0;
+			return on ? 0 : ds5_stop_serdes(state, sensor, vc_id, true);
 		}
 	}
 
@@ -7831,7 +8738,7 @@ static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on)
 			time_before(jiffies, timeout); i++, msleep_range(i*DS5_START_POLL_TIME))
 	{
 		if (!ds5_config_done) {
-			ret = ds5_configure(state, &ser_pipe_armed);
+			ret = ds5_configure(state, &ser_pipe_setup_attempted);
 			if (ret < 0) {
 				if (ret == -ENOSR) {
 					/* No recovery can help if no resources are available */
@@ -7911,72 +8818,41 @@ static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on)
 			"stream %d toggle to %d timeout in %dms, retries %d\n",
 			stream_id, on, jiffies_to_msecs(jiffies - ts), i);
 
-		if (streaming == expected_streaming_state) { /* try to toggle stream back on timeout  */
-			ds5_write(state, DS5_START_STOP_STREAM,
-				(on ? DS5_STREAM_STOP : DS5_STREAM_START) | stream_id);
-		}
+		/* A timed-out STREAMOFF is left pending and finished before restart;
+		 * only a timed-out STREAMON is toggled back.
+		 */
+		if (on && streaming == expected_streaming_state)
+			ds5_write(state, DS5_START_STOP_STREAM, DS5_STREAM_STOP | stream_id);
 		ret = -EAGAIN;
 restore_streaming:
 #ifdef CONFIG_VIDEO_D4XX_SERDES
-		/* Also reached after allocation failure on a later retry. The
-		 * serializer attempt is independent of the current pipe ID. */
-		if (on && sensor->pipe_id >= 0) {
-			int cleanup_ret;
-
-			mutex_lock(&serdes_lock__);
-			cleanup_ret = state->dser_ops->release_pipe(state->dser_dev,
-								 sensor->pipe_id);
-			mutex_unlock(&serdes_lock__);
-			if (cleanup_ret < 0) {
-				dev_warn(&state->client->dev, "release pipe failed\n");
-			} else {
-				sensor->pipe_id = PIPE_NOT_CONFIGURED;
-			}
-		}
-		if (on && ser_pipe_armed && state->ser_ops->stream_stop) {
-			int ser_vc_id = state->dser_ops->get_ser_vc_id ?
-				state->dser_ops->get_ser_vc_id(state->dser_dev,
-							state->gmsl_link, vc_id) :
-				(int)vc_id;
-
-			if (ser_vc_id >= 0)
-				state->ser_ops->stream_stop(state->ser_dev, ser_vc_id);
+		if (on) {
+			/*
+			 * ds5_stop_serdes() handles a retained pipe. A previous setup
+			 * attempt still needs cleanup if allocation lost the pipe ID.
+			 */
+			if (ser_pipe_setup_attempted && sensor->pipe_id < 0 &&
+			    state->ser_ops->stream_stop)
+				sensor->ser_stop_pending = true;
+			ds5_stop_serdes(state, sensor, vc_id, false);
 		}
 #endif
+		/* STREAMOFF ends host capture; the FW flag records the pending stop. */
 		mutex_lock(&state->ds5_dev->lock);
-		*streaming_flag = restore_val;
+		*streaming_flag = on ? restore_val : true;
 		mutex_unlock(&state->ds5_dev->lock);
-		sensor->streaming = restore_val;
+		sensor->streaming = on ? restore_val : false;
 	}
-	else if (!on)
-	{
-#ifdef CONFIG_VIDEO_D4XX_SERDES
-		mutex_lock(&serdes_lock__);
-		if (state->dser_ops->release_pipe(state->dser_dev, sensor->pipe_id) < 0)
-			dev_warn(&state->client->dev, "release pipe failed\n");
-		else
-			sensor->pipe_id = PIPE_NOT_CONFIGURED;
-		if (state->is_y8
-			&& (state->ir.sensor.config.format->data_type == GMSL_CSI_DT_RGB_888))
-		{
-			state->dser_ops->reset_oneshot(state->dser_dev);
-		}
-		mutex_unlock(&serdes_lock__);
-		/* Tell the serializer this stream stopped. On the last stream it
-		 * re-arms the MIPI RX PHY (idle) so the next stream re-locks
-		 * cleanly instead of wedging the shared pipe. */
-		if (state->ser_ops->stream_stop) {
-			int ser_vc_id = state->dser_ops->get_ser_vc_id ?
-				state->dser_ops->get_ser_vc_id(state->dser_dev,
-							       state->gmsl_link, vc_id) :
-				(int)vc_id;
+	if (!on) {
+		/* Serializer re-arm waits while the FW stop is still pending. */
+		int cleanup_ret = *streaming_flag ?
+				  ds5_release_dser_pipe(state, sensor, false) :
+				  ds5_stop_serdes(state, sensor, vc_id, true);
 
-			if (ser_vc_id >= 0)
-				state->ser_ops->stream_stop(state->ser_dev, ser_vc_id);
-		}
-		msleep_range(100);
-#endif
+		if (!ret)
+			ret = cleanup_ret;
 	}
+
 #ifdef CONFIG_VIDEO_D4XX_SERDES
 	if (on && ret >= 0 && state->dser_ops->retrigger_datapath)
 		state->dser_ops->retrigger_datapath(state->dser_dev);
@@ -8294,13 +9170,9 @@ static void ds5_ctrl_sync_to_builtin(struct ds5 *state,
 
 static DEFINE_MUTEX(ds5_ctrl_refresh_lock);
 
-/* Re-sync the instance's control sets after a post-reset reload (design
- * §12.4): to the records when the camera publishes them, to the built-in set
- * when it does not, either direction across a DFU. Reached from the VI's
- * control-ioctl path ahead of video_ioctl2, so no video or handler lock is
- * held; the records are module-lifetime, and the reload marks the channel
- * only after swapping them, so a refresh racing the swap is followed by
- * another.
+/* Re-sync controls after descriptor/SKU reload under the VI's video_lock,
+ * which excludes unregister. Handler locks are acquired inside the refresh;
+ * the reload marks the channel after publishing its module-lifetime records.
  */
 
 static void ds5_ctrl_refresh(struct ds5 *state)
@@ -8386,7 +9258,7 @@ static const struct v4l2_subdev_video_ops ds5_mux_video_ops = {
 	.g_frame_interval	= ds5_mux_g_frame_interval,
 	.s_frame_interval	= ds5_mux_s_frame_interval,
 #endif
-	.s_stream		= ds5_mux_s_stream,
+	.s_stream		= ds5_mux_s_stream_guarded,
 };
 
 static const struct v4l2_subdev_ops ds5_mux_subdev_ops = {
@@ -8987,11 +9859,13 @@ e_dfu_read_failed:
 	return ret;
 };
 
-/* The caller must hold state->lock. */
+/* Confirm manifestation, then release this camera's clock session.
+ * The caller must hold state->lock; other DFU owners keep the bus fast.
+ */
 static int ds5_dfu_finalize_download(struct ds5 *state)
 {
 	enum dfu_fw_state manifest_state = state->dfu_dev.manifest_state;
-	int ret;
+	int ret, restore;
 
 	ret = ds5_write(state, 0x4a04, 0x00); /* Download complete */
 	if (!ret)
@@ -9001,6 +9875,12 @@ static int ds5_dfu_finalize_download(struct ds5 *state)
 	if (!ret)
 		WRITE_ONCE(state->dfu_dev.manifest_complete, true);
 
+	if (!ret) {
+		restore = ds5_dfu_session_end(state);
+		if (restore)
+			dev_warn(&state->client->dev,
+				 "DFU completed; host clock restore failed: %d\n", restore);
+	}
 	return ret;
 }
 
@@ -9013,6 +9893,22 @@ static ssize_t ds5_dfu_device_write(struct file *flip,
 
 	if (mutex_lock_interruptible(&state->lock))
 		return -ERESTARTSYS;
+	/* Only the new Fm+ path waits for a nonempty image write.
+	 * Preserve legacy zero-length write behaviour.
+	 */
+	if (!len && d5xx_i2c_fast_plus_capable(state)) {
+		mutex_unlock(&state->lock);
+		return 0;
+	}
+	if (state->dfu_dev.dfu_state_flag == DS5_DFU_OPEN ||
+	    state->dfu_dev.dfu_state_flag == DS5_DFU_RECOVERY) {
+		ret = ds5_dfu_session_begin(state);
+		if (ret) {
+			mutex_unlock(&state->lock);
+			return ret;
+		}
+		WRITE_ONCE(state->dfu_dev.manifest_complete, false);
+	}
 	switch (state->dfu_dev.dfu_state_flag) {
 
 	case DS5_DFU_OPEN:
@@ -9088,6 +9984,7 @@ dfu_write_error:
 	// Reset DFU device to IDLE states
 	if (!ds5_write(state, 0x5010, 0x0))
 		state->dfu_dev.dfu_state_flag = DS5_DFU_IDLE;
+	ds5_dfu_session_end(state);
 	mutex_unlock(&state->lock);
 	return ret;
 };
@@ -9096,19 +9993,20 @@ static int ds5_dfu_device_open(struct inode *inode, struct file *file)
 {
 	struct ds5 *state = container_of(inode->i_cdev, struct ds5,
 			dfu_dev.ds5_cdev);
-#if defined(CONFIG_TEGRA_CAMERA_PLATFORM) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 8, 0)
-	struct i2c_adapter *parent = i2c_parent_is_i2c_adapter(
-			state->client->adapter);
-#endif
+	int ret;
+
+	/* Enumeration may probe an updating camera on its way to another one.
+	 * Do not wait behind the full-image write just to reject an exclusive
+	 * open. Recheck under the lock to serialize competing first opens.
+	 */
+	if (READ_ONCE(state->dfu_dev.device_open_count))
+		return -EBUSY;
 	mutex_lock(&state->lock);
 	if (state->dfu_dev.device_open_count) {
 		mutex_unlock(&state->lock);
 		return -EBUSY;
 	}
-	state->dfu_dev.device_open_count++;
-	WRITE_ONCE(state->dfu_dev.manifest_complete, false);
-	if (state->dfu_dev.dfu_state_flag != DS5_DFU_RECOVERY)
-		state->dfu_dev.dfu_state_flag = DS5_DFU_OPEN;
+
 	/*
 	 * Operational probe has an authoritative type; recovery defaults to the
 	 * D4xx terminal state until ds5_dfu_detach() obtains a D58x-only hint.
@@ -9121,25 +10019,23 @@ static int ds5_dfu_device_open(struct inode *inode, struct file *file)
 		mutex_unlock(&state->lock);
 		return -ENOMEM;
 	}
-	file->private_data = state;
-#if defined(CONFIG_TEGRA_CAMERA_PLATFORM) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 8, 0)
-	/* get i2c controller and set dfu bus clock rate */
-	while (parent && i2c_parent_is_i2c_adapter(parent))
-		parent = i2c_parent_is_i2c_adapter(parent);
-
-	if (!parent) {
-		mutex_unlock(&state->lock);
-		return 0;
+	/* Keep the existing 400 kHz open behavior. D585 information queries
+	 * must not start a 980 kHz session; its first image write does that.
+	 */
+	if (!d5xx_i2c_fast_plus_capable(state)) {
+		ret = ds5_dfu_session_begin(state);
+		if (ret) {
+			devm_kfree(&state->client->dev, state->dfu_dev.dfu_msg);
+			state->dfu_dev.dfu_msg = NULL;
+			mutex_unlock(&state->lock);
+			return ret;
+		}
 	}
-	dev_dbg(&state->client->dev, "%s(): i2c-%d bus_clk = %d, set %d\n",
-			__func__,
-			i2c_adapter_id(parent),
-			i2c_get_adapter_bus_clk_rate(parent),
-			DFU_I2C_BUS_CLK_RATE);
-
-	state->dfu_dev.bus_clk_rate = i2c_get_adapter_bus_clk_rate(parent);
-	i2c_set_adapter_bus_clk_rate(parent, DFU_I2C_BUS_CLK_RATE);
-#endif
+	/* A failed open has no release callback: preserve its entry state. */
+	if (state->dfu_dev.dfu_state_flag != DS5_DFU_RECOVERY)
+		state->dfu_dev.dfu_state_flag = DS5_DFU_OPEN;
+	WRITE_ONCE(state->dfu_dev.device_open_count, 1);
+	file->private_data = state;
 	mutex_unlock(&state->lock);
 	return 0;
 };
@@ -9163,6 +10059,8 @@ static int ds5_dfu_device_flush(struct file *file, fl_owner_t id)
 				state->dfu_dev.dfu_state_flag = DS5_DFU_IDLE;
 		}
 	}
+	if (ret)
+		ds5_dfu_session_end(state);
 	mutex_unlock(&state->lock);
 
 	return ret;
@@ -9331,13 +10229,10 @@ e_depth:
 static int ds5_dfu_device_release(struct inode *inode, struct file *file)
 {
 	struct ds5 *state = container_of(inode->i_cdev, struct ds5, dfu_dev.ds5_cdev);
-#if defined(CONFIG_TEGRA_CAMERA_PLATFORM) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 8, 0)
-	struct i2c_adapter *parent = i2c_parent_is_i2c_adapter(
-			state->client->adapter);
-#endif
 	int ret = 0, retry = 10;
 	mutex_lock(&state->lock);
-	state->dfu_dev.device_open_count--;
+	WRITE_ONCE(state->dfu_dev.device_open_count,
+		   state->dfu_dev.device_open_count - 1);
 	if (state->dfu_dev.dfu_state_flag != DS5_DFU_RECOVERY)
 		state->dfu_dev.dfu_state_flag = DS5_DFU_IDLE;
 	/* We disable this section as it has no effect when device in operational
@@ -9349,21 +10244,11 @@ static int ds5_dfu_device_release(struct inode *inode, struct file *file)
 	if (state->dfu_dev.dfu_msg)
 		devm_kfree(&state->client->dev, state->dfu_dev.dfu_msg);
 	state->dfu_dev.dfu_msg = NULL;
-#if defined(CONFIG_TEGRA_CAMERA_PLATFORM) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 8, 0)
-	/* get i2c controller and restore bus clock rate */
-	while (parent && i2c_parent_is_i2c_adapter(parent))
-		parent = i2c_parent_is_i2c_adapter(parent);
-	if (!parent) {
+	ret = ds5_dfu_session_end(state);
+	if (ret) {
 		mutex_unlock(&state->lock);
-		return 0;
+		return ret;
 	}
-	dev_dbg(&state->client->dev, "%s(): i2c-%d bus_clk %d, restore to %d\n",
-			__func__, i2c_adapter_id(parent),
-			i2c_get_adapter_bus_clk_rate(parent),
-			state->dfu_dev.bus_clk_rate);
-
-	i2c_set_adapter_bus_clk_rate(parent, state->dfu_dev.bus_clk_rate);
-#endif
 	/* Verify communication */
 	do {
 		ret = ds5_read(state, DS5_FW_VERSION, &state->fw_version);
@@ -9528,7 +10413,9 @@ static ssize_t ds5_read_reg_show(struct device *dev,
 			struct dev_ds5_reg_attribute, attr);
 	if (ds5_rw_attr->valid != 1)
 		return -EINVAL;
-	ds5_read(state, ds5_rw_attr->reg, &rbuf);
+	n = ds5_read(state, ds5_rw_attr->reg, &rbuf);
+	if (n)
+		return n;
 
 	n = snprintf(buf, PAGE_SIZE, "register:0x%4x, value:0x%02x\n",
 			ds5_rw_attr->reg, rbuf);
@@ -9581,9 +10468,9 @@ static ssize_t ds5_write_reg_store(struct device *dev,
 		return -EINVAL;
 	val = w_val & 0xffff;
 	mutex_lock(&state->lock);
-	ds5_write(state, reg, val);
+	rc = ds5_write(state, reg, val);
 	mutex_unlock(&state->lock);
-	return count;
+	return rc ? rc : count;
 }
 
 static DEVICE_ATTR_WO(ds5_write_reg);
@@ -9612,6 +10499,7 @@ static int ds5_probe(struct i2c_client *c
 #endif
 	u16 rec_state;
 	int ret, err = 0;
+	int retry;
 #ifdef CONFIG_OF
 	const char *str;
 	uint32_t override_addr = 0;
@@ -9623,6 +10511,19 @@ static int ds5_probe(struct i2c_client *c
 	mutex_init(&state->lock);
 
 	state->client = c;
+
+	/* Defer before SerDes setup or slot publication on a fast root. Keep
+	 * the baseline stable through the entire probe. A queued speed change
+	 * also delays later controls/stream transitions until probe completes.
+	 */
+	ds5_dfu_read_lock(&ds5_maintenance_sem);
+	ds5_dfu_read_lock(&ds5_io_sem);
+	ret = ds5_check_i2c_access(state, true);
+	ds5_dfu_read_unlock(&ds5_io_sem);
+	if (ret) {
+		ds5_dfu_read_unlock(&ds5_maintenance_sem);
+		return ret == -EBUSY ? -EPROBE_DEFER : ret;
+	}
 
 	dev_warn(&c->dev, "Probing driver for D4xx\n");
 #ifdef CONFIG_OF
@@ -9639,6 +10540,7 @@ static int ds5_probe(struct i2c_client *c
 	if (IS_ERR(state->vcc)) {
 		ret = PTR_ERR(state->vcc);
 		dev_warn(&c->dev, "failed %d to get vcc regulator\n", ret);
+		ds5_dfu_read_unlock(&ds5_maintenance_sem);
 		return ret;
 	}
 
@@ -9646,6 +10548,7 @@ static int ds5_probe(struct i2c_client *c
 		ret = regulator_enable(state->vcc);
 		if (ret < 0) {
 			dev_warn(&c->dev, "failed %d to enable the vcc regulator\n", ret);
+			ds5_dfu_read_unlock(&ds5_maintenance_sem);
 			return ret;
 		}
 	}
@@ -9673,8 +10576,16 @@ static int ds5_probe(struct i2c_client *c
 #endif
 	state->reset_ref_ds5 = atomic_read(ds5_get_reset_gen(state));
 
-	// Verify communication
-	ret = ds5_read(state, DS5_FW_VERSION, &state->fw_version);
+	/* Each role waits for camera startup after SerDes bring-up so the
+	 * primary can finish probing before sibling roles bind.
+	 */
+	for (retry = 0; retry < DS5_HW_RESET_MAX_RETRIES; retry++) {
+		ret = ds5_read_poll(state, DS5_FW_VERSION, &state->fw_version);
+		if (!ret)
+			break;
+		if (retry < DS5_HW_RESET_MAX_RETRIES - 1)
+			msleep(DS5_HW_RESET_POLL_INTERVAL_MS);
+	}
 	if (ret < 0) {
 		dev_err(&c->dev,
 			"%s(): cannot communicate with D4XX: %d on addr: 0x%x\n",
@@ -9716,6 +10627,7 @@ static int ds5_probe(struct i2c_client *c
 		of_node_put(mode0_node);
 	} else {
 		dev_err(&state->client->dev, "No mode0 provided\n");
+		ret = -EINVAL;
 		goto e_regulator;
 	}
 
@@ -9750,6 +10662,16 @@ static int ds5_probe(struct i2c_client *c
 		state->dfu_dev.dfu_state_flag = DS5_DFU_RECOVERY;
 		/* Override I2C drvdata with state for use in remove function */
 		i2c_set_clientdata(c, state);
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+		if (state->ser_primary) {
+			mutex_lock(&state->ds5_dev->lock);
+			if (state->ds5_dev->ds5_primary == state)
+				state->ds5_dev->serdes_setup_complete = true;
+			mutex_unlock(&state->ds5_dev->lock);
+		}
+#endif
+		ds5_dfu_read_unlock(&ds5_maintenance_sem);
+		ds5_fast_i2c_check(state);
 		return 0;
 	}
 
@@ -9787,15 +10709,18 @@ static int ds5_probe(struct i2c_client *c
 		}
 	}
 
-	ds5_read_with_check(state, DS5_FW_VERSION, &state->fw_version);
-	ds5_read_with_check(state, DS5_FW_BUILD, &state->fw_build);
+	/* Do not use the early-return macros while holding maintenance_sem. */
+	ret = ds5_read(state, DS5_FW_VERSION, &state->fw_version);
+	if (!ret)
+		ret = ds5_read(state, DS5_FW_BUILD, &state->fw_build);
+	if (!ret) {
+		dev_info(&c->dev, "D4XX Sensor: %s, firmware build: %d.%d.%d.%d\n",
+				ds5_get_sensor_name(state),
+				(state->fw_version >> 8) & 0xff, state->fw_version & 0xff,
+				(state->fw_build >> 8) & 0xff, state->fw_build & 0xff);
 
-	dev_info(&c->dev, "D4XX Sensor: %s, firmware build: %d.%d.%d.%d\n",
-			ds5_get_sensor_name(state),
-			(state->fw_version >> 8) & 0xff, state->fw_version & 0xff,
-			(state->fw_build >> 8) & 0xff, state->fw_build & 0xff);
-
-	ret = ds5_v4l_init(c, state);
+		ret = ds5_v4l_init(c, state);
+	}
 	if (ret < 0)
 		goto e_chardev;
 
@@ -9805,11 +10730,15 @@ static int ds5_probe(struct i2c_client *c
 	if (state->ds5_dev) {
 		int role_pad = ds5_state_to_pad(state);
 
-		if (role_pad >= DS5_MUX_PAD_DEPTH && role_pad < DS5_MUX_PAD_COUNT) {
-			mutex_lock(&state->ds5_dev->lock);
+		mutex_lock(&state->ds5_dev->lock);
+		if (role_pad >= DS5_MUX_PAD_DEPTH && role_pad < DS5_MUX_PAD_COUNT)
 			state->ds5_dev->role_inst[role_pad] = state;
-			mutex_unlock(&state->ds5_dev->lock);
-		}
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+		/* Siblings may use the primary only after its entire probe succeeds. */
+		if (state->ser_primary && state->ds5_dev->ds5_primary == state)
+			state->ds5_dev->serdes_setup_complete = true;
+#endif
+		mutex_unlock(&state->ds5_dev->lock);
 	}
 
 	dev_info(&c->dev, "%s: driver version: %s\n", __func__,
@@ -9820,12 +10749,18 @@ static int ds5_probe(struct i2c_client *c
 	/* create the sysfs file group */
 	err = sysfs_create_group(&state->client->dev.kobj, &ds5_attr_group);
 #endif
+	ds5_dfu_read_unlock(&ds5_maintenance_sem);
+	ds5_fast_i2c_check(state);
 	return 0;
 
 e_chardev:
 	if (state->dfu_dev.ds5_class)
 		ds5_chrdev_remove(state);
 e_regulator:
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+	/* Probe failure frees state, so SerDes must release its g_ctx first. */
+	ds5_serdes_cleanup(state);
+#endif
 	if (state->vcc)
 		regulator_disable(state->vcc);
 #ifdef CONFIG_VIDEO_D4XX_SERDES
@@ -9836,6 +10771,7 @@ e_regulator:
 		i2c_unregister_device(state->dser_i2c);
 #endif
 #endif
+	ds5_dfu_read_unlock(&ds5_maintenance_sem);
 	return ret;
 }
 
@@ -9850,6 +10786,10 @@ static void ds5_remove(struct i2c_client *c)
 		state = i2c_get_clientdata(c);
 	}
 
+	mutex_lock(&state->lock);
+	ds5_dfu_session_end(state);
+	mutex_unlock(&state->lock);
+
 	/* Drop this instance from the reload registry before it is freed. */
 	if (state->ds5_dev) {
 		int pad = ds5_state_to_pad(state);
@@ -9863,34 +10803,7 @@ static void ds5_remove(struct i2c_client *c)
 	}
 
 #ifdef CONFIG_VIDEO_D4XX_SERDES
-	if (state->ser_primary) {
-		int ret;
-		bool do_cleanup = false;
-
-		do_cleanup = ds5_release_slot(state);
-
-		if (do_cleanup) {
-			ret = state->ser_ops->reset_control(state->ser_dev);
-			if (ret)
-				dev_warn(&c->dev,
-					"failed in %s reset control\n", state->ser_ops->name);
-			ret = state->dser_ops->reset_control(state->dser_dev,
-				state->g_ctx.s_dev);
-			if (ret)
-				dev_warn(&c->dev,
-					"failed in %s reset control\n", state->dser_ops->name);
-			ret = state->ser_ops->sdev_unpair(state->ser_dev,
-				state->g_ctx.s_dev);
-			if (ret)
-				dev_warn(&c->dev, "failed to unpair sdev\n");
-			ret = state->dser_ops->sdev_unregister(state->dser_dev,
-				state->g_ctx.s_dev);
-			if (ret)
-				dev_warn(&c->dev,
-					"failed to %s unregister sdev\n", state->dser_ops->name);
-			state->dser_ops->power_off(state->dser_dev);
-		}
-	}
+	ds5_serdes_cleanup(state);
 #ifndef CONFIG_OF
 	if (state->ser_i2c)
 		i2c_unregister_device(state->ser_i2c);
@@ -9956,7 +10869,19 @@ static int __init ds5_module_init(void)
 
 static void __exit ds5_module_exit(void)
 {
+#if defined(CONFIG_TEGRA_CAMERA_PLATFORM) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 8, 0)
+	struct ds5_dfu_status *bus, *tmp;
+#endif
+
 	i2c_del_driver(&ds5_i2c_driver);
+#if defined(CONFIG_TEGRA_CAMERA_PLATFORM) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 8, 0)
+	ds5_fast_i2c_teardown();
+	list_for_each_entry_safe(bus, tmp, &ds5_dfu_buses, list) {
+		list_del(&bus->list);
+		put_device(&bus->root->dev);
+		kfree(bus);
+	}
+#endif
 	ds5_desc_free_all();
 }
 module_init(ds5_module_init);
@@ -9973,4 +10898,4 @@ MODULE_AUTHOR("Guennadi Liakhovetski <guennadi.liakhovetski@intel.com>,\n\
 				Shikun Ding <shikun.ding@intel.com>,\n\
 				Dmitry Perchanov <dmitry.perchanov@intel.com>");
 MODULE_LICENSE("GPL v2");
-MODULE_VERSION("1.0.7.18");
+MODULE_VERSION("1.0.8.21");
