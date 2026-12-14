@@ -310,8 +310,8 @@ nvidia,p3701-0000
 ### Notes
 - Calibration format streams can be captured using the regular overlay — a separate `.calib` DTB is no longer required. Metadata is not populated while streaming in calibration format, but this no longer causes image corruption.
 
-### External Sync (fg12-16ch)
+### External Sync
 
-For multi-camera frame synchronization on the fg12-16ch board using TSC signal generators or an external signal source, see the [External Sync Guide](./docs/external-sync-fg12-16ch.md).
+For multi-camera frame synchronization, see the [External Sync Guide](./docs/external-sync.md). The max96712 and max96724 deserializers generate the sync signal themselves; the fg12-16ch overlays take it from the Orin TSC signal generators or an external signal source instead.
 
 ---
