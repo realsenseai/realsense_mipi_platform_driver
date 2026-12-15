@@ -233,6 +233,10 @@ struct ds5_dfu_dev {
 	enum dfu_state dfu_state_flag;
 	enum dfu_fw_state manifest_state;
 	bool manifest_complete;
+	u32 highest_fw_version;
+	bool dfu_exit_pending;
+	unsigned long dfu_exit_deadline;
+	struct task_struct *download_task;
 	unsigned char *dfu_msg;
 	u16 msg_write_once;
 	// unsigned char init_v4l_f; // need refactoring

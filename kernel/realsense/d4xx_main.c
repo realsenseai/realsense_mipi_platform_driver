@@ -314,6 +314,7 @@ struct ser_interface {
 #define PIPE_NOT_CONFIGURED	-1
 
 #define DFU_WAIT_RET_LEN 6
+#define DFU_STATUS_DOWNGRADE_LOCKED 9
 
 /*
  * Deadline for the D58x manifest wait; the manifest can legitimately take
@@ -338,7 +339,9 @@ struct ser_interface {
 
 /* I2C retry configuration */
 #define DS5_I2C_RETRY_COUNT	5
+#define DS5_I2C_LOGGED_RETRIES	(DS5_I2C_RETRY_COUNT - 1)
 #define DS5_I2C_RETRY_DELAY_US	5000
+#define DS5_DFU_DOWNLOAD_RETRY_MS	250
 
 /* DFU definition section */
 #define DFU_MAGIC_NUMBER "/0x01/0x02/0x03/0x04"
@@ -1168,10 +1171,28 @@ static int ds5_dfu_session_end(struct ds5 *state) { return 0; }
 static void ds5_fast_i2c_check(struct ds5 *state) { }
 #endif
 
+static bool ds5_i2c_should_retry(struct ds5 *state, int tries, unsigned long start)
+{
+	if (tries < DS5_I2C_RETRY_COUNT)
+		return true;
+	return READ_ONCE(state->dfu_dev.download_task) == current &&
+		time_before(jiffies, start + msecs_to_jiffies(DS5_DFU_DOWNLOAD_RETRY_MS));
+}
+
+static void ds5_i2c_window_note(struct ds5 *state, const char *func, u16 reg,
+				int tries, int ret, unsigned long start)
+{
+	if (!ret && tries > DS5_I2C_RETRY_COUNT)
+		dev_notice(&state->client->dev,
+			   "%s(): 0x%04x done on try %d, %u ms into the DFU retry window\n",
+			   func, reg, tries, jiffies_to_msecs(jiffies - start));
+}
+
 static int ds5_write(struct ds5 *state, u16 reg, u16 val)
 {
 	int ret;
 	int retry;
+	unsigned long start = 0;
 	u8 value[2];
 
 	value[1] = val >> 8;
@@ -1181,8 +1202,10 @@ static int ds5_write(struct ds5 *state, u16 reg, u16 val)
 			"%s(): writing to register: 0x%04x, value1: 0x%x, value2:0x%x\n",
 			__func__, reg, value[1], value[0]);
 
-	for (retry = 0; retry < DS5_I2C_RETRY_COUNT; retry++) {
+	for (retry = 0; ; retry++) {
 		ds5_dfu_read_lock(&ds5_io_sem);
+		if (!retry)
+			start = jiffies;
 		ret = ds5_check_i2c_access(state, true);
 		if (ret) {
 			ds5_dfu_read_unlock(&ds5_io_sem);
@@ -1190,20 +1213,20 @@ static int ds5_write(struct ds5 *state, u16 reg, u16 val)
 		}
 		ret = regmap_raw_write(state->regmap, reg, value, sizeof(value));
 		ds5_dfu_read_unlock(&ds5_io_sem);
-		if (ret == 0)
+		if (ret == 0 || !ds5_i2c_should_retry(state, retry + 1, start))
 			break;
-		if (retry < DS5_I2C_RETRY_COUNT - 1) {
+		if (retry < DS5_I2C_LOGGED_RETRIES)
 			dev_warn_ratelimited(&state->client->dev,
 				"%s(): i2c write retry %d, 0x%04x = 0x%x, err %d\n",
 				__func__, retry + 1, reg, val, ret);
-			usleep_range(DS5_I2C_RETRY_DELAY_US,
-				     DS5_I2C_RETRY_DELAY_US + 500);
-		}
+		usleep_range(DS5_I2C_RETRY_DELAY_US,
+			     DS5_I2C_RETRY_DELAY_US + 500);
 	}
+	ds5_i2c_window_note(state, __func__, reg, retry + 1, ret, start);
 	if (ret < 0)
 		dev_err_ratelimited(&state->client->dev,
 			"%s(): i2c write failed after %d retries, 0x%04x = 0x%x, err %d\n",
-			__func__, DS5_I2C_RETRY_COUNT, reg, val, ret);
+			__func__, retry + 1, reg, val, ret);
 	else if (state->dfu_dev.dfu_state_flag == DS5_DFU_IDLE)
 		dev_dbg(&state->client->dev, "%s(): i2c write 0x%04x: 0x%x\n",
 			__func__, reg, val);
@@ -1216,9 +1239,12 @@ static int ds5_raw_write(struct ds5 *state, u16 reg,
 {
 	int ret;
 	int retry;
+	unsigned long start = 0;
 
-	for (retry = 0; retry < DS5_I2C_RETRY_COUNT; retry++) {
+	for (retry = 0; ; retry++) {
 		ds5_dfu_read_lock(&ds5_io_sem);
+		if (!retry)
+			start = jiffies;
 		ret = ds5_check_i2c_access(state, true);
 		if (ret) {
 			ds5_dfu_read_unlock(&ds5_io_sem);
@@ -1226,20 +1252,20 @@ static int ds5_raw_write(struct ds5 *state, u16 reg,
 		}
 		ret = regmap_raw_write(state->regmap, reg, val, val_len);
 		ds5_dfu_read_unlock(&ds5_io_sem);
-		if (ret == 0)
+		if (ret == 0 || !ds5_i2c_should_retry(state, retry + 1, start))
 			break;
-		if (retry < DS5_I2C_RETRY_COUNT - 1) {
+		if (retry < DS5_I2C_LOGGED_RETRIES)
 			dev_warn_ratelimited(&state->client->dev,
 				"%s(): i2c raw write retry %d, 0x%04x size(%d), err %d\n",
 				__func__, retry + 1, reg, (int)val_len, ret);
-			usleep_range(DS5_I2C_RETRY_DELAY_US,
-				     DS5_I2C_RETRY_DELAY_US + 500);
-		}
+		usleep_range(DS5_I2C_RETRY_DELAY_US,
+			     DS5_I2C_RETRY_DELAY_US + 500);
 	}
+	ds5_i2c_window_note(state, __func__, reg, retry + 1, ret, start);
 	if (ret < 0)
 		dev_err_ratelimited(&state->client->dev,
 			"%s(): i2c raw write failed after %d retries, 0x%04x size(%d), err %d\n",
-			__func__, DS5_I2C_RETRY_COUNT, reg, (int)val_len, ret);
+			__func__, retry + 1, reg, (int)val_len, ret);
 	else if (state->dfu_dev.dfu_state_flag == DS5_DFU_IDLE)
 		dev_dbg(&state->client->dev,
 			"%s(): i2c raw write 0x%04x: %d bytes\n",
@@ -1252,9 +1278,12 @@ static int ds5_read(struct ds5 *state, u16 reg, u16 *val)
 {
 	int ret;
 	int retry;
+	unsigned long start = 0;
 
-	for (retry = 0; retry < DS5_I2C_RETRY_COUNT; retry++) {
+	for (retry = 0; ; retry++) {
 		ds5_dfu_read_lock(&ds5_io_sem);
+		if (!retry)
+			start = jiffies;
 		ret = ds5_check_i2c_access(state, true);
 		if (ret) {
 			ds5_dfu_read_unlock(&ds5_io_sem);
@@ -1262,20 +1291,20 @@ static int ds5_read(struct ds5 *state, u16 reg, u16 *val)
 		}
 		ret = regmap_raw_read(state->regmap, reg, val, 2);
 		ds5_dfu_read_unlock(&ds5_io_sem);
-		if (ret == 0)
+		if (ret == 0 || !ds5_i2c_should_retry(state, retry + 1, start))
 			break;
-		if (retry < DS5_I2C_RETRY_COUNT - 1) {
+		if (retry < DS5_I2C_LOGGED_RETRIES)
 			dev_warn_ratelimited(&state->client->dev,
 				"%s(): i2c read retry %d, 0x%04x, err %d\n",
 				__func__, retry + 1, reg, ret);
-			usleep_range(DS5_I2C_RETRY_DELAY_US,
-				     DS5_I2C_RETRY_DELAY_US + 500);
-		}
+		usleep_range(DS5_I2C_RETRY_DELAY_US,
+			     DS5_I2C_RETRY_DELAY_US + 500);
 	}
+	ds5_i2c_window_note(state, __func__, reg, retry + 1, ret, start);
 	if (ret < 0)
 		dev_err_ratelimited(&state->client->dev,
 			"%s(): i2c read failed after %d retries, 0x%04x, err %d\n",
-			__func__, DS5_I2C_RETRY_COUNT, reg, ret);
+			__func__, retry + 1, reg, ret);
 	else if (state->dfu_dev.dfu_state_flag == DS5_DFU_IDLE)
 		dev_dbg(&state->client->dev, "%s(): i2c read 0x%04x: 0x%x\n",
 			__func__, reg, *val);
@@ -1299,9 +1328,12 @@ int ds5_raw_read(struct ds5 *state, u16 reg, void *val, size_t val_len)
 {
 	int ret;
 	int retry;
+	unsigned long start = 0;
 
-	for (retry = 0; retry < DS5_I2C_RETRY_COUNT; retry++) {
+	for (retry = 0; ; retry++) {
 		ds5_dfu_read_lock(&ds5_io_sem);
+		if (!retry)
+			start = jiffies;
 		ret = ds5_check_i2c_access(state, true);
 		if (ret) {
 			ds5_dfu_read_unlock(&ds5_io_sem);
@@ -1309,20 +1341,20 @@ int ds5_raw_read(struct ds5 *state, u16 reg, void *val, size_t val_len)
 		}
 		ret = regmap_raw_read(state->regmap, reg, val, val_len);
 		ds5_dfu_read_unlock(&ds5_io_sem);
-		if (ret == 0)
+		if (ret == 0 || !ds5_i2c_should_retry(state, retry + 1, start))
 			break;
-		if (retry < DS5_I2C_RETRY_COUNT - 1) {
+		if (retry < DS5_I2C_LOGGED_RETRIES)
 			dev_warn_ratelimited(&state->client->dev,
 				"%s(): i2c raw read retry %d, 0x%04x size(%d), err %d\n",
 				__func__, retry + 1, reg, (int)val_len, ret);
-			usleep_range(DS5_I2C_RETRY_DELAY_US,
-				     DS5_I2C_RETRY_DELAY_US + 500);
-		}
+		usleep_range(DS5_I2C_RETRY_DELAY_US,
+			     DS5_I2C_RETRY_DELAY_US + 500);
 	}
+	ds5_i2c_window_note(state, __func__, reg, retry + 1, ret, start);
 	if (ret < 0)
 		dev_err_ratelimited(&state->client->dev,
 			"%s(): i2c raw read failed after %d retries, 0x%04x size(%d), err %d\n",
-			__func__, DS5_I2C_RETRY_COUNT, reg, (int)val_len, ret);
+			__func__, retry + 1, reg, (int)val_len, ret);
 
 	return ret;
 }
@@ -3989,6 +4021,7 @@ static int ds5_set_calibration_data(struct ds5 *state,
  */
 #define DS5_DFU_MAGIC_REG	0x5020
 #define DS5_DFU_MAGIC_LSW		0x0201  /* Lower 16 bits of 0x04030201 */
+#define DS5_DFU_EXIT_WAIT_MS	700
 
 static int ds5_wait_device_type(struct ds5 *state, u16 *dev_type)
 {
@@ -9701,6 +9734,14 @@ static int ds5_dfu_switch_to_dfu(struct ds5 *state)
 	return ret;
 };
 
+/* D4xx-only DFU rules. WAIT_RESET is the D58x hint from init or detach. */
+static bool ds5_dfu_is_d4xx(struct ds5 *state)
+{
+	return !ds5_is_d58x(state) &&
+		state->dfu_dev.manifest_state != dfuMANIFEST_WAIT_RESET &&
+		!of_device_is_compatible(state->client->dev.of_node, "realsense,d5xx");
+}
+
 static int ds5_dfu_wait_for_get_dfu_status(struct ds5 *state,
 		enum dfu_fw_state exp_state)
 {
@@ -9736,7 +9777,16 @@ static int ds5_dfu_wait_for_get_dfu_status(struct ds5 *state,
 		if (dfu_asw_buf[0]) {
 			dev_err(&state->client->dev,
 					"%s(): Wrong dfu_status (%d)\n", __func__, dfu_asw_buf[0]);
-			return -EINVAL;
+			if (dfu_asw_buf[0] != DFU_STATUS_DOWNGRADE_LOCKED ||
+			    !ds5_dfu_is_d4xx(state))
+				return -EINVAL;
+			dev_err(&state->client->dev,
+				"%s(): image rejected: DFU downgrade counter at its limit, only FW newer than %u.%u.%u.%u is accepted\n",
+				__func__, (state->dfu_dev.highest_fw_version >> 24) & 0xff,
+				(state->dfu_dev.highest_fw_version >> 16) & 0xff,
+				(state->dfu_dev.highest_fw_version >> 8) & 0xff,
+				state->dfu_dev.highest_fw_version & 0xff);
+			return -EPERM;
 		}
 		dfu_wr_wait_msec = (((unsigned int)dfu_asw_buf[3]) << 16)
 						| (((unsigned int)dfu_asw_buf[2]) << 8)
@@ -9810,6 +9860,7 @@ static int ds5_dfu_detach(struct ds5 *state)
 	if (!ret && fw_major >= DS5_D58X_FW_MAJOR_MIN &&
 	    fw_major <= DS5_D58X_FW_MAJOR_MAX)
 		state->dfu_dev.manifest_state = dfuMANIFEST_WAIT_RESET;
+	state->dfu_dev.highest_fw_version = buf.FW_highestVersion;
 	return ret;
 };
 
@@ -9859,6 +9910,21 @@ e_dfu_read_failed:
 	return ret;
 };
 
+static void ds5_dfu_arm_exit_wait(struct ds5 *state)
+{
+	state->dfu_dev.dfu_exit_deadline = jiffies + msecs_to_jiffies(DS5_DFU_EXIT_WAIT_MS);
+	state->dfu_dev.dfu_exit_pending = true;
+}
+
+/* The D4xx DFU recovers from errors itself; 0x5010 is a DFU register only in its bootloader. */
+static void ds5_dfu_clear_status(struct ds5 *state)
+{
+	ds5_dfu_arm_exit_wait(state);
+	state->dfu_dev.dfu_state_flag = DS5_DFU_ERROR;
+	if (!ds5_dfu_is_d4xx(state) && !ds5_write(state, 0x5010, 0x0))
+		state->dfu_dev.dfu_state_flag = DS5_DFU_IDLE;
+}
+
 /* Confirm manifestation, then release this camera's clock session.
  * The caller must hold state->lock; other DFU owners keep the bus fast.
  */
@@ -9872,8 +9938,10 @@ static int ds5_dfu_finalize_download(struct ds5 *state)
 		ret = ds5_dfu_wait_for_get_dfu_status(state, manifest_state);
 	if (!ret)
 		state->dfu_dev.dfu_state_flag = DS5_DFU_DONE;
-	if (!ret)
+	if (!ret) {
 		WRITE_ONCE(state->dfu_dev.manifest_complete, true);
+		ds5_dfu_arm_exit_wait(state);
+	}
 
 	if (!ret) {
 		restore = ds5_dfu_session_end(state);
@@ -9936,6 +10004,8 @@ static ssize_t ds5_dfu_device_write(struct file *flip,
 		unsigned int dfu_full_blocks = len / DFU_BLOCK_SIZE;
 		unsigned int dfu_part_blocks = len % DFU_BLOCK_SIZE;
 
+		if (ds5_dfu_is_d4xx(state))
+			WRITE_ONCE(state->dfu_dev.download_task, current);
 		while (dfu_full_blocks--) {
 			if (copy_from_user(state->dfu_dev.dfu_msg, buffer, DFU_BLOCK_SIZE)) {
 				ret = -EFAULT;
@@ -9967,6 +10037,7 @@ static ssize_t ds5_dfu_device_write(struct file *flip,
 		if (len)
 			dev_notice(&state->client->dev, "%s(): DFU block (%d) bytes written\n",
 				__func__, (int)len);
+		WRITE_ONCE(state->dfu_dev.download_task, NULL);
 		break;
 	}
 	default:
@@ -9980,14 +10051,58 @@ static ssize_t ds5_dfu_device_write(struct file *flip,
 	return len;
 
 dfu_write_error:
-	state->dfu_dev.dfu_state_flag = DS5_DFU_ERROR;
-	// Reset DFU device to IDLE states
-	if (!ds5_write(state, 0x5010, 0x0))
-		state->dfu_dev.dfu_state_flag = DS5_DFU_IDLE;
+	WRITE_ONCE(state->dfu_dev.download_task, NULL);
+	ds5_dfu_clear_status(state);
 	ds5_dfu_session_end(state);
 	mutex_unlock(&state->lock);
 	return ret;
 };
+
+/* Caller holds state->lock; trylock, since a camera reset holds hwmc_lock for seconds. */
+static int ds5_dfu_redetect(struct ds5 *state)
+{
+	struct ds5_dev *dev = state->ds5_dev;
+	u16 magic = 0;
+	long wait;
+	int ret;
+
+	if (!dev || !ds5_dfu_is_d4xx(state))
+		return 0;
+	if (!mutex_trylock(&dev->hwmc_lock))
+		goto busy;
+	ret = ds5_read_poll(state, DS5_DFU_MAGIC_REG, &magic);
+	wait = (long)(state->dfu_dev.dfu_exit_deadline - jiffies);
+	if (!ret && magic == DS5_DFU_MAGIC_LSW && state->dfu_dev.dfu_exit_pending &&
+	    wait > 0) {
+		mutex_unlock(&dev->hwmc_lock);
+		msleep(jiffies_to_msecs(wait));
+		if (!mutex_trylock(&dev->hwmc_lock))
+			goto busy;
+		ret = ds5_read_poll(state, DS5_DFU_MAGIC_REG, &magic);
+	}
+	if (!ret || wait <= 0)
+		state->dfu_dev.dfu_exit_pending = false;
+	if (!ret && magic == DS5_DFU_MAGIC_LSW &&
+	    state->dfu_dev.dfu_state_flag != DS5_DFU_RECOVERY) {
+		dev_warn(&state->client->dev,
+			 "%s(): device in DFU/recovery mode\n", __func__);
+		/* Back in the bootloader: stream state and in-flight HWMC commands are stale. */
+		atomic_inc(ds5_get_reset_gen(state));
+		ds5_reset_streaming_flags(dev);
+		state->dfu_dev.dfu_state_flag = DS5_DFU_RECOVERY;
+	} else if (!ret && magic != DS5_DFU_MAGIC_LSW &&
+		   state->dfu_dev.dfu_state_flag == DS5_DFU_RECOVERY) {
+		dev_info(&state->client->dev,
+			 "%s(): device left DFU/recovery mode\n", __func__);
+		state->dfu_dev.dfu_state_flag = DS5_DFU_IDLE;
+	}
+	mutex_unlock(&dev->hwmc_lock);
+	if (!ret)
+		return 0;
+busy:
+	/* A stale mark would send detach into an unbounded poll. */
+	return state->dfu_dev.dfu_state_flag == DS5_DFU_RECOVERY ? -EBUSY : 0;
+}
 
 static int ds5_dfu_device_open(struct inode *inode, struct file *file)
 {
@@ -10031,6 +10146,14 @@ static int ds5_dfu_device_open(struct inode *inode, struct file *file)
 			return ret;
 		}
 	}
+	ret = ds5_dfu_redetect(state);
+	if (ret) {
+		ds5_dfu_session_end(state);
+		devm_kfree(&state->client->dev, state->dfu_dev.dfu_msg);
+		state->dfu_dev.dfu_msg = NULL;
+		mutex_unlock(&state->lock);
+		return ret;
+	}
 	/* A failed open has no release callback: preserve its entry state. */
 	if (state->dfu_dev.dfu_state_flag != DS5_DFU_RECOVERY)
 		state->dfu_dev.dfu_state_flag = DS5_DFU_OPEN;
@@ -10051,13 +10174,12 @@ static int ds5_dfu_device_flush(struct file *file, fl_owner_t id)
 	 * aligned image because userspace may split it across multiple writes.
 	 */
 	if (state->dfu_dev.dfu_state_flag == DS5_DFU_IN_PROGRESS) {
+		if (ds5_dfu_is_d4xx(state))
+			WRITE_ONCE(state->dfu_dev.download_task, current);
 		ret = ds5_dfu_finalize_download(state);
-		if (ret < 0) {
-			state->dfu_dev.dfu_state_flag = DS5_DFU_ERROR;
-			/* Reset the DFU device to IDLE, matching the write error path. */
-			if (!ds5_write(state, 0x5010, 0x0))
-				state->dfu_dev.dfu_state_flag = DS5_DFU_IDLE;
-		}
+		WRITE_ONCE(state->dfu_dev.download_task, NULL);
+		if (ret < 0)
+			ds5_dfu_clear_status(state);
 	}
 	if (ret)
 		ds5_dfu_session_end(state);
@@ -10819,8 +10941,7 @@ static void ds5_remove(struct i2c_client *c)
 	if (state->vcc)
 		regulator_disable(state->vcc);
 
-	if (state->dfu_dev.dfu_state_flag != DS5_DFU_RECOVERY && \
-		 state->mux.sd.subdev.v4l2_dev) {
+	if (state->mux.sd.subdev.v4l2_dev) {
 #ifdef CONFIG_SYSFS
 		sysfs_remove_group(&c->dev.kobj, &ds5_attr_group);
 #endif
