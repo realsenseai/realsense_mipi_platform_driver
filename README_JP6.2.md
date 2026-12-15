@@ -196,6 +196,14 @@ sudo ln -s /boot/initrd.img-5.15.148-tegra /boot/initrd
     | `tegra234-camera-d4xx-overlay-fg12-16ch-cams-0-1-2-3-d5xx.dtbo` | Fangzhu fg12-16ch board with four D5xx cameras on cam0, cam1, cam2 & cam3 (links 0-3, 4-lane, max96717 serializers) - all four links of the first deserializer |
     | `tegra234-camera-d4xx-overlay-fg12-16ch-cams-0-1-d5xx-d4xx.dtbo` | Fangzhu fg12-16ch board with a D5xx on cam0 (link 0, 4-lane) and a D4xx/D457 on cam1 (link 1, mixed 2-lane camera / 4-lane deserializer-to-Jetson) sharing one deserializer |
     | `tegra234-camera-d4xx-overlay-fg12-16ch-cams-0-1-2-3-d5xx-3d4xx.dtbo` | Fangzhu fg12-16ch board with a D5xx on cam0 (link 0, 4-lane, max96717 serializer) and three D4xx/D457 on cam1, cam2 & cam3 (links 1-3, mixed 2-lane camera / 4-lane deserializer-to-Jetson) - all four links of the first deserializer |
+    | `tegra234-camera-d4xx-overlay-fg12-16ch-v1.2.dtbo` | Fangzhu fg12-16ch **v1.2** board, cameras as `tegra234-camera-d4xx-overlay-fg12-16ch.dtbo` (CSI clock from deserializer PHY0) |
+    | `tegra234-camera-d4xx-overlay-fg12-16ch-v1.2-d5xx.dtbo` | Fangzhu fg12-16ch **v1.2** board, cameras as `tegra234-camera-d4xx-overlay-fg12-16ch-d5xx.dtbo` (CSI clock from deserializer PHY0) |
+    | `tegra234-camera-d4xx-overlay-fg12-16ch-v1.2-cams-0-1.dtbo` | Fangzhu fg12-16ch **v1.2** board, cameras as `tegra234-camera-d4xx-overlay-fg12-16ch-cams-0-1.dtbo` (CSI clock from deserializer PHY0) |
+    | `tegra234-camera-d4xx-overlay-fg12-16ch-v1.2-cams-0-1-d5xx.dtbo` | Fangzhu fg12-16ch **v1.2** board, cameras as `tegra234-camera-d4xx-overlay-fg12-16ch-cams-0-1-d5xx.dtbo` (CSI clock from deserializer PHY0) |
+    | `tegra234-camera-d4xx-overlay-fg12-16ch-v1.2-cams-0-1-d5xx-d4xx.dtbo` | Fangzhu fg12-16ch **v1.2** board, cameras as `tegra234-camera-d4xx-overlay-fg12-16ch-cams-0-1-d5xx-d4xx.dtbo` (CSI clock from deserializer PHY0) |
+    | `tegra234-camera-d4xx-overlay-fg12-16ch-v1.2-cams-0-1-2-3.dtbo` | Fangzhu fg12-16ch **v1.2** board, cameras as `tegra234-camera-d4xx-overlay-fg12-16ch-cams-0-1-2-3.dtbo` (CSI clock from deserializer PHY0) |
+    | `tegra234-camera-d4xx-overlay-fg12-16ch-v1.2-cams-0-1-2-3-d5xx.dtbo` | Fangzhu fg12-16ch **v1.2** board, cameras as `tegra234-camera-d4xx-overlay-fg12-16ch-cams-0-1-2-3-d5xx.dtbo` (CSI clock from deserializer PHY0) |
+    | `tegra234-camera-d4xx-overlay-fg12-16ch-v1.2-cams-0-1-2-3-d5xx-3d4xx.dtbo` | Fangzhu fg12-16ch **v1.2** board, cameras as `tegra234-camera-d4xx-overlay-fg12-16ch-cams-0-1-2-3-d5xx-3d4xx.dtbo` (CSI clock from deserializer PHY0) |
     | `tegra234-camera-d4xx-overlay-fg12-16ch-PWR-only.dtbo` | Fangzhu fg12-16ch board ONLY POWER GPIOS (driver will not be probed) - for development use |
     | `tegra234-camera-d4xx-overlay-advantech.dtbo` | Advantech board with one camera connected to bottom right of the left port |
     | `tegra234-camera-d4xx-overlay-avermedia.dtbo` | AverMedia board with one camera connected to bottom right of the right port |
@@ -302,8 +310,8 @@ nvidia,p3701-0000
 ### Notes
 - Calibration format streams can be captured using the regular overlay — a separate `.calib` DTB is no longer required. Metadata is not populated while streaming in calibration format, but this no longer causes image corruption.
 
-### External Sync (fg12-16ch)
+### External Sync
 
-For multi-camera frame synchronization on the fg12-16ch board using TSC signal generators or an external signal source, see the [External Sync Guide](./docs/external-sync-fg12-16ch.md).
+For multi-camera frame synchronization, see the [External Sync Guide](./docs/external-sync.md). The max96712 and max96724 deserializers generate the sync signal themselves; the fg12-16ch overlays take it from the Orin TSC signal generators or an external signal source instead.
 
 ---
