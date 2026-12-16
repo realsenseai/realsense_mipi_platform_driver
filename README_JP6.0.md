@@ -180,6 +180,8 @@ sudo ln -s /boot/initrd.img-5.15.136-tegra /boot/initrd
     | `tegra234-camera-d4xx-overlay-fg12-4ch-cams-0-1-2-3-d5xx.dtbo` | Fangzhu fg12-4ch board (Orin Nano) with four D5xx cameras on links A, B, C & D (4-lane, max96717 serializers) - all four links of the deserializer |
     | `tegra234-camera-d4xx-overlay-fg12-4ch-cams-0-1-2-3-d5xx-3d4xx.dtbo` | Fangzhu fg12-4ch board (Orin Nano) with a D5xx on cam0 (link A, 4-lane, max96717 serializer) and three D4xx/D457 on cam1, cam2 & cam3 (links B, C & D, mixed 2-lane camera / 4-lane deserializer-to-Jetson) - all four links of the deserializer |
     | `tegra234-camera-d4xx-overlay-fg24-4ch.dtbo` | Fangzhu fg24-4ch board (Orin Nano, max96724 deserializer in pixel mode) with a single D4xx/D457 camera (max9295 serializer, 2-lane camera / 4-lane deserializer-to-Jetson) connected to link A. The max96724 has four video pipes, so at most four streams run at once |
+    | `tegra234-camera-d4xx-overlay-fg24-4ch-d5xx-pixel.dtbo` | Fangzhu fg24-4ch board (Orin Nano, max96724 deserializer in pixel mode) with a single D5xx/D585 camera (max96717 serializer, 4-lane end to end) connected to link A. The camera's four streams share one video pipe, leaving three pipes for D4xx streams |
+    | `tegra234-camera-d4xx-overlay-fg24-4ch-cams-0-1-d5xx-d4xx.dtbo` | Fangzhu fg24-4ch board (Orin Nano, max96724 deserializer in pixel mode) with a D5xx/D585 on link A (max96717 serializer, 4-lane) and a D4xx/D457 on link B (max9295 serializer, 2-lane camera / 4-lane deserializer-to-Jetson at 2000 Mbps/lane). The D5xx takes one video pipe for all its streams, so up to three D4xx streams run beside it |
     | `tegra234-camera-d4xx-overlay-fg12-12ch.dtbo` | Fangzhu fg12-12ch board with a single D4xx/D457 camera connected to cam0 (link 0 of the first deserializer) |
     | `tegra234-camera-d4xx-overlay-fg12-12ch-d5xx.dtbo` | Fangzhu fg12-12ch board with a single D5xx camera (max96717 serializer, 4-lane) connected to cam0 |
     | `tegra234-camera-d4xx-overlay-fg12-12ch-cams-0-1.dtbo` | Fangzhu fg12-12ch board with two D4xx/D457 cameras on cam0 & cam1 (links 0 & 1) sharing one deserializer |
@@ -310,8 +312,8 @@ nvidia,p3701-0000
 ### Notes
 - Calibration format streams can be captured using the regular overlay — a separate `.calib` DTB is no longer required. Metadata is not populated while streaming in calibration format, but this no longer causes image corruption.
 
-### External Sync (fg12-16ch)
+### External Sync
 
-For multi-camera frame synchronization on the fg12-16ch board using TSC signal generators or an external signal source, see the [External Sync Guide](./docs/external-sync-fg12-16ch.md).
+For multi-camera frame synchronization, see the [External Sync Guide](./docs/external-sync.md). The max96712 and max96724 deserializers generate the sync signal themselves; the fg12-16ch overlays take it from the Orin TSC signal generators or an external signal source instead.
 
 ---
