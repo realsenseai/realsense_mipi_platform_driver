@@ -334,7 +334,7 @@ struct ser_interface {
  * flight; a shorter budget makes the HWMC falsely time out (-110 to the host).
  */
 #define DS5_HWMC_MAX_TIME	2000
-/* RSDEV-17228: tries for a command that D58x firmware reports as not run */
+/* RSDEV-17228: tries for a command the firmware reports as DS5_HWMC_ERR_NOT_RUN */
 #define DS5_HWMC_MAX_TRIES	10
 #define MAX_DS5_CONFIG_RETRIES	5
 
@@ -3290,7 +3290,8 @@ enum DS5_HWMC_ERR {
 	DS5_HWMC_ERR_CMD     = -1,
 	DS5_HWMC_ERR_PARAM   = -6,
 	DS5_HWMC_ERR_NODATA  = -21,
-	DS5_HWMC_ERR_NOT_RUN = -70,	/* D58x: lost on the link before it ran */
+	/* Lost on the link before it ran. D58x FW with soc-rs-soc-io-drivers#1043. */
+	DS5_HWMC_ERR_NOT_RUN = -70,
 	DS5_HWMC_ERR_UNKNOWN = -64,
 	DS5_HWMC_ERR_LAST,
 };
@@ -3426,8 +3427,10 @@ static int ds5_hwmc_send(struct ds5 *state,
  *
  * RSDEV-17228: an I2C access truncated on the GMSL link can lose a command.
  * Repeating that one access cannot recover it, only a new DATA write can. D58x
- * firmware answers DS5_HWMC_ERR_NOT_RUN when the command did not run, so any
- * command can be sent again. Any other error may come from a command that ran.
+ * firmware with soc-rs-soc-io-drivers#1043 answers DS5_HWMC_ERR_NOT_RUN when the
+ * command did not run, so any command can be sent again. Older firmware never
+ * sends it, so nothing is repeated there. Any other error may come from a
+ * command that ran.
  */
 static int ds5_hwmc_run(struct ds5 *state, u16 cmd_len,
 			const struct hwm_cmd *cmd, int *fw_error)
