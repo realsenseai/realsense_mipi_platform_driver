@@ -106,6 +106,16 @@ int max96724_reset_control(struct device *dev, struct device *s_dev);
 int max96724_recover_link(struct device *dev, struct device *ser_dev, u32 link);
 
 /**
+ * @brief  Reports whether link setup skipped a link that did not lock.
+ *
+ * @param  [in]  dev          The deserializer device handle.
+ * @param  [in]  link         The GMSL link index.
+ *
+ * @return  true if the link is kept disabled, false otherwise.
+ */
+bool max96724_link_skipped(struct device *dev, u32 link);
+
+/**
  * @brief  Registers a source sensor device with the deserializer.
  *
  * @param  [in]  dev          The deserializer device handle.

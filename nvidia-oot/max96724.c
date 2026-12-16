@@ -192,7 +192,7 @@ struct max96724 {
 	struct regulator *vdd_cam_1v2;
 	u8 link_speed;  /* DT-configurable: 3 or 6 Gbps */
 	u8 link_mask;
-	/* Links in link_mask that did not lock at setup; kept disabled. */
+	/* Links in link_mask that did not lock at the last setup; kept disabled. */
 	u8 unlocked_link_mask;
 	bool poc_enabled; /* FG24-4CH board POC/IO enable applied once */
 	bool datapath_retriggered;
@@ -399,7 +399,6 @@ static void max96724_reset_ctx(struct max96724 *priv)
 	unsigned int i;
 
 	priv->link_setup = false;
-	priv->unlocked_link_mask = 0;
 	priv->num_src_found = 0;
 	max96724_pipes_reset(priv);
 	for (i = 0; i < priv->num_src; i++) {
@@ -444,7 +443,6 @@ static int max96724_reset_all(struct device *dev, struct max96724 *priv)
 	msleep(200);
 	priv->poc_enabled = false;
 	priv->link_setup = false;
-	priv->unlocked_link_mask = 0;
 	priv->fsync_links = 0;
 	priv->fsync_period = 0;
 
@@ -691,6 +689,9 @@ int max96724_power_on(struct device *dev)
 			usleep_range(30, 50);
 			gpiod_set_value_cansleep(priv->reset_gpio, 1);
 			usleep_range(30, 50);
+			/* The pulse clears PoC and serializer addresses, as RESET_ALL does. */
+			priv->poc_enabled = false;
+			priv->link_setup = false;
 		} else if (max96724_reset_all(dev, priv)) {
 			dev_warn(dev, "RESET_ALL failed\n");
 		}
@@ -813,6 +814,7 @@ static int max96724_assign_serializer_addresses(struct device *dev)
 	if (err)
 		return err;
 
+	priv->unlocked_link_mask = 0;
 	for (link = 0; link < MAX96724_MAX_LINKS; link++) {
 		u8 target_addr;
 
@@ -924,6 +926,8 @@ int max96724_recover_link(struct device *dev, struct device *ser_dev, u32 link)
 			}
 		}
 	}
+	if (!err)
+		priv->unlocked_link_mask &= ~BIT(link);
 
 	restore_err = max96724_enable_links(dev, max96724_active_links(priv),
 					    false);
@@ -967,6 +971,21 @@ ret:
 	return err;
 }
 EXPORT_SYMBOL(max96724_setup_link);
+
+bool max96724_link_skipped(struct device *dev, u32 link)
+{
+	struct max96724 *priv = dev_get_drvdata(dev);
+	bool skipped;
+
+	if (link >= MAX96724_MAX_LINKS)
+		return false;
+
+	mutex_lock(&priv->lock);
+	skipped = priv->link_setup && (priv->unlocked_link_mask & BIT(link));
+	mutex_unlock(&priv->lock);
+	return skipped;
+}
+EXPORT_SYMBOL(max96724_link_skipped);
 
 int max96724_setup_control(struct device *dev, struct device *s_dev)
 {

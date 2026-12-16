@@ -82,6 +82,8 @@ struct dser_interface {
 	int (*setup_control)(struct device *dev, struct device *s_dev);
 	int (*reset_control)(struct device *dev, struct device *s_dev);
 	int (*recover_link)(struct device *dev, struct device *ser_dev, u32 link);
+	/* True for a link that did not lock at setup; NULL if links never skip. */
+	bool (*link_skipped)(struct device *dev, u32 link);
 	/* Slave/release one link to the deserializer's own FSYNC generator.
 	 * The generator is shared, so it stops with the last slaved link. */
 	int (*setup_fsync)(struct device *dev, u32 link, u32 fps);
@@ -595,6 +597,7 @@ static const struct dser_interface max96724_interface = {
 	.setup_control = max96724_setup_control,
 	.reset_control = max96724_reset_control,
 	.recover_link = max96724_recover_link,
+	.link_skipped = max96724_link_skipped,
 	.setup_fsync = max96724_setup_fsync,
 	.disable_fsync = max96724_disable_fsync,
 	.sdev_register = max96724_sdev_register,
@@ -7294,6 +7297,14 @@ static int ds5_gmsl_serdes_setup(struct ds5 *state)
 			goto error;
 		}
 		msleep(100);
+	}
+
+	/* No serializer answers on a skipped link: fail now, not defer forever. */
+	if (state->dser_ops->link_skipped &&
+	    state->dser_ops->link_skipped(state->dser_dev, state->gmsl_link)) {
+		dev_err(dev, "GMSL link %u has no serializer\n", state->gmsl_link);
+		err = -ENODEV;
+		goto error;
 	}
 
 	attempts = (DS5_SERDES_STARTUP_TIMEOUT_MS +
