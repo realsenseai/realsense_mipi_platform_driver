@@ -3191,6 +3191,12 @@ enum ds5_ae_type {
 #define D500_CAMERA_CID_TEMPORAL	(DS5_CAMERA_CID_BASE + 51)
 /* USB depth XU 0x10: single R/W control. */
 #define D500_CAMERA_CID_ALIGNED_DEPTH	(DS5_CAMERA_CID_BASE + 55)
+/* USB depth XU 0x1C. Its GET_DEF template has a window of its own, which a
+ * control record cannot name.
+ */
+#define D500_CAMERA_CID_GLOBAL_INTENT	(DS5_CAMERA_CID_BASE + 65)
+#define D500_INTENT_DEFAULT_BASE	0x7800
+#define D500_INTENT_DEFAULT_SIZE	1024
 #define D500_MINZ_XU_BASE		0x4500
 #define D500_DECIMATION_XU_BASE		0x4540
 #define D500_TEMPORAL_XU_BASE		0x4568
@@ -4705,11 +4711,36 @@ static int ds5_ctrl_uvc_errno(u16 code)
 	}
 }
 
+/* Global Intent (§8.1): a malformed request is EINVAL and a rule rejection
+ * ERANGE, so the write result alone gives the category.
+ */
+static int ds5_ctrl_intent_errno(u16 code)
+{
+	switch (code) {
+	case 2:		/* wrong state */
+		return -EBUSY;
+	case 4:		/* malformed or incomplete */
+		return -EINVAL;
+	case 7:		/* read-only */
+		return -EACCES;
+	case 8:		/* rule rejection */
+		return -ERANGE;
+	default:
+		return ds5_ctrl_uvc_errno(code);
+	}
+}
+
+static bool ds5_ctrl_is_global_intent(struct ds5 *state, u32 cid)
+{
+	return cid == D500_CAMERA_CID_GLOBAL_INTENT && ds5_is_d58x(state);
+}
+
 /* An asynchronous result (§8.1, §13 B1a/B2): the sequence word advancing past
  * seq0 makes the status this write's; a refusal carries its UVC code beside
  * it. An advance that still reads WIP was another write completing first.
  */
-static int ds5_ctrl_seq_status(struct ds5 *state, u16 status_addr, u16 seq0)
+static int ds5_ctrl_seq_status(struct ds5 *state, u16 status_addr, u16 seq0,
+			       bool intent)
 {
 	unsigned long timeout = jiffies + msecs_to_jiffies(DS5_HWMC_MAX_TIME);
 	u16 seq, status = RS_CTRL_STATUS_WIP, code;
@@ -4738,7 +4769,8 @@ static int ds5_ctrl_seq_status(struct ds5 *state, u16 status_addr, u16 seq0)
 	dev_dbg(&state->client->dev, "%s(): 0x%04x reports %u, code %u\n",
 		__func__, status_addr, status, code);
 	if (code)
-		return ds5_ctrl_uvc_errno(code);
+		return intent ? ds5_ctrl_intent_errno(code) :
+				ds5_ctrl_uvc_errno(code);
 	return status == RS_CTRL_STATUS_BUSY ? -EBUSY : -EIO;
 }
 
@@ -4852,7 +4884,8 @@ static int ds5_ctrl_reg_set(struct ds5 *state, const struct ds5_desc_ctrl *c,
 		}
 	}
 	if (!ret && c->status_addr)
-		ret = ds5_ctrl_seq_status(state, c->status_addr, seq0);
+		ret = ds5_ctrl_seq_status(state, c->status_addr, seq0,
+					 ds5_ctrl_is_global_intent(state, c->cid));
 	mutex_unlock(&state->ds5_dev->lock);
 	return ret;
 }
@@ -7477,6 +7510,63 @@ static bool ds5_ctrl_hooked_shape_ok(const struct ds5_desc_ctrl *c)
 	}
 }
 
+/* The V4L2 core fills an array default from one scalar. Replacing init()
+ * alone makes V4L2_CTRL_WHICH_DEF_VAL return the camera's template.
+ */
+static void ds5_intent_default_init(const struct v4l2_ctrl *ctrl, u32 idx,
+				    union v4l2_ctrl_ptr ptr)
+{
+	const struct ds5_sensor *sensor = ctrl->priv;
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+	/* called once to fill from idx to the end, not once per element */
+	if (idx < ctrl->elems)
+		memcpy(ptr.p_u8 + idx, sensor->intent_default + idx,
+		       ctrl->elems - idx);
+#else
+	ptr.p_u8[idx] = sensor->intent_default[idx];
+#endif
+}
+
+static int ds5_intent_fetch_default(struct ds5 *state,
+				    const struct ds5_desc_ctrl *c,
+				    struct ds5_sensor *sensor)
+{
+	u8 *data;
+	int ret;
+
+	if (c->transport != RS_CTRL_XPORT_REG || c->type != V4L2_CTRL_TYPE_U8 ||
+	    c->elems != D500_INTENT_DEFAULT_SIZE || c->elems != c->reg.extent)
+		return -EINVAL;
+	ret = ds5_ctrl_reg_size(state, c, false);
+	if (ret)
+		return ret;
+	data = kzalloc(c->reg.extent, GFP_KERNEL);
+	if (!data)
+		return -ENOMEM;
+	ret = ds5_raw_read(state, D500_INTENT_DEFAULT_BASE, data,
+			   c->reg.extent);
+	if (!ret && (!data[0] || data[0] == D500_GMSL_READ_FILL_BYTE)) {
+		size_t offset;
+
+		for (offset = 1; offset < c->reg.extent; ++offset)
+			if (data[offset] != data[0])
+				break;
+		if (offset == c->reg.extent)
+			ret = -ENODATA;
+	}
+	if (!ret && !sensor->intent_default) {
+		sensor->intent_default = devm_kzalloc(&state->client->dev,
+						      c->reg.extent, GFP_KERNEL);
+		if (!sensor->intent_default)
+			ret = -ENOMEM;
+	}
+	if (!ret)
+		memcpy(sensor->intent_default, data, c->reg.extent);
+	kfree(data);
+	return ret;
+}
+
 static struct v4l2_ctrl *ds5_ctrl_new_from_desc(struct ds5 *state,
 						struct v4l2_ctrl_handler *hdl,
 						struct ds5_sensor *sensor,
@@ -7496,6 +7586,7 @@ static struct v4l2_ctrl *ds5_ctrl_new_from_desc(struct ds5 *state,
 		.qmenu = c->qmenu,
 	};
 	struct v4l2_ctrl *ctrl;
+	bool intent = ds5_ctrl_is_global_intent(state, c->cid);
 	int saved = hdl->error;
 
 	if (!ds5_ctrl_hooked_shape_ok(c)) {
@@ -7504,9 +7595,27 @@ static struct v4l2_ctrl *ds5_ctrl_new_from_desc(struct ds5 *state,
 			 c->name, c->cid, c->type, c->elems);
 		return NULL;
 	}
+	if (intent) {
+		int ret = ds5_intent_fetch_default(state, c, sensor);
+
+		/* registered without it, WHICH_DEF_VAL would return zeros */
+		if (ret) {
+			dev_warn(&state->client->dev,
+				 "control descriptor: %s (0x%x) default template unavailable (%d)\n",
+				 c->name, c->cid, ret);
+			return NULL;
+		}
+	}
 	if (c->elems > 1 || c->type >= V4L2_CTRL_COMPOUND_TYPES)
 		cfg.dims[0] = c->elems;
 	ctrl = v4l2_ctrl_new_custom(hdl, &cfg, sensor);
+	if (ctrl && intent) {
+		sensor->intent_type_ops = *ctrl->type_ops;
+		sensor->intent_type_ops.init = ds5_intent_default_init;
+		ctrl->type_ops = &sensor->intent_type_ops;
+		memcpy(ctrl->p_cur.p_u8, sensor->intent_default, c->elems);
+		memcpy(ctrl->p_new.p_u8, sensor->intent_default, c->elems);
+	}
 	if (!ctrl)
 		dev_warn(&state->client->dev,
 			 "control descriptor: %s (0x%x) not registered (%d)\n",
