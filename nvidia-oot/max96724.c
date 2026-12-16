@@ -192,6 +192,8 @@ struct max96724 {
 	struct regulator *vdd_cam_1v2;
 	u8 link_speed;  /* DT-configurable: 3 or 6 Gbps */
 	u8 link_mask;
+	/* Links in link_mask that did not lock at setup; kept disabled. */
+	u8 unlocked_link_mask;
 	bool poc_enabled; /* FG24-4CH board POC/IO enable applied once */
 	bool datapath_retriggered;
 	u8 retriggered_pipe_mask;
@@ -366,6 +368,11 @@ static int max96724_get_sdev_idx_locked(struct max96724 *priv,
 	return 0;
 }
 
+static u8 max96724_active_links(struct max96724 *priv)
+{
+	return priv->link_mask & ~priv->unlocked_link_mask;
+}
+
 static void max96724_pipes_reset(struct max96724 *priv)
 {
 	/*
@@ -392,6 +399,7 @@ static void max96724_reset_ctx(struct max96724 *priv)
 	unsigned int i;
 
 	priv->link_setup = false;
+	priv->unlocked_link_mask = 0;
 	priv->num_src_found = 0;
 	max96724_pipes_reset(priv);
 	for (i = 0; i < priv->num_src; i++) {
@@ -436,6 +444,7 @@ static int max96724_reset_all(struct device *dev, struct max96724 *priv)
 	msleep(200);
 	priv->poc_enabled = false;
 	priv->link_setup = false;
+	priv->unlocked_link_mask = 0;
 	priv->fsync_links = 0;
 	priv->fsync_period = 0;
 
@@ -816,6 +825,14 @@ static int max96724_assign_serializer_addresses(struct device *dev)
 			break;
 
 		err = max96724_wait_link_lock(dev, link);
+		if (err == -ETIMEDOUT) {
+			/* An empty link must not take the cameras on other links down. */
+			priv->unlocked_link_mask |= BIT(link);
+			dev_warn(dev, "GMSL link %c skipped: no serializer locked\n",
+				 'A' + link);
+			err = 0;
+			continue;
+		}
 		if (err)
 			break;
 
@@ -849,7 +866,11 @@ static int max96724_assign_serializer_addresses(struct device *dev)
 			 'A' + link, target_addr);
 	}
 
-	restore_err = max96724_enable_links(dev, priv->link_mask, true);
+	if (!err && !max96724_active_links(priv))
+		err = -ETIMEDOUT;
+
+	restore_err = max96724_enable_links(dev, max96724_active_links(priv),
+					    true);
 	if (!err)
 		err = restore_err;
 
@@ -904,7 +925,8 @@ int max96724_recover_link(struct device *dev, struct device *ser_dev, u32 link)
 		}
 	}
 
-	restore_err = max96724_enable_links(dev, priv->link_mask, false);
+	restore_err = max96724_enable_links(dev, max96724_active_links(priv),
+					    false);
 	if (!err)
 		err = restore_err;
 
@@ -1343,13 +1365,14 @@ void max96724_reset_oneshot(struct device *dev)
 	mutex_lock(&priv->lock);
 	priv->datapath_retriggered = false;
 	priv->retriggered_pipe_mask = 0;
-	err = max96724_enable_links(dev, priv->link_mask, true);
+	err = max96724_enable_links(dev, max96724_active_links(priv), true);
 
 	if (!err)
 		err = max96724_configure_datapath(dev, false, true);
 	msleep(200);
 	if (!err)
-		err = max96724_enable_error_channels(dev, priv->link_mask);
+		err = max96724_enable_error_channels(dev,
+						     max96724_active_links(priv));
 	if (err)
 		dev_warn(dev, "failed to restore datapath: %d\n", err);
 	else
