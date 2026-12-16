@@ -337,6 +337,8 @@ struct ser_interface {
  * flight; a shorter budget makes the HWMC falsely time out (-110 to the host).
  */
 #define DS5_HWMC_MAX_TIME	2000
+/* RSDEV-17228: tries for a command that D58x firmware reports as not run */
+#define DS5_HWMC_MAX_TRIES	10
 #define MAX_DS5_CONFIG_RETRIES	5
 
 /* I2C retry configuration */
@@ -3290,6 +3292,7 @@ enum DS5_HWMC_ERR {
 	DS5_HWMC_ERR_CMD     = -1,
 	DS5_HWMC_ERR_PARAM   = -6,
 	DS5_HWMC_ERR_NODATA  = -21,
+	DS5_HWMC_ERR_NOT_RUN = -70,	/* D58x: lost on the link before it ran */
 	DS5_HWMC_ERR_UNKNOWN = -64,
 	DS5_HWMC_ERR_LAST,
 };
@@ -3349,10 +3352,10 @@ static int ds5_hwmc_wait(struct ds5 *state, int *fw_error)
 }
 
 static int ds5_get_hwmc(struct ds5 *state, unsigned char *data,
-		u16 cmdDataLen, u16 *dataLen, bool raw_response, bool allow_empty)
+		u16 cmdDataLen, u16 *dataLen, bool raw_response, bool allow_empty,
+		int fw_error)
 {
 	int ret = 0;
-	int fw_error;
 	u16 tmp_len = 0;
 
 	if (!data)
@@ -3361,9 +3364,6 @@ static int ds5_get_hwmc(struct ds5 *state, unsigned char *data,
 	if (dataLen)
 		*dataLen = 0;
 	memset(data, 0, cmdDataLen);
-	ret = ds5_hwmc_wait(state, &fw_error);
-	if (ret)
-		return ret;
 	if (fw_error) {
 		dev_dbg(&state->client->dev,
 			"%s(): HWMC status not clear, ret: %d\n",
@@ -3423,6 +3423,33 @@ static int ds5_hwmc_send(struct ds5 *state,
 	return 0;
 }
 
+/*
+ * Send a command and wait until it completes.
+ *
+ * RSDEV-17228: an I2C access truncated on the GMSL link can lose a command.
+ * Repeating that one access cannot recover it, only a new DATA write can. D58x
+ * firmware answers DS5_HWMC_ERR_NOT_RUN when the command did not run, so any
+ * command can be sent again. Any other error may come from a command that ran.
+ */
+static int ds5_hwmc_run(struct ds5 *state, u16 cmd_len,
+			const struct hwm_cmd *cmd, int *fw_error)
+{
+	int attempt, ret;
+
+	for (attempt = 1; ; attempt++) {
+		ret = ds5_hwmc_send(state, cmd_len, cmd);
+		if (ret)
+			return ret;
+		ret = ds5_hwmc_wait(state, fw_error);
+		if (ret || *fw_error != DS5_HWMC_ERR_NOT_RUN ||
+		    !ds5_is_d58x(state) || attempt == DS5_HWMC_MAX_TRIES)
+			return ret;
+		dev_warn_ratelimited(&state->client->dev,
+			"%s(): HWMC 0x%x did not run, send again (%d)\n",
+			__func__, cmd->opcode, attempt);
+	}
+}
+
 /* DFU has no HWMC response. Use the same generation transition for
  * legacy HWMC, HWMC_RW and the DFU character-device entry point. */
 static int ds5_hwmc_send_dfu_locked(struct ds5 *state, u16 cmd_len,
@@ -3461,16 +3488,14 @@ static int ds5_hwmc_xfer_locked(struct ds5 *state, u16 cmd_len,
 
 	if (cmd_len < sizeof(*cmd) || cmd_len > DS5_HWMC_BUFFER_SIZE)
 		return -EINVAL;
-	ret = ds5_hwmc_send(state, cmd_len, cmd);
+	ret = ds5_hwmc_run(state, cmd_len, cmd, &fw_error);
 	if (ret)
 		return ret;
+	/* data may be the command's own payload: touch it only from here on. */
 	if (data)
 		return ds5_get_hwmc(state, data, data_size, data_len, raw_response,
-				    allow_empty);
+				    allow_empty, fw_error);
 
-	ret = ds5_hwmc_wait(state, &fw_error);
-	if (ret)
-		return ret;
 	return fw_error ? -EREMOTEIO : 0;
 }
 
