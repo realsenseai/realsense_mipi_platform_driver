@@ -59,6 +59,7 @@ void max96712_reset_oneshot(struct device *dev);
 void max96712_reset_oneshot_link(struct device *dev, u32 link);
 int max96712_setup_link(struct device *dev, struct device *s_dev);
 int max96712_recover_link(struct device *dev, struct device *ser_dev, u32 link);
+int max96712_link_locked(struct device *dev, u32 link);
 int max96712_setup_control(struct device *dev, struct device *s_dev);
 int max96712_reset_control(struct device *dev, struct device *s_dev);
 int max96712_sdev_register(struct device *dev, struct gmsl_link_ctx *g_ctx);

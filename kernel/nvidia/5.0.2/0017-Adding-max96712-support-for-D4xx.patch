@@ -20,8 +20,8 @@ External sync must not drop the trigger its siblings still use.
 
 Signed-off-by: ejgoldik <ehud.joseph.goldik@realsenseai.com>
 ---
- drivers/media/i2c/max96712.c | 1567 lines
- 1 file changed, 1524 insertions(+), 43 deletions(-)
+ drivers/media/i2c/max96712.c | 1590 lines
+ 1 file changed, 1547 insertions(+), 43 deletions(-)
 
 diff --git a/drivers/media/i2c/max96712.c b/drivers/media/i2c/max96712.c
 index 8081385f05e72a54c33d64440e8c41b149b2714a..db4bd8408edbb466297a77351ffee932020c0ad2 100644
@@ -695,7 +695,7 @@ index 8081385f05e72a54c33d64440e8c41b149b2714a..db4bd8408edbb466297a77351ffee932
  	/*set daymode by fault*/
  	dev_info(&client->dev, "%s:  success\n", __func__);
  
-@@ -243,14 +713,1024 @@
+@@ -243,14 +713,1047 @@
  static int
  max96712_remove(struct i2c_client *client)
  {
@@ -1495,6 +1495,29 @@ index 8081385f05e72a54c33d64440e8c41b149b2714a..db4bd8408edbb466297a77351ffee932
 +	return err;
 +}
 +EXPORT_SYMBOL(max96712_recover_link);
++/* 1 if the link is locked, 0 if not, else an errno. */
++int max96712_link_locked(struct device *dev, u32 link_id)
++{
++	static const u16 lock_addr[MAX96712_MAX_LINKS] = {
++		MAX96712_LINK_A_LOCK_ADDR,
++		MAX96712_LINK_B_LOCK_ADDR,
++		MAX96712_LINK_C_LOCK_ADDR,
++		MAX96712_LINK_D_LOCK_ADDR
++	};
++	struct max96712 *priv = dev_get_drvdata(dev);
++	unsigned int reg_val = 0;
++	int err;
++
++	if (link_id >= MAX96712_MAX_LINKS)
++		return -EINVAL;
++
++	/* The slave helpers point the shared client at a serializer under it. */
++	mutex_lock(&priv->lock);
++	err = max96712_read_reg(priv, lock_addr[link_id], &reg_val);
++	mutex_unlock(&priv->lock);
++	return err ? err : !!(reg_val & MAX96712_LINK_LOCKED);
++}
++EXPORT_SYMBOL(max96712_link_locked);
 +
 +int max96712_setup_control(struct device *dev, struct device *s_dev)
 +{
@@ -1722,7 +1745,7 @@ index 8081385f05e72a54c33d64440e8c41b149b2714a..db4bd8408edbb466297a77351ffee932
  
  static const struct i2c_device_id max96712_id[] = {
  	{ "max96712", 0 },
-@@ -258,7 +1738,7 @@
+@@ -258,7 +1761,7 @@
  };
  
  const struct of_device_id max96712_of_match[] = {
@@ -1731,7 +1754,7 @@ index 8081385f05e72a54c33d64440e8c41b149b2714a..db4bd8408edbb466297a77351ffee932
  	{ },
  };
  
-@@ -268,6 +1748,7 @@
+@@ -268,6 +1771,7 @@
  	.driver = {
  		.name = "max96712",
  		.owner = THIS_MODULE,
