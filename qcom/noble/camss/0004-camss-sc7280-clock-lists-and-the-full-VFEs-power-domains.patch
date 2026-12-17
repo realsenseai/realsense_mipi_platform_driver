@@ -1,0 +1,188 @@
+camss: sc7280: clock lists and the full VFEs' power domains
+
+sc7280: VFE and CSID4 clock lists:
+
+Each sc7280 VFE asks for both "soc_ahb" and "cpas_ahb". The camss node of
+Ubuntu's sc7280.dtsi, and of the device tree the RB3 Gen 2 image boots, names
+CAM_CC_CPAS_AHB_CLK "soc_ahb" and has no "cpas_ahb", so the stock driver fails
+to probe there: "Fail to init vfe0 sub-device: -2".
+
+Drop the name and its rate column; the clock is still taken, as soc_ahb.
+
+CSID4, the second lite CSID, lists CSID3's clocks (csi3, vfe0_lite_cphy_rx,
+vfe0_lite), so its own CSID and CPHY RX clocks (CAM_CC_IFE_LITE_1_CSID_CLK,
+_CPHY_RX_CLK, named csi4 and vfe1_lite_cphy_rx in that device tree) are never
+enabled and its registers are reached unclocked. Give it the lite-1 clocks,
+as mainline does.
+
+VFE: keep a full VFE's power domain up while the driver is bound:
+
+On an RB3 Gen 2 (sc7280), a full VFE whose own power domain (ife0, ife1) is
+switched off and on again within milliseconds sometimes comes back dead: the
+GDSC and its clocks report on, its registers read zero and its global reset
+is never acknowledged, so the open that powered it fails with EIO ("VFE reset
+timeout"). It shows when a camera pipeline is opened and closed in a loop
+with the full VFE in it: with the camera, CSIPHY4 and CSIDn on VFEn, 46 of
+200 back-to-back opens failed on VFE0 and 8 of 200 on VFE1; with the camera's
+lite pair in the pipeline as well, 51 of 200 on VFE0. A VFE cycled on its
+own never failed. Accessing a dead VFE again later, or powering it down
+before writing the reset, has reset the board.
+
+Take a runtime reference on each full VFE's power domain at init and drop it
+at cleanup, so the domain never cycles; clocks are still switched per use.
+With it, 0 of 200 failed in each of those three cases.
+---
+--- a/camss.c
++++ b/camss.c
+@@ -1648,7 +1648,7 @@ static const struct camss_subdev_resourc
+ 	{
+ 		.regulators = { "vdda-phy", "vdda-pll" },
+ 
+-		.clock = { "csi3", "vfe0_lite_cphy_rx", "vfe0_lite", "soc_ahb"},
++		.clock = { "csi4", "vfe1_lite_cphy_rx", "vfe1_lite", "soc_ahb"},
+ 		.clock_rate = {
+ 			{ 300000000, 0, 320000000, 0},
+ 			{ 400000000, 0, 400000000, 0},
+@@ -1673,14 +1673,14 @@ static const struct camss_subdev_resourc
+ 		.regulators = {},
+ 
+ 		.clock = { "vfe0", "vfe0_axi", "soc_ahb",
+-			   "cpas_ahb", "camnoc_axi",
++			   "camnoc_axi",
+ 			   "gcc_camera_axi"},
+ 		.clock_rate = {
+-			{ 380000000, 0, 80000000, 0, 150000000, 0},
+-			{ 510000000, 0, 80000000, 0, 240000000, 0},
+-			{ 637000000, 0, 80000000, 0, 320000000, 0},
+-			{ 760000000, 0, 80000000, 0, 400000000, 0},
+-			{ 760000000, 0, 80000000, 0, 480000000, 0},
++			{ 380000000, 0, 80000000, 150000000, 0},
++			{ 510000000, 0, 80000000, 240000000, 0},
++			{ 637000000, 0, 80000000, 320000000, 0},
++			{ 760000000, 0, 80000000, 400000000, 0},
++			{ 760000000, 0, 80000000, 480000000, 0},
+ 		},
+ 
+ 		.reg = { "vfe0" },
+@@ -1700,14 +1700,14 @@ static const struct camss_subdev_resourc
+ 		.regulators = {},
+ 
+ 		.clock = { "vfe1", "vfe1_axi", "soc_ahb",
+-			   "cpas_ahb", "camnoc_axi",
++			   "camnoc_axi",
+ 			   "gcc_camera_axi"},
+ 		.clock_rate = {
+-			{ 380000000, 0, 80000000, 0, 150000000, 0},
+-			{ 510000000, 0, 80000000, 0, 240000000, 0},
+-			{ 637000000, 0, 80000000, 0, 320000000, 0},
+-			{ 760000000, 0, 80000000, 0, 400000000, 0},
+-			{ 760000000, 0, 80000000, 0, 480000000, 0},
++			{ 380000000, 0, 80000000, 150000000, 0},
++			{ 510000000, 0, 80000000, 240000000, 0},
++			{ 637000000, 0, 80000000, 320000000, 0},
++			{ 760000000, 0, 80000000, 400000000, 0},
++			{ 760000000, 0, 80000000, 480000000, 0},
+ 		},
+ 
+ 		.reg = { "vfe1" },
+@@ -1727,14 +1727,14 @@ static const struct camss_subdev_resourc
+ 		.regulators = {},
+ 
+ 		.clock = { "vfe2", "vfe2_axi", "soc_ahb",
+-			   "cpas_ahb", "camnoc_axi",
++			   "camnoc_axi",
+ 			   "gcc_camera_axi"},
+ 		.clock_rate = {
+-			{ 380000000, 0, 80000000, 0, 150000000, 0},
+-			{ 510000000, 0, 80000000, 0, 240000000, 0},
+-			{ 637000000, 0, 80000000, 0, 320000000, 0},
+-			{ 760000000, 0, 80000000, 0, 400000000, 0},
+-			{ 760000000, 0, 80000000, 0, 480000000, 0},
++			{ 380000000, 0, 80000000, 150000000, 0},
++			{ 510000000, 0, 80000000, 240000000, 0},
++			{ 637000000, 0, 80000000, 320000000, 0},
++			{ 760000000, 0, 80000000, 400000000, 0},
++			{ 760000000, 0, 80000000, 480000000, 0},
+ 		},
+ 
+ 		.reg = { "vfe2" },
+@@ -1751,13 +1751,12 @@ static const struct camss_subdev_resourc
+ 	},
+ 	/* VFE3 (lite) */
+ 	{
+-		.clock = { "vfe0_lite", "soc_ahb", "cpas_ahb",
+-			   "camnoc_axi", "gcc_camera_axi"},
++		.clock = { "vfe0_lite", "soc_ahb", "camnoc_axi", "gcc_camera_axi"},
+ 		.clock_rate = {
+-			{ 320000000, 80000000, 0, 150000000, 0},
+-			{ 400000000, 80000000, 0, 240000000, 0},
+-			{ 480000000, 80000000, 0, 320000000, 0},
+-			{ 600000000, 80000000, 0, 400000000, 0},
++			{ 320000000, 80000000, 150000000, 0},
++			{ 400000000, 80000000, 240000000, 0},
++			{ 480000000, 80000000, 320000000, 0},
++			{ 600000000, 80000000, 400000000, 0},
+ 		},
+ 
+ 		.regulators = {},
+@@ -1773,13 +1772,12 @@ static const struct camss_subdev_resourc
+ 	},
+ 	/* VFE4 (lite) */
+ 	{
+-		.clock = { "vfe1_lite", "soc_ahb", "cpas_ahb",
+-			   "camnoc_axi", "gcc_camera_axi"},
++		.clock = { "vfe1_lite", "soc_ahb", "camnoc_axi", "gcc_camera_axi"},
+ 		.clock_rate = {
+-			{ 320000000, 80000000, 0, 150000000, 0},
+-			{ 400000000, 80000000, 0, 240000000, 0},
+-			{ 480000000, 80000000, 0, 320000000, 0},
+-			{ 600000000, 80000000, 0, 400000000, 0},
++			{ 320000000, 80000000, 150000000, 0},
++			{ 400000000, 80000000, 240000000, 0},
++			{ 480000000, 80000000, 320000000, 0},
++			{ 600000000, 80000000, 400000000, 0},
+ 		},
+ 
+ 		.regulators = {},
+--- a/camss-vfe.c
++++ b/camss-vfe.c
+@@ -1689,6 +1689,17 @@ int msm_vfe_subdev_init(struct camss *ca
+ 	init_completion(&vfe->reset_complete);
+ 	init_completion(&vfe->halt_complete);
+ 
++	/*
++	 * A full VFE whose domain is cycled within milliseconds sometimes comes
++	 * back dead (registers read 0, reset never acknowledged): never cycle it.
++	 */
++	if (vfe->genpd) {
++		ret = pm_runtime_resume_and_get(vfe->genpd);
++		if (ret < 0)
++			return ret;
++		vfe->genpd_held = true;
++	}
++
+ 	return 0;
+ }
+ 
+@@ -1701,6 +1712,11 @@ void msm_vfe_genpd_cleanup(struct vfe_de
+ 	if (vfe->genpd_link)
+ 		device_link_del(vfe->genpd_link);
+ 
++	if (vfe->genpd_held) {
++		pm_runtime_put_sync(vfe->genpd);
++		vfe->genpd_held = false;
++	}
++
+ 	if (vfe->genpd)
+ 		dev_pm_domain_detach(vfe->genpd, true);
+ }
+--- a/camss-vfe.h
++++ b/camss-vfe.h
+@@ -180,6 +180,7 @@ struct vfe_device {
+ 	struct camss_video_ops video_ops;
+ 	struct device *genpd;
+ 	struct device_link *genpd_link;
++	bool genpd_held;
+ };
+ 
+ struct camss_subdev_resources;

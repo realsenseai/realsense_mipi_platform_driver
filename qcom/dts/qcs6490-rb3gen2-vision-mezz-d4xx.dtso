@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * RealSense D4XX on the Qualcomm RB3 Gen 2 Vision Kit, GMSL input 1.
+ *
+ * An overlay on the vision-mezzanine device tree Ubuntu ships. One d4xx node
+ * per camera: it has no cam-type, so the single instance serves depth, colour,
+ * infrared and IMU (docs/qcom-rb3-port.md, "d4xx on this platform").
+ *
+ * INITIAL: written without the mezzanine schematic. The node shapes and every
+ * property the drivers read are those of the Jetson MAX9296 overlay. Board
+ * values, each marked BOARD where it is used:
+ *
+ *   BOARD 1  the I2C bus of the MAX9296A, and so of the serializer and camera
+ *            (from the shipped tree's vendor GMSL sensor nodes: CCI1 master 1)
+ *   BOARD 2  the MAX9296A address (measured: it answers at 0x48)
+ *   BOARD 3  the GPIO that takes the MAX9296A out of power-down
+ *            (vendor nodes: gpio93, high is on)
+ *   BOARD 4  the SoC CSIPHY its CSI output reaches (vendor nodes: three GMSL
+ *            sensor slots on CSIPHY4, one on CSIPHY3) - port A or B not confirmed
+ *   BOARD 5  the lane order and clock lane at that CSIPHY - not confirmed
+ *   BOARD 6  the 1.8 V camera I/O supply (vendor nodes: cam_vio is L18B)
+ *   BOARD 7  the bus rate: the shipped tree sets 1 MHz for the kit's IMX577
+ */
+
+/dts-v1/;
+/plugin/;
+
+/* BOARD 6: the bus pulls up to this rail, and nothing else here keeps it on */
+&vreg_l18b_1p8 {
+	regulator-always-on;
+};
+
+/* BOARD 3: the MAX9296 driver sets the level but never the direction, so the
+ * pin is driven from boot. It also lets i2cdetect see the part with no driver.
+ */
+&tlmm {
+	pinctrl-names = "default";
+	pinctrl-0 = <&gmsl_pwdn_active>;
+
+	gmsl_pwdn_active: gmsl-pwdn-active-state {
+		pins = "gpio93";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		output-high;
+	};
+};
+
+/* BOARD 1: the controller that owns the bus below */
+&cci1 {
+	status = "okay";
+	/* CAM_CC_CCI_1_CLK: the CCI driver's bus timing assumes 37.5 MHz */
+	assigned-clocks = <&camcc 27>;
+	assigned-clock-rates = <37500000>;
+};
+
+/* The kit's IMX577 shares the bus; CAMSS would wait for it before it
+ * registers the media device.
+ */
+&{/soc@0/cci@ac4b000/i2c-bus@1/camera@1a} {
+	status = "disabled";
+};
+
+&csiphy3_ep {
+	status = "disabled";
+};
+
+/* BOARD 1 */
+&cci1_i2c1 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	/* BOARD 7: the camera's I2C target is qualified at 100 kHz */
+	clock-frequency = <100000>;
+
+	/* BOARD 2: unit address and reg. BOARD 3: reset-gpios */
+	dser: max9296@48 {
+		compatible = "maxim,max9296";
+		reg = <0x48>;
+		csi-mode = "2x4";
+		max-src = <1>;
+		reset-gpios = <&tlmm 93 0>;
+	};
+
+	ser_a: max9295_a@40 {
+		compatible = "maxim,max9295";
+		reg = <0x40>;
+		maxim,gmsl-dser-device = <&dser>;
+	};
+
+	/* 0x12 is the address the serializer translates to the camera's 0x10;
+	 * 0x1a, the Jetson choice, is the IMX577's on this bus.
+	 */
+	d4xx_a: d4xx@12 {
+		compatible = "intel,d4xx";
+		reg = <0x12>;
+		def-addr = <0x10>;
+		maxim,gmsl-ser-device = <&ser_a>;
+		maxim,gmsl-dser-device = <&dser>;
+
+		/* vc-id is the depth stream's; colour, infrared and IMU follow */
+		gmsl-link {
+			src-csi-port = "b";
+			dst-csi-port = "a";
+			serdes-csi-link = "a";
+			csi-mode = "1x4";
+			st-vc = <0>;
+			vc-id = <0>;
+			num-lanes = <2>;
+		};
+
+		port {
+			d4xx_a_ep: endpoint {
+				remote-endpoint = <&gmsl_a_csiphy_ep>;
+			};
+		};
+	};
+};
+
+&camss {
+	status = "okay";
+	/* The CSIPHY rails of the kernel's own vision-mezzanine tree */
+	vdda-phy-supply = <&vreg_l10c_0p88>;
+	vdda-pll-supply = <&vreg_l6b_1p2>;
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* BOARD 4: unit address and reg */
+		port@4 {
+			reg = <4>;
+
+			gmsl_a_csiphy_ep: endpoint {
+				/* BOARD 5. Two lanes: gmsl-link/num-lanes of the
+				 * camera node is what the MAX9296 sends on.
+				 */
+				clock-lanes = <7>;
+				data-lanes = <0 1>;
+				/* The 1500 Mbps/lane the MAX9296 driver programs;
+				 * d4xx reports no rate, so CAMSS takes this one.
+				 */
+				link-frequencies = /bits/ 64 <750000000>;
+				remote-endpoint = <&d4xx_a_ep>;
+			};
+		};
+	};
+};

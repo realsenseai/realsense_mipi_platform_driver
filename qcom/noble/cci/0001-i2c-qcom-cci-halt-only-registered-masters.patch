@@ -1,0 +1,17 @@
+i2c: qcom-cci: halt only registered masters
+
+Canonical's change in linux-qcom 6.8.0-1090, carried here because the fork is
+cut from 6.8.0-1084: remove() halted masters that were never registered.
+
+--- a/i2c-qcom-cci.c
++++ b/i2c-qcom-cci.c
+@@ -683,8 +683,8 @@ static void cci_remove(struct platform_d
+ 		if (cci->master[i].cci) {
+ 			i2c_del_adapter(&cci->master[i].adap);
+ 			of_node_put(cci->master[i].adap.dev.of_node);
++			cci_halt(cci, i);
+ 		}
+-		cci_halt(cci, i);
+ 	}
+ 
+ 	disable_irq(cci->irq);

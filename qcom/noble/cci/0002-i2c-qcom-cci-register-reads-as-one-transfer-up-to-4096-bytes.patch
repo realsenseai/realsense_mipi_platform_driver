@@ -1,0 +1,389 @@
+i2c: qcom-cci: register reads as one transfer, up to 4096 bytes
+
+The driver ran every message of a transfer as its own CCI queue, so the
+register read every sensor driver does - address write, then read - had a
+STOP in the middle. The RealSense D4xx firmware drops the address at a STOP
+and answers the read with 0xff bytes. A write followed by a read of the same
+address is now one queue: the write goes out with CCI_I2C_WRITE_DISABLE_P,
+which ends without a STOP, and the read follows it between LOCK and UNLOCK,
+the sequence of Qualcomm's vendor driver (cam_cci_read()).
+
+The 12-byte read limit is not the hardware's either. A v2 controller's read
+FIFO takes a 255-byte read whole. A longer read fills the FIFO, the
+controller pauses the bus until someone drains it and RD_DONE never comes: on
+an RB3 Gen 2, a 276-byte read timed out and held the bus until the board was
+reset. regmap honours a limit by splitting a longer read into reads at
+advancing register addresses, which a target that streams one register's
+reply answers from the wrong place; for a D4xx the second piece reads past
+what the firmware loaded, which can wedge the camera's I2C target.
+
+So drain the FIFO while the read runs, as the vendor driver does
+(cam_cci_burst_read): program the read threshold at init (48 words, the
+vendor's value; not on CCI 1.2.9, which the vendor leaves alone and where a
+long read is refused), unmask the master's threshold interrupt for a read
+longer than the FIFO, let the ISR mask it again and wake the reader, and have
+the reader empty the FIFO and re-arm it until every word is out and RD_DONE
+has come. Raise the v2 read limit to 4096 bytes, so that nothing a D4xx reads
+is split; print the CCI version.
+
+Checked on an RB3 Gen 2 with a D457 behind a MAX9296A / MAX9295A pair: the
+camera's registers read back, the Maxim parts read as before, GVD comes back
+as one 276-byte read and the calibration tables read whole.
+
+--- a/i2c-qcom-cci.c
++++ b/i2c-qcom-cci.c
+@@ -11,6 +11,7 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
++#include <linux/spinlock.h>
+ 
+ #define CCI_HW_VERSION				0x0
+ #define CCI_RESET_CMD				0x004
+@@ -30,6 +31,7 @@
+ 
+ #define CCI_I2C_Mm_READ_DATA(m)			(0x118 + 0x100 * (m))
+ #define CCI_I2C_Mm_READ_BUF_LEVEL(m)		(0x11c + 0x100 * (m))
++#define CCI_I2C_Mm_RD_THRESHOLD(m)		(0x120 + 0x100 * (m))
+ #define CCI_I2C_Mm_Qn_EXEC_WORD_CNT(m, n)	(0x300 + 0x200 * (m) + 0x100 * (n))
+ #define CCI_I2C_Mm_Qn_CUR_WORD_CNT(m, n)	(0x304 + 0x200 * (m) + 0x100 * (n))
+ #define CCI_I2C_Mm_Qn_CUR_CMD(m, n)		(0x308 + 0x200 * (m) + 0x100 * (n))
+@@ -66,6 +68,17 @@
+ #define CCI_IRQ_STATUS_0_I2C_M1_Q1_NACK_ERR	BIT(30)
+ #define CCI_IRQ_STATUS_0_I2C_M0_ERROR		0x18000ee6
+ #define CCI_IRQ_STATUS_0_I2C_M1_ERROR		0x60ee6000
++#define CCI_IRQ_MASK_1				0xc10
++#define CCI_IRQ_CLEAR_1				0xc14
++#define CCI_IRQ_STATUS_1			0xc18
++#define CCI_IRQ_1_I2C_Mm_RD_THRESHOLD(m)	BIT(16 + 4 * (m))
++
++/* The read FIFO holds 64 words, the first byte of a read not data */
++#define CCI_READ_FIFO_MAX	255
++/* Words in the read FIFO that wake a longer read to drain it */
++#define CCI_RD_THRESHOLD_WORDS	0x30
++/* A version Qualcomm's vendor driver programs no read threshold on */
++#define CCI_HW_VERSION_1_2_9	0x10020009
+ 
+ #define CCI_TIMEOUT	(msecs_to_jiffies(100))
+ #define NUM_MASTERS	2
+@@ -75,9 +88,13 @@
+ #define CCI_RES_MAX	6
+ 
+ #define CCI_I2C_SET_PARAM	1
++#define CCI_I2C_LOCK		6
++#define CCI_I2C_UNLOCK		7
+ #define CCI_I2C_REPORT		8
+ #define CCI_I2C_WRITE		9
+ #define CCI_I2C_READ		10
++/* A write that does not end in a STOP */
++#define CCI_I2C_WRITE_DISABLE_P	11
+ 
+ #define CCI_I2C_REPORT_IRQ_EN	BIT(8)
+ 
+@@ -112,6 +129,7 @@ struct cci_master {
+ 	u16 master;
+ 	u8 mode;
+ 	int status;
++	bool rd_done;
+ 	struct completion irq_complete;
+ 	struct cci *cci;
+ };
+@@ -132,18 +150,36 @@ struct cci {
+ 	struct clk_bulk_data *clocks;
+ 	int nclocks;
+ 	struct cci_master master[NUM_MASTERS];
++	u32 hw_version;
++	spinlock_t irq_mask_1_lock;	/* CCI_IRQ_MASK_1, set by reads and the ISR */
+ };
+ 
+ static irqreturn_t cci_isr(int irq, void *dev)
+ {
+ 	struct cci *cci = dev;
+-	u32 val, reset = 0;
++	u32 val, val1, reset = 0;
+ 	int ret = IRQ_NONE;
++	int m;
+ 
+ 	val = readl(cci->base + CCI_IRQ_STATUS_0);
+ 	writel(val, cci->base + CCI_IRQ_CLEAR_0);
++	val1 = readl(cci->base + CCI_IRQ_STATUS_1);
++	writel(val1, cci->base + CCI_IRQ_CLEAR_1);
+ 	writel(0x1, cci->base + CCI_IRQ_GLOBAL_CLEAR_CMD);
+ 
++	/* A read past the FIFO: wake its reader, masked until it has drained */
++	for (m = 0; m < NUM_MASTERS; m++) {
++		if (!(val1 & CCI_IRQ_1_I2C_Mm_RD_THRESHOLD(m)))
++			continue;
++		spin_lock(&cci->irq_mask_1_lock);
++		writel(readl(cci->base + CCI_IRQ_MASK_1) &
++		       ~CCI_IRQ_1_I2C_Mm_RD_THRESHOLD(m),
++		       cci->base + CCI_IRQ_MASK_1);
++		spin_unlock(&cci->irq_mask_1_lock);
++		complete(&cci->master[m].irq_complete);
++		ret = IRQ_HANDLED;
++	}
++
+ 	if (val & CCI_IRQ_STATUS_0_RST_DONE_ACK) {
+ 		complete(&cci->master[0].irq_complete);
+ 		if (cci->master[1].master)
+@@ -155,6 +191,8 @@ static irqreturn_t cci_isr(int irq, void
+ 			val & CCI_IRQ_STATUS_0_I2C_M0_Q0_REPORT ||
+ 			val & CCI_IRQ_STATUS_0_I2C_M0_Q1_REPORT) {
+ 		cci->master[0].status = 0;
++		if (val & CCI_IRQ_STATUS_0_I2C_M0_RD_DONE)
++			WRITE_ONCE(cci->master[0].rd_done, true);
+ 		complete(&cci->master[0].irq_complete);
+ 		ret = IRQ_HANDLED;
+ 	}
+@@ -163,6 +201,8 @@ static irqreturn_t cci_isr(int irq, void
+ 			val & CCI_IRQ_STATUS_0_I2C_M1_Q0_REPORT ||
+ 			val & CCI_IRQ_STATUS_0_I2C_M1_Q1_REPORT) {
+ 		cci->master[1].status = 0;
++		if (val & CCI_IRQ_STATUS_0_I2C_M1_RD_DONE)
++			WRITE_ONCE(cci->master[1].rd_done, true);
+ 		complete(&cci->master[1].irq_complete);
+ 		ret = IRQ_HANDLED;
+ 	}
+@@ -263,6 +303,8 @@ static int cci_init(struct cci *cci)
+ 	int i;
+ 
+ 	writel(val, cci->base + CCI_IRQ_MASK_0);
++	/* Read thresholds are unmasked only while a long read runs */
++	writel(0, cci->base + CCI_IRQ_MASK_1);
+ 
+ 	for (i = 0; i < cci->data->num_masters; i++) {
+ 		int mode = cci->master[i].mode;
+@@ -287,6 +329,10 @@ static int cci_init(struct cci *cci)
+ 
+ 		val = hw->scl_stretch_en << 8 | hw->trdhld << 4 | hw->tsp;
+ 		writel(val, cci->base + CCI_I2C_Mm_MISC_CTL(i));
++
++		if (cci->hw_version != CCI_HW_VERSION_1_2_9)
++			writel(CCI_RD_THRESHOLD_WORDS,
++			       cci->base + CCI_I2C_Mm_RD_THRESHOLD(i));
+ 	}
+ 
+ 	return 0;
+@@ -332,14 +378,127 @@ static int cci_validate_queue(struct cci
+ 	return cci_run_queue(cci, master, queue);
+ }
+ 
+-static int cci_i2c_read(struct cci *cci, u16 master,
+-			u16 addr, u8 *buf, u16 len)
++static void cci_rd_threshold_irq(struct cci *cci, u8 master, bool on)
++{
++	unsigned long flags;
++	u32 val;
++
++	spin_lock_irqsave(&cci->irq_mask_1_lock, flags);
++	val = readl(cci->base + CCI_IRQ_MASK_1);
++	if (on)
++		val |= CCI_IRQ_1_I2C_Mm_RD_THRESHOLD(master);
++	else
++		val &= ~CCI_IRQ_1_I2C_Mm_RD_THRESHOLD(master);
++	writel(val, cci->base + CCI_IRQ_MASK_1);
++	spin_unlock_irqrestore(&cci->irq_mask_1_lock, flags);
++}
++
++/* Move what the read FIFO holds into @buf; the read's first byte is no data */
++static u32 cci_drain_read_fifo(struct cci *cci, u8 master, u8 *buf, u16 len,
++			       u16 *index, bool *first)
++{
++	u32 level, val, words = 0;
++	int i;
++
++	while ((level = readl(cci->base + CCI_I2C_Mm_READ_BUF_LEVEL(master)))) {
++		words += level;
++		while (level--) {
++			val = readl(cci->base + CCI_I2C_Mm_READ_DATA(master));
++			for (i = 0; i < 4; i++) {
++				if (*first)
++					*first = false;
++				else if (*index < len)
++					buf[(*index)++] = (val >> (i * 8)) & 0xff;
++			}
++		}
++	}
++
++	return words;
++}
++
++/*
++ * Run a queue whose read is longer than the read FIFO. The controller pauses
++ * the bus while the FIFO is full; the threshold interrupt wakes us to drain
++ * it, and the read is over once every word is out and RD_DONE has come.
++ */
++static int cci_run_long_read(struct cci *cci, u8 master, u8 queue,
++			     u8 *buf, u16 len)
++{
++	struct cci_master *m = &cci->master[master];
++	u32 words = 0, words_exp = len / 4 + 1;
++	bool first = true;
++	u16 index = 0;
++	int ret = 0;
++	u32 val;
++
++	val = readl(cci->base + CCI_I2C_Mm_Qn_CUR_WORD_CNT(master, queue));
++	writel(val, cci->base + CCI_I2C_Mm_Qn_EXEC_WORD_CNT(master, queue));
++
++	m->status = 0;
++	WRITE_ONCE(m->rd_done, false);
++	reinit_completion(&m->irq_complete);
++	cci_rd_threshold_irq(cci, master, true);
++	writel(BIT(master * 2 + queue), cci->base + CCI_QUEUE_START);
++
++	while (words < words_exp || !READ_ONCE(m->rd_done)) {
++		if (!wait_for_completion_timeout(&m->irq_complete,
++						 CCI_TIMEOUT)) {
++			dev_err(cci->dev,
++				"master %d queue %d read timeout, %u of %u words\n",
++				master, queue, words, words_exp);
++			ret = -ETIMEDOUT;
++			break;
++		}
++		reinit_completion(&m->irq_complete);
++
++		ret = READ_ONCE(m->status);
++		if (ret < 0) {
++			/* The ISR halts and resets the master: let that finish */
++			wait_for_completion_timeout(&m->irq_complete, CCI_TIMEOUT);
++			break;
++		}
++
++		words += cci_drain_read_fifo(cci, master, buf, len, &index,
++					     &first);
++		if (words < words_exp)
++			cci_rd_threshold_irq(cci, master, true);
++	}
++	cci_rd_threshold_irq(cci, master, false);
++
++	if (ret == -ETIMEDOUT) {
++		cci_reset(cci);
++		cci_init(cci);
++		return ret;
++	}
++	if (!ret && words != words_exp) {
++		dev_err(cci->dev, "words read = %u, words expected = %u\n",
++			words, words_exp);
++		ret = -EIO;
++	}
++
++	return ret;
++}
++
++/*
++ * Read @len bytes. With @wbuf, first write its @wlen bytes and go on to the
++ * read with a repeated START, as one i2c_transfer() of the two messages asks:
++ * a target may drop the register address it was given at a STOP.
++ */
++static int cci_i2c_read(struct cci *cci, u16 master, u16 addr,
++			const u8 *wbuf, u16 wlen, u8 *buf, u16 len)
+ {
+ 	u32 val, words_read, words_exp;
+ 	u8 queue = QUEUE_1;
+-	int i, index = 0, ret;
++	u8 load[12] = { 0 };
++	int i, j, index = 0, ret;
+ 	bool first = true;
+ 
++	if (wlen > sizeof(load) - 1)
++		return -EOPNOTSUPP;
++	/* Without a read threshold nothing would drain a longer read */
++	if (len > CCI_READ_FIFO_MAX && cci->hw_version == CCI_HW_VERSION_1_2_9)
++		return -EOPNOTSUPP;
++
+ 	/*
+ 	 * Call validate queue to make sure queue is empty before starting.
+ 	 * This is to avoid overflow / underflow of queue.
+@@ -348,12 +507,36 @@ static int cci_i2c_read(struct cci *cci,
+ 	if (ret < 0)
+ 		return ret;
+ 
++	if (wbuf)
++		writel(CCI_I2C_LOCK,
++		       cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
++
+ 	val = CCI_I2C_SET_PARAM | (addr & 0x7f) << 4;
+ 	writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
+ 
++	if (wbuf) {
++		load[0] = CCI_I2C_WRITE_DISABLE_P | wlen << 4;
++		memcpy(&load[1], wbuf, wlen);
++		for (j = 0; j < wlen + 1; j += 4) {
++			val = load[j];
++			val |= load[j + 1] << 8;
++			val |= load[j + 2] << 16;
++			val |= load[j + 3] << 24;
++			writel(val, cci->base +
++			       CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
++		}
++	}
++
+ 	val = CCI_I2C_READ | len << 4;
+ 	writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
+ 
++	if (wbuf)
++		writel(CCI_I2C_UNLOCK,
++		       cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
++
++	if (len > CCI_READ_FIFO_MAX)
++		return cci_run_long_read(cci, master, queue, buf, len);
++
+ 	ret = cci_run_queue(cci, master, queue);
+ 	if (ret < 0)
+ 		return ret;
+@@ -434,14 +617,23 @@ static int cci_xfer(struct i2c_adapter *
+ 		goto err;
+ 
+ 	for (i = 0; i < num; i++) {
+-		if (msgs[i].flags & I2C_M_RD)
++		if (i + 1 < num && !(msgs[i].flags & I2C_M_RD) &&
++		    (msgs[i + 1].flags & I2C_M_RD) &&
++		    msgs[i].addr == msgs[i + 1].addr) {
+ 			ret = cci_i2c_read(cci, cci_master->master,
+ 					   msgs[i].addr, msgs[i].buf,
++					   msgs[i].len, msgs[i + 1].buf,
++					   msgs[i + 1].len);
++			i++;
++		} else if (msgs[i].flags & I2C_M_RD) {
++			ret = cci_i2c_read(cci, cci_master->master,
++					   msgs[i].addr, NULL, 0, msgs[i].buf,
+ 					   msgs[i].len);
+-		else
++		} else {
+ 			ret = cci_i2c_write(cci, cci_master->master,
+ 					    msgs[i].addr, msgs[i].buf,
+ 					    msgs[i].len);
++		}
+ 
+ 		if (ret < 0)
+ 			break;
+@@ -535,6 +727,7 @@ static int cci_probe(struct platform_dev
+ 		return -ENOMEM;
+ 
+ 	cci->dev = dev;
++	spin_lock_init(&cci->irq_mask_1_lock);
+ 	platform_set_drvdata(pdev, cci);
+ 	cci->data = device_get_match_data(dev);
+ 	if (!cci->data)
+@@ -627,8 +820,8 @@ static int cci_probe(struct platform_dev
+ 		goto disable_clocks;
+ 	}
+ 
+-	val = readl(cci->base + CCI_HW_VERSION);
+-	dev_dbg(dev, "CCI HW version = 0x%08x", val);
++	cci->hw_version = readl(cci->base + CCI_HW_VERSION);
++	dev_info(dev, "CCI HW version = 0x%08x", cci->hw_version);
+ 
+ 	ret = cci_reset(cci);
+ 	if (ret < 0)
+@@ -765,7 +958,8 @@ static const struct cci_data cci_v2_data
+ 	.queue_size = { 64, 16 },
+ 	.quirks = {
+ 		.max_write_len = 11,
+-		.max_read_len = 12,
++		/* Past the FIFO a read is drained while it runs */
++		.max_read_len = 4096,
+ 	},
+ 	.cci_clk_rate =  37500000,
+ 	.params[I2C_MODE_STANDARD] = {

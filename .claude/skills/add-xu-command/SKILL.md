@@ -70,7 +70,7 @@ For both handlers:
 - Reuse existing helpers (`ds5_read`, `ds5_write`, `ds5_hwmc_send`, `ds5_hwmc_wait`, `ds5_get_hwmc`).
 - Locking differs by handler: `ds5_s_ctrl()` acquires `state->lock` itself before the switch; `ds5_g_volatile_ctrl()` does NOT hold `state->lock` — do not assume it is held in GET paths.
 - Follow existing logging patterns (include `__func__`).
-- Guard depth-only controls with `if (state->is_depth)`, RGB-only with `if (state->is_rgb)`, etc.
+- Guard depth-only controls with the handler's `if (is_depth)`, RGB-only with `if (is_rgb)`, etc.: locals both handlers take from `ds5_role(state, sensor)`, the stream the control is for. Outside them use `ds5_serves(state, DS5_MUX_PAD_DEPTH)`.
 
 ### 4. Register the control in init path
 
