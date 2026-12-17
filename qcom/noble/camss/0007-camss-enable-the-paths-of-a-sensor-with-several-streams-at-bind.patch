@@ -1,0 +1,378 @@
+camss: enable the paths of a sensor with several streams at bind
+
+Every link from a CSIPHY to a CSID and from a CSID to a VFE line was created
+disabled, so userspace had to enable a CSID and its lines with media-ctl after
+each boot, point each RDI at a sensor stream, set formats and move metadata
+lines to their metadata nodes before anything streamed. Choosing them needs
+board knowledge a V4L2 application does not have; the Tegra VI's equivalent is
+fixed.
+
+When a sensor with the streams API binds, read its frame descriptor and set
+the paths up: its image streams (entries that are not embedded data, DT 0x12)
+fill the RDIs of one free full CSID first, and the images that do not fit plus
+its embedded-data streams go to a lite CSID, then to a full one if no lite is
+free. A full VFE has three RDIs and, in hardware, the ISP path beside them; a
+lite VFE has four RDIs and no ISP. Each RDI's stream control names its sensor
+stream, the CSIPHY to CSID and CSID to VFE line links are enabled through
+media_entity_setup_link(), and the line feeds its image node or, for embedded
+data, its metadata node with the path's formats set. Every node takes its
+stream's format, so it streams without an S_FMT; a metadata node also takes
+its line's format whenever its buffers are requested. A sensor without a CSI-2
+frame descriptor gets one CSID with RDI N on stream N, lite first. The links
+stay changeable, and sensors without the streams API keep the stock behaviour
+of starting with every link disabled.
+
+Seen on an RB3 Gen 2 with a D457: depth, colour and IR on CSID0/VFE0 RDI0..2,
+the IMU and the three metadata streams on CSID3/VFE3, all streaming after a
+plain boot; every 68-byte metadata line has a valid header and CRC and no
+frame counter gaps, and 200 back-to-back opens of each node all succeed.
+---
+--- a/camss.c
++++ b/camss.c
+@@ -23,6 +23,7 @@
+ #include <linux/videodev2.h>
+ 
+ #include <media/media-device.h>
++#include <media/mipi-csi2.h>
+ #include <media/v4l2-async.h>
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-mc.h>
+@@ -3473,10 +3474,224 @@ static int camss_subdev_notifier_bound(s
+ 	return 0;
+ }
+ 
++/*
++ * camss_claim_csid - Take a free CSID of one kind
++ *
++ * Return its index, which is also its VFE's, or -ENODEV
++ */
++static int camss_claim_csid(struct camss *camss, unsigned long *claimed,
++			    bool lite)
++{
++	unsigned int i;
++
++	for (i = 0; i < camss->res->csid_num; i++) {
++		/* CSID i feeds VFE i, which a SoC with fewer VFEs lacks */
++		if (test_bit(i, claimed) || i >= camss->res->vfe_num ||
++		    csid_is_lite(&camss->csid[i]) != lite)
++			continue;
++		set_bit(i, claimed);
++		return i;
++	}
++
++	return -ENODEV;
++}
++
++static int camss_link_csiphy_csid(struct camss *camss,
++				  struct csiphy_device *csiphy,
++				  struct csid_device *csid)
++{
++	struct media_link *link;
++	int ret;
++
++	link = media_entity_find_link(&csiphy->subdev.entity.pads[MSM_CSIPHY_PAD_SRC],
++				      &csid->subdev.entity.pads[MSM_CSID_PAD_SINK]);
++	ret = link ? media_entity_setup_link(link, MEDIA_LNK_FL_ENABLED) : -ENOLINK;
++	if (ret < 0)
++		dev_warn(camss->dev, "Failed to link CSIPHY%u to CSID%u: %d\n",
++			 csiphy->id, csid->id, ret);
++
++	return ret;
++}
++
++/* A sensor stream and the kind of node that captures it */
++struct camss_route {
++	u32 stream;
++	bool meta;
++};
++
++/*
++ * camss_link_rdi - Route one sensor stream through a CSID RDI to its node
++ *
++ * The RDI's stream control selects the stream. A metadata node takes its
++ * format from its line, so the path's formats are set here for it.
++ */
++static int camss_link_rdi(struct v4l2_subdev *sensor, u32 pad,
++			  struct csid_device *csid, struct vfe_line *l,
++			  unsigned int rdi, const struct camss_route *r)
++{
++	struct v4l2_subdev_format fmt = {
++		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
++		.pad = pad,
++		.stream = r->stream,
++	};
++	struct media_link *link;
++	int ret;
++
++	link = media_entity_find_link(&csid->subdev.entity.pads[MSM_CSID_PAD_FIRST_SRC + rdi],
++				      &l->subdev.entity.pads[MSM_VFE_PAD_SINK]);
++	ret = link ? media_entity_setup_link(link, MEDIA_LNK_FL_ENABLED) :
++		     -ENOLINK;
++	if (!ret && csid->rdi_stream[rdi])
++		ret = v4l2_ctrl_s_ctrl(csid->rdi_stream[rdi], r->stream);
++	if (ret < 0)
++		return ret;
++	if (!r->meta)
++		return msm_video_sync_format(&l->video_out);
++
++	ret = v4l2_subdev_call_state_active(sensor, pad, get_fmt, &fmt);
++	if (!ret) {
++		fmt.pad = MSM_CSID_PAD_FIRST_SRC + rdi;
++		fmt.stream = 0;
++		ret = v4l2_subdev_call_state_active(&csid->subdev, pad, set_fmt,
++						    &fmt);
++	}
++	if (!ret) {
++		fmt.pad = MSM_VFE_PAD_SINK;
++		ret = v4l2_subdev_call_state_active(&l->subdev, pad, set_fmt,
++						    &fmt);
++	}
++	/* The line feeds its metadata node, one enabled link per pad */
++	link = media_entity_find_link(&l->subdev.entity.pads[MSM_VFE_PAD_SRC],
++				      &l->video_out.vdev.entity.pads[0]);
++	if (!ret && link)
++		ret = media_entity_setup_link(link, 0);
++	link = media_entity_find_link(&l->subdev.entity.pads[MSM_VFE_PAD_SRC],
++				      &l->video_meta.vdev.entity.pads[0]);
++	if (!ret)
++		ret = link ? media_entity_setup_link(link, MEDIA_LNK_FL_ENABLED) :
++			     -ENOLINK;
++	if (!ret)
++		ret = msm_video_sync_format(&l->video_meta);
++
++	return ret;
++}
++
++/*
++ * camss_place_routes - Put routes on the RDIs of one free CSID of a kind
++ *
++ * Return how many routes it took (a route whose path fails is dropped with
++ * a warning), or -ENODEV if no CSID of that kind is free.
++ */
++static int camss_place_routes(struct camss *camss, struct v4l2_subdev *sensor,
++			      u32 pad, struct csiphy_device *csiphy,
++			      unsigned long *claimed, bool lite,
++			      const struct camss_route *r, unsigned int n)
++{
++	struct csid_device *csid;
++	struct vfe_device *vfe;
++	unsigned int line, k = 0;
++	int i, ret;
++
++	i = camss_claim_csid(camss, claimed, lite);
++	if (i < 0)
++		return i;
++	csid = &camss->csid[i];
++	vfe = &camss->vfe[i];
++	ret = camss_link_csiphy_csid(camss, csiphy, csid);
++	if (ret < 0)
++		return ret;
++
++	for (line = 0; line < vfe->res->line_num && k < n; line++) {
++		struct vfe_line *l = &vfe->line[line];
++
++		if (l->id == VFE_LINE_PIX && !vfe_is_lite(vfe))
++			continue;
++		ret = camss_link_rdi(sensor, pad, csid, l, line, &r[k]);
++		if (ret < 0)
++			dev_warn(camss->dev, "%s: no path for stream %u: %d\n",
++				 l->subdev.entity.name, r[k].stream, ret);
++		k++;
++	}
++
++	dev_info(camss->dev, "CSIPHY%u: %u streams on CSID%u, VFE%u\n",
++		 csiphy->id, k, csid->id, vfe->id);
++
++	return k;
++}
++
++/*
++ * camss_link_streams_sensor - Enable the paths of a sensor with several streams
++ * @camss: CAMSS device
++ * @sensor: The sensor
++ * @csiphy: CSIPHY the sensor is on
++ * @claimed: CSIDs already given a sensor, updated
++ *
++ * Such a sensor needs an RDI per stream, which userspace cannot pick without
++ * knowing the board, so its paths are fixed here, as a Tegra VI's are. Its
++ * image streams go to a full VFE first, where an ISP could take them; the
++ * images that do not fit and its embedded data go to a lite VFE (four RDIs).
++ * A sensor without a CSI-2 frame descriptor gets RDI N = stream N on one CSID.
++ */
++static void camss_link_streams_sensor(struct camss *camss,
++				      struct v4l2_subdev *sensor,
++				      struct csiphy_device *csiphy,
++				      unsigned long *claimed)
++{
++	struct camss_route img[V4L2_FRAME_DESC_ENTRY_MAX];
++	struct camss_route rest[V4L2_FRAME_DESC_ENTRY_MAX];
++	struct v4l2_mbus_frame_desc fd = { };
++	unsigned int n_img = 0, n_rest = 0, n_fd, done, k, pad;
++	int ret;
++
++	for (pad = 0; pad < sensor->entity.num_pads; pad++)
++		if (sensor->entity.pads[pad].flags & MEDIA_PAD_FL_SOURCE)
++			break;
++	if (pad == sensor->entity.num_pads)
++		return;
++
++	ret = v4l2_subdev_call(sensor, pad, get_frame_desc, pad, &fd);
++	if (ret < 0 || fd.type != V4L2_MBUS_FRAME_DESC_TYPE_CSI2) {
++		for (k = 0; k < MSM_CSID_MAX_SRC_STREAMS; k++)
++			rest[k] = (struct camss_route){ .stream = k };
++		n_rest = MSM_CSID_MAX_SRC_STREAMS;
++	} else {
++		n_fd = min_t(unsigned int, fd.num_entries,
++			     V4L2_FRAME_DESC_ENTRY_MAX);
++		for (k = 0; k < n_fd; k++)
++			if (fd.entry[k].bus.csi2.dt != MIPI_CSI2_DT_EMBEDDED_8B)
++				img[n_img++] = (struct camss_route){
++					.stream = fd.entry[k].stream };
++
++		ret = n_img ? camss_place_routes(camss, sensor, pad, csiphy,
++						 claimed, false, img, n_img) : 0;
++		for (k = ret > 0 ? ret : 0; k < n_img; k++)
++			rest[n_rest++] = img[k];
++		for (k = 0; k < n_fd; k++)
++			if (fd.entry[k].bus.csi2.dt == MIPI_CSI2_DT_EMBEDDED_8B)
++				rest[n_rest++] = (struct camss_route){
++					.stream = fd.entry[k].stream, .meta = true };
++	}
++
++	for (done = 0; done < n_rest; done += ret) {
++		ret = camss_place_routes(camss, sensor, pad, csiphy, claimed,
++					 true, rest + done, n_rest - done);
++		if (ret == -ENODEV)
++			ret = camss_place_routes(camss, sensor, pad, csiphy,
++						 claimed, false, rest + done,
++						 n_rest - done);
++		if (ret <= 0) {
++			dev_warn(camss->dev, "CSIPHY%u: no CSID for %u streams\n",
++				 csiphy->id, n_rest - done);
++			return;
++		}
++	}
++}
++
+ static int camss_subdev_notifier_complete(struct v4l2_async_notifier *async)
+ {
+ 	struct camss *camss = container_of(async, struct camss, notifier);
+ 	struct v4l2_device *v4l2_dev = &camss->v4l2_dev;
++	unsigned long claimed = 0;
+ 	struct v4l2_subdev *sd;
+ 	int ret;
+ 
+@@ -3510,6 +3725,11 @@ static int camss_subdev_notifier_complet
+ 		}
+ 	}
+ 
++	list_for_each_entry(sd, &v4l2_dev->subdevs, list)
++		if (sd->host_priv && (sd->flags & V4L2_SUBDEV_FL_STREAMS))
++			camss_link_streams_sensor(camss, sd, sd->host_priv,
++						  &claimed);
++
+ 	ret = v4l2_device_register_subdev_nodes(&camss->v4l2_dev);
+ 	if (ret < 0)
+ 		return ret;
+--- a/camss-video.c
++++ b/camss-video.c
+@@ -455,6 +455,8 @@ static void video_update_ctrls(struct ca
+  * Video queue operations
+  */
+ 
++static void video_meta_fmt(struct camss_video *video, struct v4l2_format *fmt);
++
+ static int video_queue_setup(struct vb2_queue *q,
+ 	unsigned int *num_buffers, unsigned int *num_planes,
+ 	unsigned int sizes[], struct device *alloc_devs[])
+@@ -464,6 +466,15 @@ static int video_queue_setup(struct vb2_
+ 						&video->active_fmt.fmt.pix_mp;
+ 	unsigned int i;
+ 
++	/* A metadata node's buffers are its line's, whatever was last set */
++	if (!*num_planes && video->type == V4L2_BUF_TYPE_META_CAPTURE) {
++		struct v4l2_format fmt;
++
++		/* Through a copy: the size last set is read from the active format */
++		video_meta_fmt(video, &fmt);
++		video->active_fmt = fmt;
++	}
++
+ 	if (*num_planes) {
+ 		if (*num_planes != format->num_planes)
+ 			return -EINVAL;
+@@ -1159,6 +1170,65 @@ static int video_s_fmt(struct file *file
+ }
+ 
+ /*
++ * msm_video_sync_format - Give a node the format of the stream it captures
++ * @video: struct camss_video
++ *
++ * For a node whose path the driver set up: it then streams the sensor's
++ * current format without an S_FMT.
++ *
++ * Return 0 on success or a negative error code otherwise
++ */
++int msm_video_sync_format(struct camss_video *video)
++{
++	struct media_device *mdev = &video->camss->media_dev;
++	struct v4l2_subdev_format fmt = {
++		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
++	};
++	struct v4l2_format f = {
++		.type = video->type,
++	};
++	struct video_path path;
++	int ret;
++
++	mutex_lock(&mdev->graph_mutex);
++	if (video->type == V4L2_BUF_TYPE_META_CAPTURE) {
++		video_meta_fmt(video, &f);
++		video->active_fmt = f;
++		mutex_unlock(&mdev->graph_mutex);
++		return 0;
++	}
++
++	ret = video_sensor_path(video, &path);
++	if (ret < 0)
++		goto unlock;
++
++	fmt.pad = path.sensor_pad;
++	fmt.stream = path.sensor_stream;
++	ret = v4l2_subdev_call_state_active(path.sensor, pad, get_fmt, &fmt);
++	if (ret < 0)
++		goto unlock;
++
++	ret = camss_format_find_format(fmt.format.code, 0, video->formats,
++				       video->nformats);
++	if (ret < 0)
++		goto unlock;
++
++	f.fmt.pix_mp.pixelformat = video->formats[ret].pixelformat;
++	f.fmt.pix_mp.width = fmt.format.width;
++	f.fmt.pix_mp.height = fmt.format.height;
++	ret = __video_try_fmt(video, &f);
++	if (!ret)
++		ret = video_set_path_format(video, &f);
++	if (!ret)
++		video->active_fmt = f;
++
++unlock:
++	mutex_unlock(&mdev->graph_mutex);
++
++	return ret;
++}
++
++/*
+  * video_meta_fmt - The format of a metadata node
+  * @video: struct camss_video
+  * @fmt: Return the format here, in its multi-planar form
+--- a/camss-video.h
++++ b/camss-video.h
+@@ -58,4 +58,6 @@ int msm_video_register(struct camss_vide
+ 
+ void msm_video_unregister(struct camss_video *video);
+ 
++int msm_video_sync_format(struct camss_video *video);
++
+ #endif /* QC_MSM_CAMSS_VIDEO_H */

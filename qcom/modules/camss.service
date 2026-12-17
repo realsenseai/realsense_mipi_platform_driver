@@ -1,0 +1,14 @@
+[Unit]
+Description=Load the RealSense CAMSS module, which the image deny-lists
+DefaultDependencies=no
+After=systemd-modules-load.service
+Before=sysinit.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# By name: the deny-list stops alias and modules-load.d loading, not this
+ExecStart=/usr/sbin/modprobe qcom_camss
+
+[Install]
+WantedBy=sysinit.target
