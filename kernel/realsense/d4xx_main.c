@@ -3298,7 +3298,26 @@ enum DS5_HWMC_ERR {
 	DS5_HWMC_ERR_LAST,
 };
 
-static int ds5_hwmc_wait(struct ds5 *state, int *fw_error)
+/* STATUS, and on D58x the count of accepted commands beside it in seq */
+static int ds5_hwmc_read_status(struct ds5 *state, u16 *status, u16 *seq)
+{
+	u16 val[2] = { 0, 0 };
+	int ret;
+
+	ds5_dfu_read_lock(&ds5_io_sem);
+	ret = ds5_check_i2c_access(state, true);
+	if (!ret)
+		ret = regmap_raw_read(state->regmap, DS5_HWMC_STATUS, val,
+				      ds5_is_d58x(state) ? 4 : 2);
+	ds5_dfu_read_unlock(&ds5_io_sem);
+	if (!ret) {
+		*status = val[0];
+		*seq = val[1];
+	}
+	return ret;
+}
+
+static int ds5_hwmc_wait(struct ds5 *state, int *fw_error, u16 *seq)
 {
 	int ret = 0;
 	u16 status = DS5_HWMC_STATUS_WIP;
@@ -3320,7 +3339,7 @@ static int ds5_hwmc_wait(struct ds5 *state, int *fw_error)
 		if (!first)
 			msleep_range(1);
 		first = false;
-		ret = ds5_read_poll(state, DS5_HWMC_STATUS, &status);
+		ret = ds5_hwmc_read_status(state, &status, seq);
 		if (ret) {
 			dev_dbg(&state->client->dev,
 				"%s(): I2C read failed (%d)\n", __func__, ret);
@@ -3433,20 +3452,36 @@ static int ds5_hwmc_send(struct ds5 *state,
  * command did not run, so any command can be sent again. Older firmware never
  * sends it, so nothing is repeated there. Any other error may come from a
  * command that ran.
+ *
+ * Newer firmware also counts the commands it accepts. If the count did not change,
+ * this DATA never arrived and the answer belongs to an older command.
  */
 static int ds5_hwmc_run(struct ds5 *state, u16 cmd_len,
 			const struct hwm_cmd *cmd, int *fw_error)
 {
+	u16 before[2] = { 0, 0 };	/* status, count */
+	u16 seq = 0;
 	int attempt, ret;
 
 	for (attempt = 1; ; attempt++) {
+		if (ds5_is_d58x(state)) {
+			ret = ds5_raw_read(state, DS5_HWMC_STATUS, before,
+					   sizeof(before));
+			if (ret)
+				return ret;
+		}
 		ret = ds5_hwmc_send(state, cmd_len, cmd);
 		if (ret)
 			return ret;
-		ret = ds5_hwmc_wait(state, fw_error);
-		if (ret || *fw_error != DS5_HWMC_ERR_NOT_RUN ||
-		    !ds5_is_d58x(state) || attempt == DS5_HWMC_MAX_TRIES)
+		ret = ds5_hwmc_wait(state, fw_error, &seq);
+		if (ret)
 			return ret;
+		/* 0 and 0xffff: firmware without the count */
+		if (before[1] && before[1] != 0xffff && seq == before[1])
+			*fw_error = DS5_HWMC_ERR_NOT_RUN;
+		if (*fw_error != DS5_HWMC_ERR_NOT_RUN || !ds5_is_d58x(state) ||
+		    attempt == DS5_HWMC_MAX_TRIES)
+			return 0;
 		dev_warn_ratelimited(&state->client->dev,
 			"%s(): HWMC 0x%x did not run, send again (%d)\n",
 			__func__, cmd->opcode, attempt);
