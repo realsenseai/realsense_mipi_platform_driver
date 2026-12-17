@@ -3479,10 +3479,11 @@ static int ds5_hwmc_run(struct ds5 *state, u16 cmd_len,
 		ret = ds5_hwmc_wait(state, fw_error, counted ? &seq : NULL);
 		if (ret)
 			return ret;
-		/* 0xffff is never a count: the firmware was downgraded and the
-		 * descriptor is not re-read yet.
+		/* 0 and 0xffff are never counts. 0: the firmware reports v1.2
+		 * but does not count. 0xffff: the firmware was downgraded and
+		 * the descriptor is not re-read yet.
 		 */
-		if (counted && seq == before[1] && seq != 0xffff)
+		if (counted && seq == before[1] && seq && seq != 0xffff)
 			*fw_error = DS5_HWMC_ERR_NOT_RUN;
 		else if (!ds5_is_d58x(state))
 			return 0;

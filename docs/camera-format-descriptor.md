@@ -123,7 +123,7 @@ Four rules fall out of that, and they are the whole compatibility contract:
   layout, the XU/control map, or calibration geometry with no new plumbing.
 - **`ver_minor` also announces register additions outside the blob.** From v1.2 the
   camera serves its count of accepted HWMC commands at `0x4906`, beside STATUS at
-  `0x4904`. The count is never `0xffff`. The CRC does not cover the version, so a reload
+  `0x4904`. The count is never 0 or `0xffff`. The CRC does not cover the version, so a reload
   compares both.
 - **A `ver_major` the driver does not know is a hard fall back** to the built-in tables —
   not a best-effort parse.
