@@ -308,7 +308,7 @@ sequenceDiagram
     loop For all ports
         Probe->>DT: Read "cam-type" property
         DT-->>Probe: Camera type string
-        Probe->>Probe: Set flags:<br/>state->is_depth<br/>state->is_rgb<br/>state->is_y8<br/>state->is_imu
+        Probe->>Probe: Set state->role from it<br/>(none: DS5_ROLE_ANY, serves every stream)
     end
 ```
 
@@ -320,7 +320,7 @@ This phase ensures the D4xx camera hardware is accessible via I2C and properly r
 1. **Initial I2C Test**: Reads a known register (0x5020) to verify I2C communication
 2. **Retry Mechanism**: Attempts up to 5 times to handle timing issues during power-up
 3. **Camera Type Detection**: Reads the `cam-type` property from device tree
-4. **State Flags**: Sets internal flags based on camera type for later initialization
+4. **Role**: Sets `state->role` from the camera type for later initialization
 
 #### Example Code Flow:
 ```c
@@ -343,7 +343,7 @@ do
     if (child != NULL)
     {
         err = of_property_read_string(port, "cam-type", &str_value);
-        // Set appropriate flags
+        // Set state->role from it
         ...
     }
 } while (child != NULL);
@@ -363,7 +363,7 @@ This phase validates I2C connectivity to the camera hardware and iterates over t
 ```mermaid
 sequenceDiagram
     participant Probe as ds5_probe()
-    alt is_depth == true
+    alt ds5_serves(state, DS5_MUX_PAD_DEPTH)
         Probe->>Probe: ds5_chrdev_init(client, state)
         Probe->>Probe: Allocate char device region
         Probe->>Probe: Create device class "d4xx"
@@ -889,11 +889,8 @@ struct ds5 {
     struct device *ser_dev;
     struct device *dser_dev;
     
-    // Flags
-    bool is_depth;
-    bool is_rgb;
-    bool is_y8;
-    bool is_imu;
+    // The stream this instance serves; DS5_ROLE_ANY: all of them
+    enum ds5_mux_pad role;
 };
 ```
 

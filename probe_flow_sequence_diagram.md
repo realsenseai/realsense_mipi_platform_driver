@@ -313,7 +313,7 @@ sequenceDiagram
     HW-->>Probe: Device response
     Probe->>DT: Read "cam-type" property
     DT-->>Probe: Camera type string
-    Probe->>Probe: Set flags:<br/>state->is_depth<br/>state->is_rgb<br/>state->is_y8<br/>state->is_imu
+    Probe->>Probe: Set state->role from it<br/>(none: DS5_ROLE_ANY, serves every stream)
 ```
 
 ### What is Hardware Communication Verification?
@@ -324,7 +324,7 @@ This phase ensures the D4xx camera hardware is accessible via I2C and properly r
 1. **Initial I2C Test**: Reads a known register (0x5020) to verify I2C communication
 2. **Retry Mechanism**: Attempts up to 5 times to handle timing issues during power-up
 3. **Camera Type Detection**: Reads the `cam-type` property from device tree
-4. **State Flags**: Sets internal flags based on camera type for later initialization
+4. **Role**: Sets `state->role` from the camera type for later initialization
 
 #### Example Code Flow:
 ```c
@@ -339,15 +339,15 @@ for (i = 0; i < 5; i++) {
 // Read cam-type from device tree
 ret = of_property_read_string(dev->of_node, "cam-type", &cam_type);
 
-// Set appropriate flags
+// Set the role
 if (!strcmp(cam_type, "Depth"))
-    state->is_depth = 1;
+    state->role = DS5_MUX_PAD_DEPTH;
 else if (!strcmp(cam_type, "RGB"))
-    state->is_rgb = 1;
+    state->role = DS5_MUX_PAD_RGB;
 else if (!strcmp(cam_type, "Y8"))
-    state->is_y8 = 1;
+    state->role = DS5_MUX_PAD_IR;
 else if (!strcmp(cam_type, "IMU"))
-    state->is_imu = 1;
+    state->role = DS5_MUX_PAD_IMU;
 ```
 
 #### Camera Type Examples:
@@ -401,7 +401,7 @@ This phase validates I2C connectivity to the camera hardware and identifies the 
 ```mermaid
 sequenceDiagram
     participant Probe as ds5_probe()
-    alt is_depth == true
+    alt ds5_serves(state, DS5_MUX_PAD_DEPTH)
         Probe->>Probe: ds5_chrdev_init(client, state)
         Probe->>Probe: Allocate char device region
         Probe->>Probe: Create device class "d4xx"
@@ -900,7 +900,7 @@ sequenceDiagram
     VI->>Mux: .s_stream(1)
     activate Mux
     
-    Mux->>Mux: Determine active sensor<br/>(based on is_depth/is_rgb/is_y8/is_imu)
+    Mux->>Mux: Determine active sensor<br/>(ds5_role_sensor() of state->role)
     
     alt CONFIG_VIDEO_D4XX_SERDES
         Mux->>Mux: max9296_get_available_pipe_id()
@@ -977,11 +977,8 @@ struct ds5 {
     struct device *ser_dev;
     struct device *dser_dev;
     
-    // Flags
-    bool is_depth;
-    bool is_rgb;
-    bool is_y8;
-    bool is_imu;
+    // The stream this instance serves; DS5_ROLE_ANY: all of them
+    enum ds5_mux_pad role;
 };
 ```
 

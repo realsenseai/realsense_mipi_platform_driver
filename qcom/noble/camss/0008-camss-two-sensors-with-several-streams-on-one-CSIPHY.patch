@@ -1,0 +1,327 @@
+camss: two sensors with several streams on one CSIPHY
+
+Two cameras behind one deserializer share its CSI-2 output and so one
+CSIPHY. Each still gets CSIDs of its own at bind, and a CSID now records
+the sensor it was claimed for: the frame descriptor it routes from, the
+video node's path, controls and S_FMT, and the sensor stream the CSIPHY
+starts all take that sensor, not the first one linked to the CSIPHY. The
+media graph cannot show which that is, as both sensors link to the one
+CSIPHY sink pad, so each CSID reports it in a read-only "Sensor" control.
+
+The cameras' streams are told apart by VC, and one past 3 is CSI-2's VC
+extension, which a CSID decodes only in its VC mode; in 2-bit mode it
+reads VC 4 as VC 0. So the CSIPHY keeps the highest VC any of its sensors
+describes, and every CSID claimed on it uses VC mode when that is past 3.
+---
+--- a/camss.c
++++ b/camss.c
+@@ -2781,6 +2781,30 @@ void camss_disable_clocks(int nclocks, s
+ }
+ 
+ /*
++ * camss_csid_sensor_pad - The sensor a CSID was claimed for
++ * @entity: Media entity, a CSID or not
++ *
++ * A CSIPHY may carry several sensors, so the sensor behind a CSID is the one
++ * it was claimed for, not the first linked to its CSIPHY.
++ *
++ * Return the sensor's source pad, or NULL for any other entity or a CSID
++ * claimed for none
++ */
++struct media_pad *camss_csid_sensor_pad(struct media_entity *entity)
++{
++	struct v4l2_subdev *sd;
++
++	if (!is_media_entity_v4l2_subdev(entity))
++		return NULL;
++
++	sd = media_entity_to_v4l2_subdev(entity);
++	if (sd->grp_id != CAMSS_GRP_ID_CSID)
++		return NULL;
++
++	return ((struct csid_device *)v4l2_get_subdevdata(sd))->sensor_pad;
++}
++
++/*
+  * camss_find_sensor_pad - Find the source pad of the linked sensor
+  * @entity: Media entity to start searching from
+  *
+@@ -2791,6 +2815,10 @@ struct media_pad *camss_find_sensor_pad(
+ 	struct media_pad *pad;
+ 
+ 	while (1) {
++		pad = camss_csid_sensor_pad(entity);
++		if (pad)
++			return pad;
++
+ 		pad = &entity->pads[0];
+ 		if (!(pad->flags & MEDIA_PAD_FL_SINK))
+ 			return NULL;
+@@ -3603,6 +3631,8 @@ static int camss_place_routes(struct cam
+ 	ret = camss_link_csiphy_csid(camss, csiphy, csid);
+ 	if (ret < 0)
+ 		return ret;
++	csid->sensor_pad = &sensor->entity.pads[pad];
++	v4l2_ctrl_s_ctrl_string(csid->sensor_ctrl, sensor->name);
+ 
+ 	for (line = 0; line < vfe->res->line_num && k < n; line++) {
+ 		struct vfe_line *l = &vfe->line[line];
+@@ -3661,6 +3691,8 @@ static void camss_link_streams_sensor(st
+ 		n_fd = min_t(unsigned int, fd.num_entries,
+ 			     V4L2_FRAME_DESC_ENTRY_MAX);
+ 		for (k = 0; k < n_fd; k++)
++			csiphy->max_vc = max(csiphy->max_vc, fd.entry[k].bus.csi2.vc);
++		for (k = 0; k < n_fd; k++)
+ 			if (fd.entry[k].bus.csi2.dt != MIPI_CSI2_DT_EMBEDDED_8B)
+ 				img[n_img++] = (struct camss_route){
+ 					.stream = fd.entry[k].stream };
+@@ -3740,7 +3772,10 @@ static int camss_subdev_notifier_complet
+ 	return media_device_register(&camss->media_dev);
+ }
+ 
+-/* A video node takes its sensor's controls at open (video_update_ctrls()) */
++/*
++ * A sensor leaving frees its controls and takes its pads: the video nodes let go
++ * of the controls they took at open, the CSIDs claimed for it forget its pads.
++ */
+ static void camss_subdev_notifier_unbind(struct v4l2_async_notifier *async,
+ 					 struct v4l2_subdev *subdev,
+ 					 struct v4l2_async_connection *asd)
+@@ -3757,6 +3792,13 @@ static void camss_subdev_notifier_unbind
+ 			msm_video_drop_ctrls(&camss->vfe[i].line[j].video_meta,
+ 					     &subdev->entity);
+ 		}
++
++	mutex_lock(&camss->media_dev.graph_mutex);
++	for (i = 0; i < camss->res->csid_num; i++)
++		if (camss->csid[i].sensor_pad &&
++		    camss->csid[i].sensor_pad->entity == &subdev->entity)
++			camss->csid[i].sensor_pad = NULL;
++	mutex_unlock(&camss->media_dev.graph_mutex);
+ }
+ 
+ static const struct v4l2_async_notifier_operations camss_subdev_notifier_ops = {
+--- a/camss-csid.c
++++ b/camss-csid.c
+@@ -771,6 +771,16 @@ static int csid_route_rdi(struct csid_de
+ 	route->dt = format->data_type;
+ 	csid->phy.max_vc = max(csid->phy.max_vc, route->vc);
+ 
++	/* Another sensor's extended VCs on the CSIPHY need this CSID's VC mode too */
++	if (csid->sensor_pad) {
++		struct v4l2_subdev *sensor =
++			media_entity_to_v4l2_subdev(csid->sensor_pad->entity);
++		struct csiphy_device *csiphy = sensor->host_priv;
++
++		if (csiphy)
++			csid->phy.max_vc = max(csid->phy.max_vc, csiphy->max_vc);
++	}
++
+ 	if (!csid->testgen.enabled &&
+ 	    !camss_get_frame_desc(&csid->subdev.entity, &fd)) {
+ 		num = min_t(unsigned int, fd.num_entries,
+@@ -1285,6 +1295,9 @@ static int csid_s_ctrl(struct v4l2_ctrl
+ 		/* Takes effect when the RDI next starts */
+ 		ret = 0;
+ 		break;
++	case MSM_CSID_CID_SENSOR:
++		ret = 0;
++		break;
+ 	}
+ 
+ 	return ret;
+@@ -1294,6 +1307,17 @@ static const struct v4l2_ctrl_ops csid_c
+ 	.s_ctrl = csid_s_ctrl,
+ };
+ 
++/* Two sensors may share the CSIPHY: userspace finds a CSID's here */
++static const struct v4l2_ctrl_config csid_sensor_ctrl = {
++	.ops = &csid_ctrl_ops,
++	.id = MSM_CSID_CID_SENSOR,
++	.name = "Sensor",
++	.type = V4L2_CTRL_TYPE_STRING,
++	.flags = V4L2_CTRL_FLAG_READ_ONLY,
++	.max = sizeof_field(struct v4l2_subdev, name) - 1,
++	.step = 1,
++};
++
+ static const char * const csid_rdi_stream_names[MSM_CSID_MAX_SRC_STREAMS] = {
+ 	"RDI0 Stream",
+ 	"RDI1 Stream",
+@@ -1638,7 +1662,7 @@ int msm_csid_register_entity(struct csid
+ 	sd->grp_id = CAMSS_GRP_ID_CSID;
+ 	v4l2_set_subdevdata(sd, csid);
+ 
+-	ret = v4l2_ctrl_handler_init(&csid->ctrls, 1 + MSM_CSID_MAX_SRC_STREAMS);
++	ret = v4l2_ctrl_handler_init(&csid->ctrls, 2 + MSM_CSID_MAX_SRC_STREAMS);
+ 	if (ret < 0) {
+ 		dev_err(dev, "Failed to init ctrl handler: %d\n", ret);
+ 		return ret;
+@@ -1670,6 +1694,7 @@ int msm_csid_register_entity(struct csid
+ 
+ 		csid->rdi_stream[i] = v4l2_ctrl_new_custom(&csid->ctrls, &cfg, NULL);
+ 	}
++	csid->sensor_ctrl = v4l2_ctrl_new_custom(&csid->ctrls, &csid_sensor_ctrl, NULL);
+ 
+ 	if (csid->ctrls.error) {
+ 		dev_err(dev, "Failed to init ctrl: %d\n", csid->ctrls.error);
+--- a/camss-csid.h
++++ b/camss-csid.h
+@@ -55,6 +55,8 @@
+ 
+ /* Driver-private control: the sensor stream an RDI captures */
+ #define MSM_CSID_CID_RDI_STREAM(rdi)	(V4L2_CID_USER_BASE + 0x1f00 + (rdi))
++/* Read-only name of the sensor the CSID was claimed for */
++#define MSM_CSID_CID_SENSOR		MSM_CSID_CID_RDI_STREAM(MSM_CSID_MAX_SRC_STREAMS)
+ /* The V4L2 subdev stream id limit, which the core keeps to itself */
+ #define MSM_CSID_MAX_STREAM_ID		63
+ 
+@@ -227,6 +229,9 @@ struct csid_device {
+ 	struct v4l2_ctrl *testgen_mode;
+ 	struct v4l2_ctrl *rdi_stream[MSM_CSID_MAX_SRC_STREAMS];
+ 	struct csid_rdi_route route[MSM_CSID_MAX_SRC_STREAMS];
++	/* Source pad of the sensor this CSID was claimed for at bind */
++	struct media_pad *sensor_pad;
++	struct v4l2_ctrl *sensor_ctrl;
+ 	struct mutex stream_lock;
+ 	u8 streaming;
+ 	const struct csid_subdev_resources *res;
+--- a/camss-csiphy.c
++++ b/camss-csiphy.c
+@@ -319,8 +319,9 @@ static void csiphy_stream_off(struct csi
+ }
+ 
+ /*
+- * csiphy_sensor_stream - Start or stop one stream of the linked sensor
++ * csiphy_sensor_stream - Start or stop one stream of a linked sensor
+  * @csiphy: CSIPHY device
++ * @sensor: Source pad of the sensor, NULL for the first one linked
+  * @stream: Sensor stream
+  * @enable: Requested streaming state
+  *
+@@ -330,14 +331,14 @@ static void csiphy_stream_off(struct csi
+  *
+  * Return 0 on success or a negative error code otherwise
+  */
+-static int csiphy_sensor_stream(struct csiphy_device *csiphy, u32 stream,
+-				int enable)
++static int csiphy_sensor_stream(struct csiphy_device *csiphy,
++				struct media_pad *sensor, u32 stream, int enable)
+ {
+ 	struct media_pad *pad;
+ 	struct v4l2_subdev *sd;
+ 	int ret;
+ 
+-	pad = media_pad_remote_pad_first(&csiphy->pads[MSM_CSIPHY_PAD_SINK]);
++	pad = sensor ?: media_pad_remote_pad_first(&csiphy->pads[MSM_CSIPHY_PAD_SINK]);
+ 	if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
+ 		return 0;
+ 
+@@ -365,6 +366,7 @@ static int csiphy_sensor_stream(struct c
+ /*
+  * msm_csiphy_stream - Start or stop one sensor stream through a CSIPHY
+  * @sd: CSIPHY V4L2 subdevice
++ * @sensor: Source pad of the sensor, NULL for the first one linked
+  * @stream: Sensor stream
+  * @enable: Requested streaming state
+  *
+@@ -373,7 +375,8 @@ static int csiphy_sensor_stream(struct c
+  *
+  * Return 0 on success or a negative error code otherwise
+  */
+-int msm_csiphy_stream(struct v4l2_subdev *sd, u32 stream, int enable)
++int msm_csiphy_stream(struct v4l2_subdev *sd, struct media_pad *sensor,
++		      u32 stream, int enable)
+ {
+ 	struct csiphy_device *csiphy = v4l2_get_subdevdata(sd);
+ 	int ret = 0;
+@@ -387,7 +390,7 @@ int msm_csiphy_stream(struct v4l2_subdev
+ 				goto unlock;
+ 		}
+ 
+-		ret = csiphy_sensor_stream(csiphy, stream, 1);
++		ret = csiphy_sensor_stream(csiphy, sensor, stream, 1);
+ 		if (ret < 0) {
+ 			if (!csiphy->stream_count)
+ 				csiphy_stream_off(csiphy);
+@@ -399,7 +402,7 @@ int msm_csiphy_stream(struct v4l2_subdev
+ 		if (!--csiphy->stream_count)
+ 			csiphy_stream_off(csiphy);
+ 
+-		ret = csiphy_sensor_stream(csiphy, stream, 0);
++		ret = csiphy_sensor_stream(csiphy, sensor, stream, 0);
+ 	}
+ 
+ unlock:
+--- a/camss-csiphy.h
++++ b/camss-csiphy.h
+@@ -103,6 +103,8 @@ struct csiphy_device {
+ 	const struct csiphy_subdev_resources *res;
+ 	struct mutex stream_lock;
+ 	unsigned int stream_count;
++	/* Highest VC any sensor on this CSIPHY sends, from its frame descriptor */
++	u8 max_vc;
+ };
+ 
+ struct camss_subdev_resources;
+@@ -116,7 +118,8 @@ int msm_csiphy_register_entity(struct cs
+ 
+ void msm_csiphy_unregister_entity(struct csiphy_device *csiphy);
+ 
+-int msm_csiphy_stream(struct v4l2_subdev *sd, u32 stream, int enable);
++int msm_csiphy_stream(struct v4l2_subdev *sd, struct media_pad *sensor,
++		      u32 stream, int enable);
+ 
+ extern const struct csiphy_formats csiphy_formats_8x16;
+ extern const struct csiphy_formats csiphy_formats_8x96;
+--- a/camss.h
++++ b/camss.h
+@@ -165,6 +165,7 @@ void camss_disable_clocks(int nclocks, s
+ #define CAMSS_GRP_ID_CSIPHY	BIT(1)
+ 
+ struct media_pad *camss_find_sensor_pad(struct media_entity *entity);
++struct media_pad *camss_csid_sensor_pad(struct media_entity *entity);
+ struct media_entity *camss_find_sensor(struct media_entity *entity);
+ int camss_get_frame_desc(struct media_entity *entity,
+ 			 struct v4l2_mbus_frame_desc *fd);
+--- a/camss-video.c
++++ b/camss-video.c
+@@ -247,6 +247,11 @@ static int video_find_path(struct camss_
+ 			path->csid = subdev;
+ 			path->csid_pad = source->index;
+ 			stream = msm_csid_pad_stream(subdev, source->index);
++			if (camss_csid_sensor_pad(entity)) {
++				source = camss_csid_sensor_pad(entity);
++				entity = source->entity;
++				break;
++			}
+ 		}
+ 	}
+ 
+@@ -432,8 +437,14 @@ static void video_update_ctrls(struct ca
+ 		entity = source->entity;
+ 		subdev = media_entity_to_v4l2_subdev(entity);
+ 
+-		if (subdev->grp_id == CAMSS_GRP_ID_CSID)
++		if (subdev->grp_id == CAMSS_GRP_ID_CSID) {
+ 			stream = msm_csid_pad_stream(subdev, source->index);
++			if (camss_csid_sensor_pad(entity)) {
++				source = camss_csid_sensor_pad(entity);
++				entity = source->entity;
++				break;
++			}
++		}
+ 	}
+ 
+ 	/* Only a sensor the graph reaches, and not one unbinding */
+@@ -624,7 +635,9 @@ static int video_stream(struct camss_vid
+ 			csid = subdev;
+ 			csid_pad = pad->index;
+ 		} else if (subdev->grp_id == CAMSS_GRP_ID_CSIPHY)
+-			ret = msm_csiphy_stream(subdev, stream, enable);
++			ret = msm_csiphy_stream(subdev, csid ?
++						camss_csid_sensor_pad(&csid->entity) : NULL,
++						stream, enable);
+ 		else
+ 			ret = v4l2_subdev_call(subdev, video, s_stream, enable);
+ 
