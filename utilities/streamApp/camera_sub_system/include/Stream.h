@@ -114,7 +114,9 @@ private:
     std::mutex mStreamingMutex {};
     bool mIsStreaming {false};
     uint32_t mMemoryType;
+    v4l2_buf_type mBufType {V4L2_BUF_TYPE_VIDEO_CAPTURE};
     struct v4l2_buffer mV4l2Buffer {0};
+    struct v4l2_plane mPlanes[VIDEO_MAX_PLANES] {};
     std::mutex mDisplayMutex;
     std::condition_variable mDisplayCV;
     std::list<uint32_t> mDisplayIndex {};
@@ -139,6 +141,8 @@ private:
     int enumerateFormats();
     int enumFrameSizes(unsigned int, std::uint32_t);
     int enumFrameIntervals(unsigned int, std::uint32_t, std::uint32_t, std::uint32_t);
+    void prepareBuffer(struct v4l2_buffer &buf, struct v4l2_plane *planes,
+                       uint32_t memory, uint32_t index);
     int initMmap(std::vector<RsBuffer*> rsBuffers);
     int unInitMmap();
     int cleanup();

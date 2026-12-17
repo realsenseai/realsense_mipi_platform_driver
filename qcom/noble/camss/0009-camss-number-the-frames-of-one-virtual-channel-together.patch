@@ -1,0 +1,312 @@
+camss: number the frames of one virtual channel together
+
+An image and its embedded data are two streams of one virtual channel,
+captured by two lines, on a D4xx camera even by two VFEs. Each line numbered
+its buffers by counting those it had filled. A line loses a frame when a
+sibling starts, because the VFE bus reset re-arms it, and the two lines lose
+different ones, so from then on the numbers of an image and of its metadata
+differed. librealsense pairs the two by that number and drops the frames it
+cannot pair. Seen on the RB3 Gen 2: depth, colour and infrared together gave
+no frameset in most runs, though all six nodes returned every buffer.
+
+Number a frame by when it started. The CSID latches the time of each path's
+frame start from one 19.2 MHz timer, and the frame start packet of a virtual
+channel reaches every path that captures it at the same instant. The CSIPHY
+keeps the newest start time and its number for each virtual channel: a buffer
+whose frame started later takes the next number, one of the same frame the
+same number, and one that started before the newest the number before it. A
+frame neither line captured leaves no gap, as before. The
+count starts again at 0 once no path captures the virtual channel.
+
+Only the gen2 CSID behind a 17x VFE has it; other hardware counts buffers as
+before.
+---
+--- a/camss-csid-gen2.c
++++ b/camss-csid-gen2.c
+@@ -136,6 +136,9 @@
+ 
+ /* Last line << 16 | first line */
+ #define CSID_RDI_RPP_VCROP(rdi)		((csid_is_lite(csid) ? 0x220 : 0x320) + 0x100 * (rdi))
++#define CSID_RDI_SOF_TIME(rdi)		((csid_is_lite(csid) ? 0x290 : 0x390) + 0x100 * (rdi))
++#define CSID_RDI_PREV_SOF_TIME(rdi)	((csid_is_lite(csid) ? 0x298 : 0x398) + 0x100 * (rdi))
++#define CSID_RDI_EOF_TIME(rdi)		((csid_is_lite(csid) ? 0x2a0 : 0x3a0) + 0x100 * (rdi))
+ 
+ #define CSID_TPG_CTRL		0x600
+ #define		TPG_CTRL_TEST_EN		0
+@@ -405,6 +408,29 @@ static void csid_start_rdi(struct csid_d
+ 	__csid_ctrl_rdi(csid, 1, rdi);
+ }
+ 
++static u64 csid_read_time(struct csid_device *csid, u32 reg)
++{
++	u32 hi, lo;
++
++	do {
++		hi = readl_relaxed(csid->base + reg + 4);
++		lo = readl_relaxed(csid->base + reg);
++	} while (hi != readl_relaxed(csid->base + reg + 4));
++
++	return (u64)hi << 32 | lo;
++}
++
++static u64 csid_frame_sof(struct csid_device *csid, u8 rdi)
++{
++	u64 sof = csid_read_time(csid, CSID_RDI_SOF_TIME(rdi));
++
++	/* The next frame may have started already */
++	if (sof > csid_read_time(csid, CSID_RDI_EOF_TIME(rdi)))
++		return csid_read_time(csid, CSID_RDI_PREV_SOF_TIME(rdi));
++
++	return sof;
++}
++
+ static void csid_configure_stream(struct csid_device *csid, u8 enable)
+ {
+ 	u8 i;
+@@ -560,6 +586,7 @@ const struct csid_hw_ops csid_ops_gen2 =
+ 	.configure_stream = csid_configure_stream,
+ 	.configure_rdi = csid_configure_rdi,
+ 	.start_rdi = csid_start_rdi,
++	.frame_sof = csid_frame_sof,
+ 	.configure_testgen_pattern = csid_configure_testgen_pattern,
+ 	.hw_version = csid_hw_version,
+ 	.isr = csid_isr,
+--- a/camss-csid.c
++++ b/camss-csid.c
+@@ -854,6 +854,76 @@ static int csid_configure_all(struct csi
+ 	return 0;
+ }
+ 
++/* Start times this close are one frame's: 1 ms of the 19.2 MHz timer */
++#define CSID_SAME_FRAME_TICKS	19200
++
++/* The RDIs of one virtual channel, on any CSID, number its frames together */
++static void csid_count_frames(struct csid_device *csid, u8 rdi, bool enable)
++{
++	struct csid_rdi_route *route = &csid->route[rdi];
++	struct csiphy_frame_count *count;
++	struct csiphy_device *csiphy;
++	unsigned long flags;
++
++	if (enable)
++		route->csiphy = csid->res->hw_ops->frame_sof && !csid->testgen.enabled &&
++				csid->phy.csiphy_id < csid->camss->res->csiphy_num ?
++				&csid->camss->csiphy[csid->phy.csiphy_id] : NULL;
++	csiphy = route->csiphy;
++	if (!csiphy)
++		return;
++
++	count = &csiphy->frames[route->vc % CSIPHY_NUM_VC];
++	spin_lock_irqsave(&csiphy->frame_lock, flags);
++	if (!enable)
++		count->users--;
++	else if (!count->users++)
++		count->sof = 0;
++	spin_unlock_irqrestore(&csiphy->frame_lock, flags);
++}
++
++/*
++ * msm_csid_frame_sequence - Number the frame an RDI completed last
++ * @csid: CSID device
++ * @rdi: RDI
++ * @sequence: The number, left alone if the RDI's frames are not counted
++ *
++ * An image and its embedded data are captured by two lines that lose frames
++ * independently, so a frame is known by its hardware start time, which both
++ * report, and not by the buffers a line has filled. Called from the VFE's
++ * interrupt handler.
++ */
++void msm_csid_frame_sequence(struct csid_device *csid, u8 rdi, u32 *sequence)
++{
++	struct csid_rdi_route *route = &csid->route[rdi];
++	struct csiphy_device *csiphy = route->csiphy;
++	struct csiphy_frame_count *count;
++	unsigned long flags;
++	s64 newer;
++	u64 sof;
++
++	if (!csiphy)
++		return;
++
++	sof = csid->res->hw_ops->frame_sof(csid, rdi);
++	count = &csiphy->frames[route->vc % CSIPHY_NUM_VC];
++
++	spin_lock_irqsave(&csiphy->frame_lock, flags);
++	newer = sof - count->sof;
++	if (!count->sof) {
++		count->sof = sof;
++		count->sequence = 0;
++	} else if (newer > CSID_SAME_FRAME_TICKS) {
++		count->sof = sof;
++		count->sequence++;
++	}
++	/* The other line may already have completed the frame after this one */
++	*sequence = count->sequence;
++	if (newer < -CSID_SAME_FRAME_TICKS && count->sequence)
++		(*sequence)--;
++	spin_unlock_irqrestore(&csiphy->frame_lock, flags);
++}
++
+ /*
+  * msm_csid_stream - Start or stop the stream of one CSID source pad
+  * @sd: CSID V4L2 subdevice
+@@ -884,6 +954,7 @@ int msm_csid_stream(struct v4l2_subdev *
+ 			goto unlock;
+ 
+ 		csid->streaming &= ~BIT(rdi);
++		csid_count_frames(csid, rdi, false);
+ 		if (hw_ops->configure_rdi)
+ 			hw_ops->configure_rdi(csid, rdi, 0);
+ 		else
+@@ -923,6 +994,7 @@ int msm_csid_stream(struct v4l2_subdev *
+ 	if (ret < 0)
+ 		goto unlock;
+ 
++	csid_count_frames(csid, rdi, true);
+ 	csid->streaming |= BIT(rdi);
+ 	*stream = csid->route[rdi].stream;
+ 
+--- a/camss-csid.h
++++ b/camss-csid.h
+@@ -109,11 +109,13 @@ struct csid_phy_config {
+  * @stream: Sensor stream, latched from the RDI's stream control
+  * @vc: CSI-2 virtual channel
+  * @dt: CSI-2 data type
++ * @csiphy: CSIPHY that counts the frames of @vc, or NULL if none does
+  */
+ struct csid_rdi_route {
+ 	u8 stream;
+ 	u8 vc;
+ 	u8 dt;
++	struct csiphy_device *csiphy;
+ };
+ 
+ struct csid_device;
+@@ -145,6 +147,15 @@ struct csid_hw_ops {
+ 	void (*start_rdi)(struct csid_device *csid, u8 rdi);
+ 
+ 	/*
++	 * frame_sof - Hardware start time of the frame an RDI completed last
++	 * @csid: CSID device
++	 * @rdi: RDI
++	 *
++	 * Optional. The same frame has the same time on every CSID.
++	 */
++	u64 (*frame_sof)(struct csid_device *csid, u8 rdi);
++
++	/*
+ 	 * configure_testgen_pattern - Validates and configures output pattern mode
+ 	 * of test pattern generator
+ 	 * @csid: CSID device
+@@ -282,6 +293,8 @@ u32 msm_csid_pad_stream(struct v4l2_subd
+ 
+ void msm_csid_start_rdi(struct v4l2_subdev *sd, unsigned int pad);
+ 
++void msm_csid_frame_sequence(struct csid_device *csid, u8 rdi, u32 *sequence);
++
+ extern const char * const csid_testgen_modes[];
+ 
+ extern const struct csid_formats csid_formats_4_1;
+--- a/camss-csiphy.c
++++ b/camss-csiphy.c
+@@ -668,6 +668,7 @@ int msm_csiphy_subdev_init(struct camss
+ 	csiphy->cfg.combo_mode = 0;
+ 	csiphy->res = &res->csiphy;
+ 	mutex_init(&csiphy->stream_lock);
++	spin_lock_init(&csiphy->frame_lock);
+ 
+ 	/* Memory */
+ 
+--- a/camss-csiphy.h
++++ b/camss-csiphy.h
+@@ -85,6 +85,20 @@ struct csiphy_subdev_resources {
+ 	const struct csiphy_formats *formats;
+ };
+ 
++#define CSIPHY_NUM_VC 32
++
++/*
++ * struct csiphy_frame_count - Frames of one virtual channel
++ * @users: RDIs capturing the channel, on any CSID
++ * @sof: Start time of the newest frame counted
++ * @sequence: Its number
++ */
++struct csiphy_frame_count {
++	unsigned int users;
++	u64 sof;
++	u32 sequence;
++};
++
+ struct csiphy_device {
+ 	struct camss *camss;
+ 	u8 id;
+@@ -105,6 +119,8 @@ struct csiphy_device {
+ 	unsigned int stream_count;
+ 	/* Highest VC any sensor on this CSIPHY sends, from its frame descriptor */
+ 	u8 max_vc;
++	spinlock_t frame_lock; /* protects frames[] */
++	struct csiphy_frame_count frames[CSIPHY_NUM_VC];
+ };
+ 
+ struct camss_subdev_resources;
+--- a/camss-vfe-17x.c
++++ b/camss-vfe-17x.c
+@@ -444,6 +444,7 @@ static int vfe_enable_output(struct vfe_
+ 	struct vfe_output *output = &line->output;
+ 	const struct vfe_hw_ops *ops = vfe->res->hw_ops;
+ 	struct media_entity *sensor;
++	struct media_pad *source;
+ 	unsigned long flags;
+ 	unsigned int frame_skip = 0;
+ 	unsigned int i;
+@@ -458,8 +459,17 @@ static int vfe_enable_output(struct vfe_
+ 			frame_skip = VFE_FRAME_DROP_VAL - 1;
+ 	}
+ 
++	source = media_pad_remote_pad_first(&line->pads[MSM_VFE_PAD_SINK]);
++
+ 	spin_lock_irqsave(&vfe->output_lock, flags);
+ 
++	output->csid = NULL;
++	if (source &&
++	    media_entity_to_v4l2_subdev(source->entity)->grp_id == CAMSS_GRP_ID_CSID) {
++		output->csid = v4l2_get_subdevdata(media_entity_to_v4l2_subdev(source->entity));
++		output->csid_rdi = source->index - MSM_CSID_PAD_FIRST_SRC;
++	}
++
+ 	ops->reg_update_clear(vfe, line->id);
+ 
+ 	if (output->state > VFE_OUTPUT_RESERVED) {
+@@ -639,7 +649,7 @@ static void vfe_isr_wm_done(struct vfe_d
+ 	struct camss_buffer *ready_buf;
+ 	struct vfe_output *output;
+ 	unsigned long flags;
+-	u32 index;
++	u32 index, sequence;
+ 	u64 ts = ktime_get_ns();
+ 
+ 	spin_lock_irqsave(&vfe->output_lock, flags);
+@@ -661,7 +671,10 @@ static void vfe_isr_wm_done(struct vfe_d
+ 	}
+ 
+ 	ready_buf->vb.vb2_buf.timestamp = ts;
+-	ready_buf->vb.sequence = output->sequence++;
++	sequence = output->sequence++;
++	if (output->csid)
++		msm_csid_frame_sequence(output->csid, output->csid_rdi, &sequence);
++	ready_buf->vb.sequence = sequence;
+ 
+ 	index = 0;
+ 	output->buf[0] = output->buf[1];
+--- a/camss-vfe.h
++++ b/camss-vfe.h
+@@ -77,6 +77,9 @@ struct vfe_output {
+ 	};
+ 	enum vfe_output_state state;
+ 	unsigned int sequence;
++	/* CSID path feeding the line, which numbers its frames (17x) */
++	struct csid_device *csid;
++	u8 csid_rdi;
+ 
+ 	int wait_reg_update;
+ 	/* No input frame boundary yet since the output was enabled (17x) */

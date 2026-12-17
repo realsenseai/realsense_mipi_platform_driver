@@ -1,0 +1,35 @@
+# Out-of-tree D4XX + GMSL SerDes modules for Qualcomm platforms (RSDEV-15171).
+#
+# apply_patches_qcom.sh populates the build directory with symlinks to the
+# driver sources, then build_all_qcom.sh runs kbuild here with M=.
+#
+# The RB3 Gen 2 vision mezzanine carries a MAX9296A deserializer and MAX9295
+# serializers, so the build lists no other SerDes part (docs/qcom-rb3-port.md).
+
+# The SerDes parts besides MAX9295/MAX9296 (max96712 max96717 max96724): each one
+# listed gets its module and D4XX_HAVE_<PART> in d4xx; apply_patches_qcom.sh must
+# stage its source, and build_all_qcom.sh's `stage_dkms realsense-d4xx` line must
+# name its module, or DKMS builds it but never installs it. MAX96712/MAX96717 would
+# collide with the in-tree drivers.
+D4XX_SERDES :=
+
+obj-m += d4xx.o
+d4xx-y := d4xx_main.o d4xx_desc.o
+
+obj-m += max9295.o
+obj-m += max9296.o
+obj-m += $(addsuffix .o,$(D4XX_SERDES))
+
+ccflags-y += -DCONFIG_VIDEO_D4XX_SERDES
+ccflags-y += -DD4XX_SERDES_LISTED $(foreach p,$(D4XX_SERDES),-DD4XX_HAVE_$(subst max,MAX,$(p)))
+# One d4xx instance per camera, its streams told apart through the in-kernel
+# streams API: CAMSS binds one subdev per CSIPHY.
+ccflags-y += -DCONFIG_VIDEO_D4XX_STREAMS
+ccflags-y += -I$(src)/include
+# Compat shims for nvidia/conftest.h and media/camera_common.h. Last on the
+# include path so a real kernel header always wins.
+ccflags-y += -I$(src)/compat-include
+# The RealSense private media-bus codes. Force-included rather than patched
+# into the kernel's UAPI: every consumer here is out-of-tree, so the board
+# keeps its stock Ubuntu kernel.
+ccflags-y += -include $(src)/compat-include/media/rs-formats.h

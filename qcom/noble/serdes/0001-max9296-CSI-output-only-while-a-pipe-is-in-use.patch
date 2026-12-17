@@ -1,0 +1,98 @@
+max9296: CSI output only while a pipe is in use
+
+The MAX9296A powers up with its CSI-2 output enabled and the driver never
+touches it. Qualcomm's CSIPHY is powered only while a stream runs, and one
+that powers up into an output that is already on never locks to it: on the
+RB3 Gen 2 the first stream after power-up delivered frames and every later
+one delivered none, until CSI_OUT_EN was switched off and on with the
+receiver up.
+
+Switch the output off at init, on when the first pipe is set (the receiver
+is up by then: CAMSS starts the sensor last) and off when the last pipe is
+released.
+
+Qualcomm only. The Tegra NVCSI receiver is brought up differently and has
+not been tried with a gated output, so this is not in the shared carrier.
+---
+--- a/drivers/media/i2c/max9296.c
++++ b/drivers/media/i2c/max9296.c
+@@ -47,6 +47,8 @@
+ #define MAX9296_PHY1_CLK_ADDR 0x320
+ #define MAX9296_CTRL0_ADDR 0x10
+ #define MAX9296_CTRL0_RESET_ONESHOT 0x20
++#define MAX9296_BACKTOP12_ADDR 0x313
++#define MAX9296_CSI_OUT_EN 0x02
+ 
+ /* data defines */
+ #define MAX9296_2C5_ESYNC 0xAA
+@@ -145,6 +147,7 @@ struct max9296 {
+ 	int reset_gpio;
+ 	int pw_ref;
+ 	struct regulator *vdd_cam_1v2;
++	bool csi_out;
+ 	u32 link_mask;
+ 	u32 link_active;
+ 	/*
+@@ -949,6 +952,23 @@ static int max9296_set_registers(struct
+ 	return err;
+ }
+ 
++/*
++ * A CSI receiver that powers up into an output that is already on never
++ * locks to it, so the output is on only while a pipe is in use. Call with
++ * priv->lock held.
++ */
++static void max9296_csi_out(struct device *dev, bool on)
++{
++	struct max9296 *priv = dev_get_drvdata(dev);
++
++	if (priv->csi_out == on)
++		return;
++
++	if (!max9296_write_reg(dev, MAX9296_BACKTOP12_ADDR,
++			       on ? MAX9296_CSI_OUT_EN : 0))
++		priv->csi_out = on;
++}
++
+ int max9296_get_available_pipe_id(struct device *dev, int vc_id)
+ {
+ 	int i;
+@@ -973,12 +993,18 @@ EXPORT_SYMBOL(max9296_get_available_pipe
+ int max9296_release_pipe(struct device *dev, int pipe_id)
+ {
+ 	struct max9296 *priv = dev_get_drvdata(dev);
++	int i;
+ 
+ 	if (pipe_id < 0 || pipe_id >= MAX9296_MAX_PIPES)
+ 		return -EINVAL;
+ 
+ 	mutex_lock(&priv->lock);
+ 	priv->pipe[pipe_id].st_count = 0;
++	for (i = 0; i < MAX9296_MAX_PIPES; i++)
++		if (priv->pipe[i].st_count)
++			break;
++	if (i == MAX9296_MAX_PIPES)
++		max9296_csi_out(dev, false);
+ 	mutex_unlock(&priv->lock);
+ 
+ 	return 0;
+@@ -1103,6 +1129,10 @@ int max9296_init_settings(struct device
+ 	for (i = 0; priv->link_mask && i < MAX9296_MAX_PIPES; i++)
+ 		err |= max9296_write_reg(dev, MAX9296_TX11_PIPE_X_EN_ADDR + 0x40 * i, 0);
+ 
++	/* The chip powers up with the output on */
++	priv->csi_out = true;
++	max9296_csi_out(dev, false);
++
+ 	mutex_unlock(&priv->lock);
+ 
+ 	return err;
+@@ -1216,6 +1246,8 @@ int max9296_set_pipe(struct device *dev,
+ 
+ 	err = __max9296_set_pipe(dev, pipe_id, data_type1, data_type2, vc_id,
+ 				 priv->vc_remap[link][vc_id]);
++	if (!err)
++		max9296_csi_out(dev, true);
+ 
+ 	mutex_unlock(&priv->lock);
+ 
