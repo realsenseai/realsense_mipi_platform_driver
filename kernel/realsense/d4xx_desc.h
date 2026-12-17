@@ -115,6 +115,9 @@ bool ds5_desc_apply(struct ds5 *state);
  */
 void ds5_desc_reload_after_reset(struct ds5 *state, u16 dev_type);
 
+/* The camera reports its count of accepted HWMC commands (descriptor v1.2) */
+bool ds5_desc_has_hwmc_count(struct ds5 *state);
+
 /* Release every parsed table. Module exit only. */
 void ds5_desc_free_all(void);
 

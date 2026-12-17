@@ -3298,7 +3298,7 @@ enum DS5_HWMC_ERR {
 	DS5_HWMC_ERR_LAST,
 };
 
-/* STATUS, and on D58x the count of accepted commands beside it in seq */
+/* STATUS and, unless seq is NULL, the count of accepted commands beside it */
 static int ds5_hwmc_read_status(struct ds5 *state, u16 *status, u16 *seq)
 {
 	u16 val[2] = { 0, 0 };
@@ -3308,11 +3308,12 @@ static int ds5_hwmc_read_status(struct ds5 *state, u16 *status, u16 *seq)
 	ret = ds5_check_i2c_access(state, true);
 	if (!ret)
 		ret = regmap_raw_read(state->regmap, DS5_HWMC_STATUS, val,
-				      ds5_is_d58x(state) ? 4 : 2);
+				      seq ? sizeof(val) : sizeof(val[0]));
 	ds5_dfu_read_unlock(&ds5_io_sem);
 	if (!ret) {
 		*status = val[0];
-		*seq = val[1];
+		if (seq)
+			*seq = val[1];
 	}
 	return ret;
 }
@@ -3453,18 +3454,20 @@ static int ds5_hwmc_send(struct ds5 *state,
  * sends it, so nothing is repeated there. Any other error may come from a
  * command that ran.
  *
- * Newer firmware also counts the commands it accepts. If the count did not change,
- * this DATA never arrived and the answer belongs to an older command.
+ * Firmware with descriptor v1.2 also counts the commands it accepts. If the count
+ * did not change, this DATA never arrived and the answer belongs to an older
+ * command.
  */
 static int ds5_hwmc_run(struct ds5 *state, u16 cmd_len,
 			const struct hwm_cmd *cmd, int *fw_error)
 {
+	bool counted = ds5_desc_has_hwmc_count(state);
 	u16 before[2] = { 0, 0 };	/* status, count */
 	u16 seq = 0;
 	int attempt, ret;
 
 	for (attempt = 1; ; attempt++) {
-		if (ds5_is_d58x(state)) {
+		if (counted) {
 			ret = ds5_raw_read(state, DS5_HWMC_STATUS, before,
 					   sizeof(before));
 			if (ret)
@@ -3473,13 +3476,17 @@ static int ds5_hwmc_run(struct ds5 *state, u16 cmd_len,
 		ret = ds5_hwmc_send(state, cmd_len, cmd);
 		if (ret)
 			return ret;
-		ret = ds5_hwmc_wait(state, fw_error, &seq);
+		ret = ds5_hwmc_wait(state, fw_error, counted ? &seq : NULL);
 		if (ret)
 			return ret;
-		/* 0 and 0xffff: firmware without the count */
-		if (before[1] && before[1] != 0xffff && seq == before[1])
+		/* 0xffff is never a count: the firmware was downgraded and the
+		 * descriptor is not re-read yet.
+		 */
+		if (counted && seq == before[1] && seq != 0xffff)
 			*fw_error = DS5_HWMC_ERR_NOT_RUN;
-		if (*fw_error != DS5_HWMC_ERR_NOT_RUN || !ds5_is_d58x(state) ||
+		else if (!ds5_is_d58x(state))
+			return 0;
+		if (*fw_error != DS5_HWMC_ERR_NOT_RUN ||
 		    attempt == DS5_HWMC_MAX_TRIES)
 			return 0;
 		dev_warn_ratelimited(&state->client->dev,

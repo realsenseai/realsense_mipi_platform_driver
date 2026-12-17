@@ -44,6 +44,7 @@
 #define RS_DESC_CHUNK           256
 #define RS_DESC_MAGIC           0x53445352      /* "RSDS" */
 #define RS_DESC_VER_MAJOR       1
+#define RS_DESC_VER_HWMC_COUNT  2       /* minor: HWMC command count beside STATUS */
 
 struct rs_desc_header {
 	u32 magic;
@@ -1447,7 +1448,7 @@ void ds5_desc_reload_after_reset(struct ds5 *state, u16 dev_type)
 	struct ds5_dev *dd = state->ds5_dev;
 	struct ds5_desc *prev_desc;
 	enum ds5_desc_state prev_state;
-	struct rs_desc_header header;
+	struct rs_desc_header header = { 0 };
 	bool present, changed, fw_changed, have_desc;
 	unsigned int pad;
 	u32 crc = 0;
@@ -1465,7 +1466,10 @@ void ds5_desc_reload_after_reset(struct ds5 *state, u16 dev_type)
 
 	mutex_lock(&dd->lock);
 	if (dd->desc_state == DS5_DESC_READY)
-		changed = !present || crc != dd->desc->crc;
+		/* The CRC does not cover the version */
+		changed = !present || crc != dd->desc->crc ||
+			  header.ver_major != dd->desc->ver_major ||
+			  header.ver_minor != dd->desc->ver_minor;
 	else
 		changed = present;	/* on static tables; a descriptor appeared */
 	/* A DFU can also change fw_version-gated built-in tables (IMU across
@@ -1537,6 +1541,16 @@ void ds5_desc_reload_after_reset(struct ds5 *state, u16 dev_type)
 			 "built-in tables re-applied after HW reset (fw %x); nodes refreshed%s\n",
 			 state->fw_version,
 			 changed ? ", built-in controls at next control ioctl" : "");
+}
+
+/* Lock-free: a published table is never freed while the module is loaded. */
+bool ds5_desc_has_hwmc_count(struct ds5 *state)
+{
+	struct ds5_dev *dd = state->ds5_dev;
+	const struct ds5_desc *desc = READ_ONCE(dd->desc);
+
+	return READ_ONCE(dd->desc_state) == DS5_DESC_READY && desc &&
+	       desc->ver_minor >= RS_DESC_VER_HWMC_COUNT;
 }
 
 /* Module exit: the parsed tables outlive every instance, so they are freed
