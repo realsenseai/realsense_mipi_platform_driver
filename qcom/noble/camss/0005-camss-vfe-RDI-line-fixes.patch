@@ -1,0 +1,769 @@
+camss: vfe: RDI line fixes
+
+Seven fixes to how a VFE's RDI lines run, all found while a D457 streamed
+depth, colour, IR and IMU together on an RB3 Gen 2 (QCS6490); the IMU stream
+(one 38-byte line per frame, no metadata line) exposed the third, fourth and
+fifth.
+
+VFE: the fourth line of a lite VFE is an RDI:
+
+A VFE lite has four raw-dump paths and no pixel path, and the 17x hardware
+file already runs its line 3 as RDI3. The common code still took line 3 of
+every VFE for the pixel line: named "pix", with the processed-image format
+table, line-based buffers, and crop and compose rectangles, so no raw stream
+could be linked to it.
+
+Treat line 3 as the pixel line only on a full VFE. On a lite one it is
+msm_vfeN_rdi3, with the RDI formats and, on 17x, a metadata node like the
+other three.
+
+VFE 17x: RDI n writes through write master n:
+
+The 17x hardware file gave a starting line the first free write master. The
+hardware wires RDI n to write master n (as Qualcomm's own driver has it,
+cam_vfe_bus_ver2.c), so that only worked when lines started in order from
+RDI0: a line started alone on RDI1 or RDI2 programmed write master 0 and got
+no frame, and lines started out of order wrote into each other's buffers.
+Seen on the RB3 Gen 2: depth on RDI0 streamed alone, colour on RDI1 and
+infrared on RDI2 did not.
+
+Take the write master of the line's own index.
+
+Open a started RDI only once its sensor stream runs:
+
+A CSID RDI resumed as soon as it was configured, before the sensor stream it
+captures had started, so it saw that stream's first frame. The D4xx IMU stream
+(one 38-byte line per frame, no embedded line) starts with a frame that fails
+the CSID's frame timing check (CCIF violation, RDI IRQ bit 15), and that frame
+wedges the VFE line behind it: an RDI overflow on every later frame, no
+register update acknowledged, no buffer, until the VFE is reset. Image streams
+do not start that way. Seen on the RB3 Gen 2: the IMU stream never delivered a
+frame. Holding its RDI halted until the camera's first IMU frames had passed,
+then resuming it, gave a clean 145 fps; resuming before any frame had arrived
+set the CCIF violation again.
+
+Resuming as soon as the sensor stream had started was not enough: the RDI
+still resumed on an idle input. Leave a started RDI halted and, from
+video_stream() once the walk has started the sensor stream, wait for the halted
+RDI to see an input frame end (its IRQ status latches it with the RDI
+interrupts masked, as they are), then resume it. The stream's first frame is
+dropped. A sensor that sends nothing within 500 ms gets its RDI resumed anyway.
+A CSID without the new start_rdi operation behaves as before.
+
+VFE: stopping one line leaves its siblings streaming:
+
+vfe_disable_output() reset the whole VFE whenever one line stopped, which
+stops every line of it: the other lines kept their buffers and their CSID kept
+sending, but no buffer completed again. Seen on the RB3 Gen 2 with the four
+streams of one D4xx camera on one lite VFE: whichever stream stopped first,
+the other three stalled within a frame.
+
+When other lines still stream, stop only this line: disable its write master,
+request a register update for its line and wait for the acknowledgement, which
+comes at the line's next frame boundary, so the write master cannot be writing
+when its buffers are given back. The line is marked stopping first, so no new
+buffer is armed. Its buffer count is cleared when its write master is
+unmapped, in vfe_put_output(), since the in-flight frame may complete until
+then. The last line, or one whose update is not acknowledged within 500 ms,
+still resets the VFE. A line whose input never reached a frame boundary since
+it started (a start the sensor refused, such as a fifth stream on a MAX9296
+with four pipes) never applied its write master: it stops without the wait
+and without the reset, which stalled its siblings (seen on the RB3 Gen 2).
+
+VFE 17x: never lose a write master's buffer done:
+
+vfe_isr() reads the top IRQ status, then reads and clears the bus IRQ status,
+and dispatched a write master's buffer done only if the top status had the bus
+summary bit set. A buffer done that arrived between the two reads was cleared
+from the bus status without being dispatched, and the interrupt it raised
+found nothing left. The driver then never wrote that write master another
+buffer address, and the line dropped every later frame. Seen on the RB3 Gen 2
+with the D4xx IMU stream, whose buffer done follows its start of frame by
+about 5 us: about one run in six stalled within seconds, with frames still
+reaching the VFE. A kprobe trace showed the stall start at an interrupt that
+dispatched nothing.
+
+Dispatch on the bus status bits that were read and cleared. Also read exactly
+the three bus IRQ status registers: the loop ran to the line count, which is 4
+on sc7280, so it read the global clear register and wrote a status register.
+
+VFE 17x, CSID gen2: restart a line beside running ones:
+
+A line stopped while its siblings streamed got no frame when started again.
+Its write master never wrote again, and its CSID path, halted at a frame
+boundary that never came once the camera stopped sending, stayed inside that
+frame and passed the next one on as its rest: the buffer overran into an
+IOMMU fault that stalled the siblings too. Seen on the RB3 Gen 2: colour or
+infrared restarted beside depth got nothing, and with only the write master
+recovered, colour overran its buffer about one restart in four.
+
+When a line starts while others run, reset the VFE bus with the VFE interrupt
+off, drop what latched across the reset and re-arm the running lines' write
+masters with their queued buffers. Reset a CSID RDI path before every start,
+as Qualcomm's own driver does (cam_ife_csid_hw_ver1.c). A stop holds the
+stream lock through its register-update wait, so a starting line's bus reset
+cannot clear that acknowledgement, and marks its line stopping in every case,
+so the reset never re-arms it. With both, 80 of 80 restarts of colour and
+infrared beside depth or colour streamed, on both cameras.
+
+A line can start with no buffer queued, which left its second buffer slot
+pointing at a buffer the last stop had returned: a bus reset re-armed it, and
+the VFE would write into memory userspace owns again. The flush now empties
+both slots. And a stop drops the VFE's stream count under the same stream lock
+hold that decided whether siblings run: two lines stopping together otherwise
+both saw a sibling, skipped the reset, and the next start found the bus
+unreset.
+
+CSID gen2: never write past the end of a buffer:
+
+A camera may break a frame off without a frame end, for instance when another
+of its streams stops and it reconfigures. The CSID then takes the lines of the
+next frame as the rest of the broken one, and the write master, which has no
+line limit in frame mode, wrote both: an IOMMU fault, after which the line got
+no frame again. Seen on the RB3 Gen 2 at 15 fps: colour stopped beside depth
+and infrared, and depth's next buffer took 765 lines of a 480-line frame.
+
+Crop each RDI to the lines of its source pad. The crop has no effect on the
+payload-only decode format, so take every payload as packed 8-bit pixels,
+which leaves its bytes as they are. The joined frame still arrives, with lines
+of both frames in it, and the line goes on.
+---
+--- a/camss-csid-gen2.c
++++ b/camss-csid-gen2.c
+@@ -9,6 +9,7 @@
+ #include <linux/completion.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
++#include <linux/iopoll.h>
+ #include <linux/kernel.h>
+ #include <linux/of.h>
+ 
+@@ -47,6 +48,9 @@
+ #define CSID_TOP_IRQ_STATUS	0x70
+ #define		TOP_IRQ_STATUS_RESET_DONE 0
+ #define CSID_TOP_IRQ_MASK	0x74
++#define		RDI_IRQ_INFO_INPUT_EOF	9
++/* The first frame end a halted RDI waits for: a frame period at 2 fps */
++#define CSID_RDI_START_TIMEOUT_US	500000
+ #define CSID_TOP_IRQ_CLEAR	0x78
+ #define CSID_TOP_IRQ_SET	0x7C
+ #define CSID_IRQ_CMD		0x80
+@@ -102,6 +106,10 @@
+ 						+ 0x100 * (rdi))
+ #define		RDI_CFG1_TIMESTAMP_STB_SEL	0
+ 
++/* Resets one RDI path; its done bit is in the RDI's interrupt status */
++#define CSID_RDI_RST_STROBES(rdi)	((csid_is_lite(csid) ? 0x240 : 0x340) + 0x100 * (rdi))
++#define		RDI_RST_STB_ALL		0x7f
++#define		RDI_IRQ_RST_DONE	1
+ #define CSID_RDI_CTRL(rdi)			((csid_is_lite(csid) ? 0x208 : 0x308)\
+ 						+ 0x100 * (rdi))
+ #define		RDI_CTRL_HALT_CMD		0
+@@ -126,6 +134,9 @@
+ #define CSID_RDI_RPP_LINE_DROP_PERIOD(rdi)		((csid_is_lite(csid) ? 0x230 : 0x330)\
+ 							+ 0x100 * (rdi))
+ 
++/* Last line << 16 | first line */
++#define CSID_RDI_RPP_VCROP(rdi)		((csid_is_lite(csid) ? 0x220 : 0x320) + 0x100 * (rdi))
++
+ #define CSID_TPG_CTRL		0x600
+ #define		TPG_CTRL_TEST_EN		0
+ #define		TPG_CTRL_FS_PKT_EN		1
+@@ -288,11 +299,21 @@ static void __csid_configure_rdi_stream(
+ 	val = 1 << RDI_CFG0_BYTE_CNTR_EN;
+ 	val |= 1 << RDI_CFG0_FORMAT_MEASURE_EN;
+ 	val |= 1 << RDI_CFG0_TIMESTAMP_EN;
+-	/* note: for non-RDI path, this should be format->decode_format */
+-	val |= DECODE_FORMAT_PAYLOAD_ONLY << RDI_CFG0_DECODE_FORMAT;
++	/* Every payload passes as bytes. The crop has no effect on DECODE_FORMAT_PAYLOAD_ONLY */
++	val |= DECODE_FORMAT_UNCOMPRESSED_8_BIT << RDI_CFG0_DECODE_FORMAT;
++	val |= 1 << RDI_CFG0_PACKING_FORMAT;
+ 	val |= route->dt << RDI_CFG0_DATA_TYPE;
+ 	val |= route->vc << RDI_CFG0_VIRTUAL_CHANNEL;
+ 	val |= dt_id << RDI_CFG0_DT_ID;
++	/*
++	 * A frame the camera breaks off without a frame end runs on into its next
++	 * one, past the end of the buffer: pass only the lines the buffer holds.
++	 */
++	if (enable) {
++		val |= 1 << RDI_CFG0_CROP_V_EN;
++		writel_relaxed((csid->fmt[MSM_CSID_PAD_FIRST_SRC + vc].height - 1) << 16,
++			       csid->base + CSID_RDI_RPP_VCROP(vc));
++	}
+ 	writel_relaxed(val, csid->base + CSID_RDI_CFG0(vc));
+ 
+ 	/* CSID_TIMESTAMP_STB_POST_IRQ */
+@@ -331,8 +352,29 @@ static void __csid_configure_rdi_stream(
+ 	writel_relaxed(val, csid->base + CSID_RDI_CFG0(vc));
+ }
+ 
++/*
++ * A path halted with its input stopped mid-frame stays inside that frame and would
++ * pass the next one on as its rest, so reset it before every start, as the vendor does.
++ */
++static void csid_reset_rdi(struct csid_device *csid, u8 rdi)
++{
++	u32 val;
++
++	writel_relaxed(BIT(RDI_IRQ_RST_DONE), csid->base + CSID_CSI2_RDIN_IRQ_CLEAR(rdi));
++	writel_relaxed(1 << IRQ_CMD_CLEAR, csid->base + CSID_IRQ_CMD);
++	wmb();
++	writel(RDI_RST_STB_ALL, csid->base + CSID_RDI_RST_STROBES(rdi));
++	if (readl_poll_timeout(csid->base + CSID_CSI2_RDIN_IRQ_STATUS(rdi), val,
++			       val & BIT(RDI_IRQ_RST_DONE), 10, 20000))
++		dev_warn(csid->camss->dev, "CSID%u: RDI%u reset not acknowledged\n",
++			 csid->id, rdi);
++}
++
+ static void csid_configure_rdi(struct csid_device *csid, u8 rdi, u8 enable)
+ {
++	if (enable)
++		csid_reset_rdi(csid, rdi);
++
+ 	if (csid->testgen.enabled)
+ 		__csid_configure_testgen(csid, enable, rdi);
+ 
+@@ -340,7 +382,27 @@ static void csid_configure_rdi(struct cs
+ 	/* The receiver is shared with the RDIs already streaming */
+ 	if (!csid->streaming)
+ 		__csid_configure_rx(csid, &csid->phy, csid->phy.max_vc);
+-	__csid_ctrl_rdi(csid, enable, rdi);
++	/* A started RDI stays halted until csid_start_rdi() */
++	if (enable) {
++		writel_relaxed(~0U, csid->base + CSID_CSI2_RDIN_IRQ_CLEAR(rdi));
++		writel_relaxed(1 << IRQ_CMD_CLEAR, csid->base + CSID_IRQ_CMD);
++	} else {
++		__csid_ctrl_rdi(csid, 0, rdi);
++	}
++}
++
++static void csid_start_rdi(struct csid_device *csid, u8 rdi)
++{
++	u32 val;
++
++	/*
++	 * Resume between two frames. On an idle input the resume can take effect
++	 * inside the first frame when its data follows the frame start closely.
++	 */
++	readl_poll_timeout(csid->base + CSID_CSI2_RDIN_IRQ_STATUS(rdi), val,
++			   val & BIT(RDI_IRQ_INFO_INPUT_EOF), 1000,
++			   CSID_RDI_START_TIMEOUT_US);
++	__csid_ctrl_rdi(csid, 1, rdi);
+ }
+ 
+ static void csid_configure_stream(struct csid_device *csid, u8 enable)
+@@ -349,8 +411,11 @@ static void csid_configure_stream(struct
+ 
+ 	/* Loop through all enabled VCs and configure stream for each */
+ 	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++)
+-		if (csid->phy.en_vc & BIT(i))
++		if (csid->phy.en_vc & BIT(i)) {
+ 			csid_configure_rdi(csid, i, enable);
++			if (enable)
++				csid_start_rdi(csid, i);
++		}
+ }
+ 
+ static int csid_configure_testgen_pattern(struct csid_device *csid, s32 val)
+@@ -494,6 +559,7 @@ static void csid_subdev_init(struct csid
+ const struct csid_hw_ops csid_ops_gen2 = {
+ 	.configure_stream = csid_configure_stream,
+ 	.configure_rdi = csid_configure_rdi,
++	.start_rdi = csid_start_rdi,
+ 	.configure_testgen_pattern = csid_configure_testgen_pattern,
+ 	.hw_version = csid_hw_version,
+ 	.isr = csid_isr,
+--- a/camss-csid.c
++++ b/camss-csid.c
+@@ -923,6 +923,30 @@ unlock:
+ }
+ 
+ /*
++ * msm_csid_start_rdi - Let a started source pad capture
++ * @sd: CSID V4L2 subdevice
++ * @pad: Source pad
++ *
++ * Called once the pad's sensor stream runs. A sensor's first frame of a stream
++ * can fail the CSID's frame timing check, and such a frame wedges the VFE line
++ * behind it until the VFE is reset (seen with the D4xx IMU stream).
++ */
++void msm_csid_start_rdi(struct v4l2_subdev *sd, unsigned int pad)
++{
++	struct csid_device *csid = v4l2_get_subdevdata(sd);
++	u8 rdi = pad - MSM_CSID_PAD_FIRST_SRC;
++
++	if (!csid->res->hw_ops->start_rdi ||
++	    pad < MSM_CSID_PAD_FIRST_SRC || pad >= MSM_CSID_PADS_NUM)
++		return;
++
++	mutex_lock(&csid->stream_lock);
++	if (csid->streaming & BIT(rdi))
++		csid->res->hw_ops->start_rdi(csid, rdi);
++	mutex_unlock(&csid->stream_lock);
++}
++
++/*
+  * msm_csid_pad_stream - The sensor stream a CSID source pad carries
+  * @sd: CSID V4L2 subdevice
+  * @pad: Source pad
+--- a/camss-csid.h
++++ b/camss-csid.h
+@@ -134,6 +134,15 @@ struct csid_hw_ops {
+ 	void (*configure_rdi)(struct csid_device *csid, u8 rdi, u8 enable);
+ 
+ 	/*
++	 * start_rdi - Let a started RDI capture from the next frame boundary
++	 * @csid: CSID device
++	 * @rdi: RDI
++	 *
++	 * Optional. With it, configure_rdi leaves a started RDI halted.
++	 */
++	void (*start_rdi)(struct csid_device *csid, u8 rdi);
++
++	/*
+ 	 * configure_testgen_pattern - Validates and configures output pattern mode
+ 	 * of test pattern generator
+ 	 * @csid: CSID device
+@@ -266,6 +275,8 @@ int msm_csid_stream(struct v4l2_subdev *
+ 
+ u32 msm_csid_pad_stream(struct v4l2_subdev *sd, unsigned int pad);
+ 
++void msm_csid_start_rdi(struct v4l2_subdev *sd, unsigned int pad);
++
+ extern const char * const csid_testgen_modes[];
+ 
+ extern const struct csid_formats csid_formats_4_1;
+--- a/camss-vfe-17x.c
++++ b/camss-vfe-17x.c
+@@ -131,6 +131,7 @@
+ #define		STATUS2_DUAL_COMP_OVERWRITE		BIT(7)
+ 
+ #define VFE_BUS_IRQ_CLEAR_GLOBAL		(0x2068)
++#define VFE_BUS_IRQ_REGS			3
+ 
+ #define VFE_BUS_WM_DEBUG_STATUS_CFG		(0x226c)
+ #define		DEBUG_STATUS_CFG_STATUS0(n)	BIT(n)
+@@ -344,7 +345,7 @@ static void vfe_violation_read(struct vf
+ static irqreturn_t vfe_isr(int irq, void *dev)
+ {
+ 	struct vfe_device *vfe = dev;
+-	u32 status0, status1, vfe_bus_status[VFE_LINE_NUM_MAX];
++	u32 status0, status1, vfe_bus_status[VFE_BUS_IRQ_REGS];
+ 	int i, wm;
+ 
+ 	status0 = readl_relaxed(vfe->base + VFE_IRQ_STATUS_0);
+@@ -353,7 +354,7 @@ static irqreturn_t vfe_isr(int irq, void
+ 	writel_relaxed(status0, vfe->base + VFE_IRQ_CLEAR_0);
+ 	writel_relaxed(status1, vfe->base + VFE_IRQ_CLEAR_1);
+ 
+-	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++) {
++	for (i = 0; i < VFE_BUS_IRQ_REGS; i++) {
+ 		vfe_bus_status[i] = readl_relaxed(vfe->base + VFE_BUS_IRQ_STATUS(i));
+ 		writel_relaxed(vfe_bus_status[i], vfe->base + VFE_BUS_IRQ_CLEAR(i));
+ 	}
+@@ -379,10 +380,10 @@ static irqreturn_t vfe_isr(int irq, void
+ 		if (vfe_bus_status[0] & STATUS0_COMP_BUF_DONE(i))
+ 			vfe->isr_ops.comp_done(vfe, i);
+ 
++	/* Dispatch what was cleared: status0 was read before the bus status */
+ 	for (wm = 0; wm < MSM_VFE_IMAGE_MASTERS_NUM; wm++)
+-		if (status0 & BIT(9))
+-			if (vfe_bus_status[1] & STATUS1_WM_CLIENT_BUF_DONE(wm))
+-				vfe->isr_ops.wm_done(vfe, wm);
++		if (vfe_bus_status[1] & STATUS1_WM_CLIENT_BUF_DONE(wm))
++			vfe->isr_ops.wm_done(vfe, wm);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -416,11 +417,13 @@ static int vfe_get_output(struct vfe_lin
+ 
+ 	output->wm_num = 1;
+ 
+-	wm_idx = vfe_reserve_wm(vfe, line->id);
+-	if (wm_idx < 0) {
++	/* RDI n feeds write master n, whichever line starts first */
++	wm_idx = line->id;
++	if (vfe->wm_output_map[wm_idx] != VFE_LINE_NONE) {
+ 		dev_err(vfe->camss->dev, "Can not reserve wm\n");
+-		goto error_get_wm;
++		goto error;
+ 	}
++	vfe->wm_output_map[wm_idx] = line->id;
+ 	output->wm_idx[0] = wm_idx;
+ 
+ 	output->drop_update_idx = 0;
+@@ -429,9 +432,6 @@ static int vfe_get_output(struct vfe_lin
+ 
+ 	return 0;
+ 
+-error_get_wm:
+-	vfe_release_wm(vfe, output->wm_idx[0]);
+-	output->state = VFE_OUTPUT_OFF;
+ error:
+ 	spin_unlock_irqrestore(&vfe->output_lock, flags);
+ 
+@@ -475,6 +475,7 @@ static int vfe_enable_output(struct vfe_
+ 
+ 	output->sequence = 0;
+ 	output->wait_reg_update = 0;
++	output->awaiting_input = true;
+ 	reinit_completion(&output->reg_update);
+ 
+ 	vfe_wm_start(vfe, output->wm_idx[0], line);
+@@ -500,6 +501,57 @@ static int vfe_enable_output(struct vfe_
+  *
+  * Return 0 on success or a negative error code otherwise
+  */
++/* A running line loses its write master to a bus reset: arm it again */
++static void vfe_rearm_output(struct vfe_device *vfe, struct vfe_line *line)
++{
++	struct vfe_output *output = &line->output;
++	int i;
++
++	if (output->state != VFE_OUTPUT_ON || !output->wm_num)
++		return;
++
++	vfe_wm_start(vfe, output->wm_idx[0], line);
++	for (i = 0; i < 2; i++)
++		if (output->buf[i])
++			vfe_wm_update(vfe, output->wm_idx[0], output->buf[i]->addr[0], line);
++	vfe_reg_update(vfe, line->id);
++}
++
++/*
++ * A write master stopped while other lines ran never writes again until the bus
++ * is reset. Reset it with the handler off, drop what latched across the reset and
++ * re-arm the running lines. Call with vfe->stream_lock held.
++ */
++static void vfe_bus_reset(struct vfe_device *vfe, struct vfe_line *line)
++{
++	unsigned long flags;
++	u32 status;
++	int i;
++
++	disable_irq(vfe->irq);
++	wmb();
++	writel(GLOBAL_RESET_CMD_BUS | GLOBAL_RESET_CMD_BUS_BDG, vfe->base + VFE_GLOBAL_RESET_CMD);
++	if (readl_poll_timeout(vfe->base + VFE_IRQ_STATUS_0, status,
++			       status & STATUS_0_RESET_ACK, 100, 100000))
++		dev_warn(vfe->camss->dev, "VFE%u: bus reset not acknowledged\n", vfe->id);
++
++	writel_relaxed(~0u, vfe->base + VFE_IRQ_CLEAR_0);
++	writel_relaxed(~0u, vfe->base + VFE_IRQ_CLEAR_1);
++	for (i = 0; i < VFE_BUS_IRQ_REGS; i++)
++		writel_relaxed(~0u, vfe->base + VFE_BUS_IRQ_CLEAR(i));
++	wmb();
++	writel_relaxed(CMD_GLOBAL_CLEAR, vfe->base + VFE_IRQ_CMD);
++	writel_relaxed(1, vfe->base + VFE_BUS_IRQ_CLEAR_GLOBAL);
++	vfe_enable_irq_common(vfe);
++
++	spin_lock_irqsave(&vfe->output_lock, flags);
++	for (i = 0; i < vfe->res->line_num; i++)
++		if (&vfe->line[i] != line)
++			vfe_rearm_output(vfe, &vfe->line[i]);
++	spin_unlock_irqrestore(&vfe->output_lock, flags);
++	enable_irq(vfe->irq);
++}
++
+ static int vfe_enable(struct vfe_line *line)
+ {
+ 	struct vfe_device *vfe = to_vfe(line);
+@@ -509,6 +561,8 @@ static int vfe_enable(struct vfe_line *l
+ 
+ 	if (!vfe->stream_count)
+ 		vfe_enable_irq_common(vfe);
++	else
++		vfe_bus_reset(vfe, line);
+ 
+ 	vfe->stream_count++;
+ 
+@@ -563,6 +617,8 @@ static void vfe_isr_reg_update(struct vf
+ 	vfe->res->hw_ops->reg_update_clear(vfe, line_id);
+ 
+ 	output = &vfe->line[line_id].output;
++	/* A register update latches only at a frame boundary of the line's input */
++	output->awaiting_input = false;
+ 
+ 	if (output->wait_reg_update) {
+ 		output->wait_reg_update = 0;
+@@ -594,6 +650,8 @@ static void vfe_isr_wm_done(struct vfe_d
+ 		goto out_unlock;
+ 	}
+ 	output = &vfe->line[vfe->wm_output_map[wm]].output;
++	/* A buffer done proves the write master ran, should its update not be handled yet */
++	output->awaiting_input = false;
+ 
+ 	ready_buf = output->buf[0];
+ 	if (!ready_buf) {
+--- a/camss-vfe.c
++++ b/camss-vfe.c
+@@ -29,6 +29,8 @@
+ 
+ /* VFE reset timeout */
+ #define VFE_RESET_TIMEOUT_MS 50
++/* A frame boundary on the line being stopped: a frame period at 2 fps */
++#define VFE_STOP_REG_UPDATE_MS 500
+ 
+ #define SCALER_RATIO_MAX 16
+ 
+@@ -550,6 +552,8 @@ int vfe_put_output(struct vfe_line *line
+ 	for (i = 0; i < output->wm_num; i++)
+ 		vfe_release_wm(vfe, output->wm_idx[i]);
+ 
++	/* Here, not at stop: a done interrupt can land until the WM is unmapped */
++	output->gen2.active_num = 0;
+ 	output->state = VFE_OUTPUT_OFF;
+ 
+ 	spin_unlock_irqrestore(&vfe->output_lock, flags);
+@@ -561,15 +565,55 @@ static int vfe_disable_output(struct vfe
+ 	struct vfe_device *vfe = to_vfe(line);
+ 	struct vfe_output *output = &line->output;
+ 	unsigned long flags;
++	unsigned long latched = 0;
+ 	unsigned int i;
++	bool siblings, never_ran;
++	int ret;
++
++	/* Held to the end: a line starting meanwhile resets the bus, losing our latch */
++	mutex_lock(&vfe->stream_lock);
++	siblings = vfe->stream_count > 1;
+ 
+ 	spin_lock_irqsave(&vfe->output_lock, flags);
+ 	for (i = 0; i < output->wm_num; i++)
+ 		vfe->res->hw_ops->vfe_wm_stop(vfe, output->wm_idx[i]);
+-	output->gen2.active_num = 0;
++	never_ran = output->awaiting_input;
++	/* Not ON any more, or a sibling's bus reset would re-arm it */
++	output->state = VFE_OUTPUT_STOPPING;
++	if (siblings && !never_ran) {
++		output->wait_reg_update = 1;
++		reinit_completion(&output->reg_update);
++	}
++	/* Latches the stop at the line's next frame boundary, if it ever has one */
++	if (siblings)
++		vfe->res->hw_ops->reg_update(vfe, line->id);
+ 	spin_unlock_irqrestore(&vfe->output_lock, flags);
+ 
+-	return vfe_reset(vfe);
++	/*
++	 * A reset stops every line, so with others streaming wait instead for the
++	 * stopped write master to latch at a frame boundary of its own line.
++	 */
++	if (siblings && !never_ran)
++		latched = wait_for_completion_timeout(&output->reg_update,
++				msecs_to_jiffies(VFE_STOP_REG_UPDATE_MS));
++
++	spin_lock_irqsave(&vfe->output_lock, flags);
++	output->wait_reg_update = 0;
++	spin_unlock_irqrestore(&vfe->output_lock, flags);
++
++	/* Its write master never took effect (a start the sensor refused) */
++	if (latched || (siblings && never_ran)) {
++		vfe->stream_count--;
++		mutex_unlock(&vfe->stream_lock);
++		return 0;
++	}
++
++	ret = vfe_reset(vfe);
++	/* Under the lock that decided siblings, or two stops both skip the reset */
++	if (!ret)
++		vfe->stream_count--;
++	mutex_unlock(&vfe->stream_lock);
++	return ret;
+ }
+ 
+ /*
+@@ -580,7 +624,6 @@ static int vfe_disable_output(struct vfe
+  */
+ int vfe_disable(struct vfe_line *line)
+ {
+-	struct vfe_device *vfe = to_vfe(line);
+ 	int ret;
+ 
+ 	ret = vfe_disable_output(line);
+@@ -589,12 +632,6 @@ int vfe_disable(struct vfe_line *line)
+ 
+ 	vfe_put_output(line);
+ 
+-	mutex_lock(&vfe->stream_lock);
+-
+-	vfe->stream_count--;
+-
+-	mutex_unlock(&vfe->stream_lock);
+-
+ error:
+ 	return ret;
+ }
+@@ -609,7 +646,7 @@ void vfe_isr_comp_done(struct vfe_device
+ 	unsigned int i;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(vfe->wm_output_map); i++)
+-		if (vfe->wm_output_map[i] == VFE_LINE_PIX) {
++		if (vfe->wm_output_map[i] == VFE_LINE_PIX && !vfe_is_lite(vfe)) {
+ 			vfe->isr_ops.wm_done(vfe, i);
+ 			break;
+ 		}
+@@ -669,6 +706,12 @@ static int vfe_match_clock_names(struct
+ 		!strcmp(clock->name, "camnoc_axi"));
+ }
+ 
++/* A lite VFE has no pixel path: its fourth line is one more RDI */
++static bool vfe_line_is_pix(struct vfe_line *line)
++{
++	return line->id == VFE_LINE_PIX && !vfe_is_lite(to_vfe(line));
++}
++
+ /*
+  * vfe_set_clock_rates - Calculate and set clock rates on VFE module
+  * @vfe: VFE device
+@@ -700,7 +743,7 @@ static int vfe_set_clock_rates(struct vf
+ 				u32 tmp;
+ 				u8 bpp;
+ 
+-				if (j == VFE_LINE_PIX) {
++				if (vfe_line_is_pix(&vfe->line[j])) {
+ 					tmp = pixel_clock[j];
+ 				} else {
+ 					struct vfe_line *l = &vfe->line[j];
+@@ -781,7 +824,7 @@ static int vfe_check_clock_rates(struct
+ 				u32 tmp;
+ 				u8 bpp;
+ 
+-				if (j == VFE_LINE_PIX) {
++				if (vfe_line_is_pix(&vfe->line[j])) {
+ 					tmp = pixel_clock[j];
+ 				} else {
+ 					struct vfe_line *l = &vfe->line[j];
+@@ -930,6 +973,10 @@ int vfe_flush_buffers(struct camss_video
+ 	if (output->buf[1])
+ 		vb2_buffer_done(&output->buf[1]->vb.vb2_buf, state);
+ 
++	/* A start with nothing queued keeps them, and a bus reset would re-arm them */
++	output->buf[0] = NULL;
++	output->buf[1] = NULL;
++
+ 	if (output->last_buffer) {
+ 		vb2_buffer_done(&output->last_buffer->vb.vb2_buf, state);
+ 		output->last_buffer = NULL;
+@@ -973,7 +1020,7 @@ static int vfe_set_power(struct v4l2_sub
+  */
+ static bool vfe_line_has_meta(struct vfe_device *vfe, struct vfe_line *line)
+ {
+-	return vfe->res->hw_ops == &vfe_ops_170 && line->id != VFE_LINE_PIX;
++	return vfe->res->hw_ops == &vfe_ops_170 && !vfe_line_is_pix(line);
+ }
+ 
+ /*
+@@ -1131,7 +1178,7 @@ static void vfe_try_format(struct vfe_li
+ 
+ 		fmt->code = vfe_src_pad_code(line, fmt->code, 0, code);
+ 
+-		if (line->id == VFE_LINE_PIX) {
++		if (vfe_line_is_pix(line)) {
+ 			struct v4l2_rect *rect;
+ 
+ 			rect = __vfe_get_crop(line, sd_state, which);
+@@ -1362,7 +1409,7 @@ static int vfe_set_format(struct v4l2_su
+ 		vfe_try_format(line, sd_state, MSM_VFE_PAD_SRC, format,
+ 			       fmt->which);
+ 
+-		if (line->id != VFE_LINE_PIX)
++		if (!vfe_line_is_pix(line))
+ 			return 0;
+ 
+ 		/* Reset sink pad compose selection */
+@@ -1396,7 +1443,7 @@ static int vfe_get_selection(struct v4l2
+ 	struct v4l2_rect *rect;
+ 	int ret;
+ 
+-	if (line->id != VFE_LINE_PIX)
++	if (!vfe_line_is_pix(line))
+ 		return -EINVAL;
+ 
+ 	if (sel->pad == MSM_VFE_PAD_SINK)
+@@ -1465,7 +1512,7 @@ static int vfe_set_selection(struct v4l2
+ 	struct v4l2_rect *rect;
+ 	int ret;
+ 
+-	if (line->id != VFE_LINE_PIX)
++	if (!vfe_line_is_pix(line))
+ 		return -EINVAL;
+ 
+ 	if (sel->target == V4L2_SEL_TGT_COMPOSE &&
+@@ -1677,7 +1724,7 @@ int msm_vfe_subdev_init(struct camss *ca
+ 		init_completion(&l->output.sof);
+ 		init_completion(&l->output.reg_update);
+ 
+-		if (i == VFE_LINE_PIX) {
++		if (vfe_line_is_pix(&vfe->line[i])) {
+ 			l->nformats = res->vfe.formats_pix->nformats;
+ 			l->formats = res->vfe.formats_pix->formats;
+ 		} else {
+@@ -1853,7 +1900,7 @@ int msm_vfe_register_entities(struct vfe
+ 		v4l2_subdev_init(sd, &vfe_v4l2_ops);
+ 		sd->internal_ops = &vfe_v4l2_internal_ops;
+ 		sd->flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
+-		if (i == VFE_LINE_PIX)
++		if (vfe_line_is_pix(&vfe->line[i]))
+ 			snprintf(sd->name, ARRAY_SIZE(sd->name), "%s%d_%s",
+ 				 MSM_VFE_NAME, vfe->id, "pix");
+ 		else
+@@ -1889,7 +1936,7 @@ int msm_vfe_register_entities(struct vfe
+ 		video_out->ops = &vfe->video_ops;
+ 		video_out->bpl_alignment = vfe_bpl_align(vfe);
+ 		video_out->line_based = 0;
+-		if (i == VFE_LINE_PIX) {
++		if (vfe_line_is_pix(&vfe->line[i])) {
+ 			video_out->bpl_alignment = 16;
+ 			video_out->line_based = 1;
+ 		}
+--- a/camss-vfe.h
++++ b/camss-vfe.h
+@@ -79,6 +79,8 @@ struct vfe_output {
+ 	unsigned int sequence;
+ 
+ 	int wait_reg_update;
++	/* No input frame boundary yet since the output was enabled (17x) */
++	bool awaiting_input;
+ 	struct completion sof;
+ 	struct completion reg_update;
+ };
+--- a/camss-video.c
++++ b/camss-video.c
+@@ -346,8 +346,9 @@ static int video_stream(struct camss_vid
+ 			struct media_entity *until)
+ {
+ 	struct media_entity *entity = &video->vdev.entity;
+-	struct v4l2_subdev *subdev;
++	struct v4l2_subdev *subdev, *csid = NULL;
+ 	struct media_pad *pad;
++	unsigned int csid_pad = 0;
+ 	u32 stream = 0;
+ 	int ret;
+ 
+@@ -366,10 +367,12 @@ static int video_stream(struct camss_vid
+ 
+ 		subdev = media_entity_to_v4l2_subdev(entity);
+ 
+-		if (subdev->grp_id == CAMSS_GRP_ID_CSID)
++		if (subdev->grp_id == CAMSS_GRP_ID_CSID) {
+ 			ret = msm_csid_stream(subdev, pad->index, enable,
+ 					      &stream);
+-		else if (subdev->grp_id == CAMSS_GRP_ID_CSIPHY)
++			csid = subdev;
++			csid_pad = pad->index;
++		} else if (subdev->grp_id == CAMSS_GRP_ID_CSIPHY)
+ 			ret = msm_csiphy_stream(subdev, stream, enable);
+ 		else
+ 			ret = v4l2_subdev_call(subdev, video, s_stream, enable);
+@@ -389,6 +392,10 @@ static int video_stream(struct camss_vid
+ 			break;
+ 	}
+ 
++	/* Only now: the sensor's first frame of a stream may be malformed */
++	if (enable && csid)
++		msm_csid_start_rdi(csid, csid_pad);
++
+ 	return 0;
+ }
+ 

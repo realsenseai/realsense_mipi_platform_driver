@@ -75,8 +75,8 @@ Use the error patterns from Phase 1 to drive targeted code search. Follow this p
 |---------|----------------------|
 | Camera not detected | `ds5_probe()` (line ~6007), `ds5_gmsl_serdes_setup()` (line ~3766) |
 | I2C errors | `ds5_read()`/`ds5_write()` (lines 511-603) |
-| Stream start fails | `ds5_mux_s_stream()` (line ~4689), streaming status polling loop |
-| Stream timeout | `DS5_START_MAX_COUNT`/`DS5_START_MAX_TIME` constants, `ds5_mux_s_stream()` |
+| Stream start fails | `ds5_stream_set()` (line ~4689), streaming status polling loop |
+| Stream timeout | `DS5_START_MAX_COUNT`/`DS5_START_MAX_TIME` constants, `ds5_stream_set()` |
 | Wrong format/resolution | `ds5_sensor_set_fmt()` (line ~1778), format arrays (lines 1135-1240) |
 | Control error | `ds5_s_ctrl()` (line ~2431), `ds5_g_volatile_ctrl()` (line ~2858) |
 | Exposure/gain issue | `ds5_hw_set_exposure()` (line ~2094), `ds5_hw_set_auto_exposure()` (line ~2063) |
@@ -334,7 +334,7 @@ Quick reference for navigating the ~6260-line driver.
 | **Controls (get)** | 2858-3030 | `ds5_g_volatile_ctrl` — volatile reads | — |
 | **SerDes Setup** | 3766-3860 | `ds5_gmsl_serdes_setup`, `ds5_i2c_addr_setting` | — |
 | **Control Init** | 3938-4130 | `ds5_ctrl_init` — registers all V4L2 controls | — |
-| **Mux Streaming** | 4689-4860 | `ds5_mux_s_stream` — actual stream start/stop | 0x1004-0x1014 (stream status) |
+| **Mux Streaming** | 4689-4860 | `ds5_stream_set` — actual stream start/stop | 0x1004-0x1014 (stream status) |
 | **DT Parsing** | 5259-5750 | `ds5_parse_cam`, `ds5_board_setup` | — |
 | **DFU** | 5292-5500 | `ds5_dfu_wait_for_status`, `ds5_dfu_switch_to_dfu` | 0x5000 (DFU status), 0x5008 |
 | **Probe** | 6007-6150+ | `ds5_probe` — main entry point | Reads 0x5020 for device ID |
