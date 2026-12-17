@@ -114,13 +114,17 @@ for (i = 0; i < toc->n_entries; i++) {
 }
 ```
 
-Three rules fall out of that, and they are the whole compatibility contract:
+Four rules fall out of that, and they are the whole compatibility contract:
 
 - **New fields go at the end of a record** and bump `ver_minor`. Old drivers stride past
   them; new drivers see zero when reading an old blob, so *zero must always mean "the
   legacy behaviour"*.
 - **Unknown TOC types are skipped.** The same transport can later carry the metadata
   layout, the XU/control map, or calibration geometry with no new plumbing.
+- **`ver_minor` also announces register additions outside the blob.** From v1.2 the
+  camera serves its count of accepted HWMC commands at `0x4906`, beside STATUS at
+  `0x4904`. The count is never 0 or `0xffff`. The CRC does not cover the version, so a reload
+  compares both.
 - **A `ver_major` the driver does not know is a hard fall back** to the built-in tables —
   not a best-effort parse.
 
