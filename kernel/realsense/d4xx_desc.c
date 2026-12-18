@@ -874,18 +874,19 @@ static int ds5_desc_build_ctrl(struct ds5_desc_ctrl_ctx *ctx,
 		unsigned int n_entries;
 
 		/* menu_mask is a u16 indexed by menu index (rule 6) */
-		if (c.min != 0 || c.max < 0 || c.max >= RS_CTRL_MENU_MAX) {
+		if (c.min < 0 || c.min > c.max || c.max >= RS_CTRL_MENU_MAX) {
 			ctrl_warn(ctx, idx, "menu range %lld..%lld\n",
 				  c.min, c.max);
 			return -EINVAL;
 		}
+		/* Labels and wire maps retain absolute indices, including slots below min. */
 		n_entries = c.max + 1;
 		if (c.step) {					/* rule 9 */
 			ctrl_warn(ctx, idx, "menu with step %lld\n", c.step);
 			return -EINVAL;
 		}
 		c.menu_mask = rec->menu_mask & GENMASK((unsigned long)c.max, 0);
-		if (c.def < 0 || c.def > c.max ||		/* rule 8 */
+		if (c.def < c.min || c.def > c.max ||	/* rule 8 */
 		    (c.menu_mask & BIT((unsigned long)c.def))) {
 			ctrl_warn(ctx, idx, "menu default %lld masked or out of range\n",
 				  c.def);
