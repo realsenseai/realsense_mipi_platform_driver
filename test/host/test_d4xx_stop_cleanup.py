@@ -99,7 +99,6 @@ typedef uint32_t u32;
 #define dev_err(...) ((void)0)
 #define mutex_lock(p) ((void)(p))
 #define mutex_unlock(p) ((void)(p))
-#define d585_v2_eligible(s) ((void)(s), false)
 #define atomic_read(p) (*(p))
 #define time_before(a, b) ((a) < (b))
 #define msecs_to_jiffies(x) (x)
@@ -130,10 +129,6 @@ struct ds5_sensor {
 struct device {};
 struct ds5_dev {
     int lock, gen;
-    int v2_lock;
-    void *v2_owner;
-    bool v2_hwmc;
-    unsigned int dfu_stream_starting;
     bool depth_streaming, rgb_streaming, ir_streaming, imu_streaming, link_flush_pending;
 };
 struct ds5 {

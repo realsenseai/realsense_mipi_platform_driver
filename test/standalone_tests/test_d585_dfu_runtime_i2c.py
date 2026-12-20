@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Compile the production DFU bus policy with fault-injectable host stubs.
 
-Run from any directory; requires a C compiler with ASan/UBSan and pthreads.
+Run from any directory; requires a C compiler with ASan/UBSan, pthreads and zlib.
 No board access. The policy bodies are extracted, not reimplemented here.
 Source-text markers are required: missing markers raise an uncaught exception
 and fail the test, rather than skipping production-code coverage.
@@ -78,7 +78,7 @@ static void list_add(struct list_head *n, struct list_head *h) {
 }
 static void list_del(struct list_head *n) { n->prev->next=n->next; n->next->prev=n->prev; }
 struct device_node { const char *compatible; struct device_node *parent; };
-struct device { struct device *parent; struct device_node *of_node; int refs, fast, fail_enable, fail_restore; const char *name; };
+struct device { struct device *parent; struct device_node *of_node; int refs, fast, fail_enable, fail_restore; };
 struct i2c_adapter { struct device dev; struct i2c_adapter *parent; int rate, nr; };
 struct i2c_client { struct device dev; struct i2c_adapter *adapter; };
 struct ds5_dfu_status;
@@ -117,18 +117,10 @@ static void of_node_put(struct device_node *n) { (void)n; }
 static bool ds5_is_d58x(struct ds5 *s) { return s->d58x; }
 static int i2c_get_adapter_bus_clk_rate(struct i2c_adapter *a) { return a->rate; }
 static int i2c_set_adapter_bus_clk_rate(struct i2c_adapter *a,int r) { a->rate=r; return r==fail_rate ? -EIO : 0; }
-static int stage_writes, stage_reads, exec_writes, invalid_stages;
 static int regmap_raw_read(void *m,u16 r,void *v,size_t n) {
- if (r==0x4904) {
-  assert(n==2);
-  *(u16 *)v=++stage_reads<=invalid_stages ? 1 : 2;
-  return 0;
- }
  (void)m;(void)r; memset(v,0,n); transfers++; return transfer_failures-- > 0 ? transfer_error : 0;
 }
 static int regmap_raw_write(void *m,u16 r,const void *v,size_t n) {
- if (r==0x4900) { assert(n==24); stage_writes++; }
- if (r==0x490c) { assert(n==2); exec_writes++; }
  (void)m;(void)r;(void)v; transfers++;
  int ret=transfer_failures-- > 0 ? transfer_error : 0;
  if(n==1024) {
@@ -159,13 +151,7 @@ stream_gate = source[source.index('static int ds5_mux_s_stream_guarded('):
                      source.index('static const struct v4l2_subdev_video_ops ds5_sensor_video_ops')]
 ctrl = source[source.index('static int ds5_s_ctrl('):source.index('static int ds5_gvd(')]
 ctrl_entry = ctrl[ctrl.index('\tmutex_lock(&state->lock);'):ctrl.index('\t/* A control the camera published')]
-reset = source[source.index('#define ds5_write_with_check('):
-               source.index('static const struct hwm_cmd cmd_switch_to_dfu')]
-reset += source[source.index('static const struct hwm_cmd cmd_hw_reset'):
-                source.index('static const struct hwm_cmd log_prepare')]
-reset += source[source.index('static int ds5_hwmc_send('):
-                source.index('static int ds5_hwmc_send_dfu_locked(')]
-gates = reset + release + r'''
+gates = release + r'''
 static int normal_calls;
 static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on) {
  (void)sd; (void)on; normal_calls++; return 0;
@@ -177,14 +163,7 @@ static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on) {
  return 0;
 }
 '''
-transport = (ROOT / 'kernel/realsense/d585_dfu_v2_bench.h').read_text()
-eligible = transport[transport.index('static bool d585_v2_eligible('):
-                     transport.index('static u32 d585_v2_crc(')]
 TEST = r'''
-static bool d585_dfu_v2_bench;
-static char *d585_dfu_v2_serializer;
-#define dev_name(dev) ((dev)->name)
-''' + eligible + r'''
 static struct i2c_adapter root={.rate=100000,.nr=2}, other={.rate=400000,.nr=3};
 static struct device_node mux={.compatible="i2c-mux-gpio"}, channel={.parent=&mux};
 static struct device_node d585_node={.compatible="realsense,d5xx"}, d400_node={.compatible="intel,d4xx"};
@@ -232,20 +211,6 @@ static void *peer_reader(void *arg) {
 int main(void) {
  // Direct admission predicates run without concurrent state changes.
  u16 v=0; init();
- ser[0].name="9-0040"; ser[1].name="9-0041"; ser[2].name="9-0042";
- assert(!d585_v2_eligible(&cams[1]));
- d585_dfu_v2_bench=true;
- assert(d585_v2_eligible(&cams[0]) && d585_v2_eligible(&cams[1]));
- assert(!d585_v2_eligible(&cams[2]));
- d585_dfu_v2_serializer="9-0041";
- assert(!d585_v2_eligible(&cams[0]) && d585_v2_eligible(&cams[1]));
- struct ds5 other_role={.ser_dev=&ser[1],.d58x=true};
- assert(d585_v2_eligible(&other_role));
- other_role.dfu_dev.dfu_state_flag=DS5_DFU_RECOVERY;
- assert(!d585_v2_eligible(&other_role));
- d585_dfu_v2_bench=false;
- assert(!d585_v2_eligible(&cams[1]));
- puts("PASS: opt-in scope follows the camera serializer across sensor roles");
  assert(ds5_check_i2c_access(&cams[2], false)==0);
  assert(ds5_raw_write(&cams[2],0,&v,2)==0); assert(transfers==1);
  // Drain in-flight camera IO before publishing the fast session.
@@ -504,17 +469,6 @@ int main(void) {
  assert(ds5_raw_write(&cams[2],0,&v,2)==-EBUSY);
  assert(ds5_read_poll(&cams[2],0,&v)==-EBUSY && transfers==before);
  assert(ds5_dfu_session_end(&cams[0])==0); assert_idle();
- // A successful bus write can still leave the reset mailbox in error.
- invalid_stages=1;
- assert(ds5_hwmc_send(&cams[0],sizeof(cmd_hw_reset),&cmd_hw_reset,true)==0);
- assert(stage_writes==2 && stage_reads==2 && exec_writes==1);
- invalid_stages=100;stage_reads=stage_writes=exec_writes=0;
- assert(ds5_hwmc_send(&cams[0],sizeof(cmd_hw_reset),&cmd_hw_reset,true)==-EBADMSG);
- assert(stage_writes==DS5_I2C_RETRY_COUNT && stage_reads==stage_writes && !exec_writes);
- stage_reads=stage_writes=0;
- assert(ds5_hwmc_send(&cams[2],sizeof(cmd_hw_reset),&cmd_hw_reset,false)==0);
- assert(stage_writes==1 && !stage_reads && exec_writes==1);
- puts("PASS: retry rejected reset DATA before EXEC, bound failures, preserve legacy reset");
  puts("PASS: production policy, root/mux scope, parallel DFU ownership, peer high-speed controls, legacy IO exclusion, streaming, rollback, recovery and fail-closed restoration");
 }
 '''
@@ -547,7 +501,6 @@ assert 'i2c_set_adapter_bus_clk_rate' not in read_body
 open_body = source[source.index('static int ds5_dfu_device_open('):
                    source.index('static int ds5_dfu_device_flush(')]
 open_shim = r"""
-#include <stdbool.h>
 #include <assert.h>
 #include <errno.h>
 #include <stddef.h>
@@ -565,11 +518,7 @@ open_shim = r"""
 #define dfuMANIFEST_WAIT_RESET 8
 #define dfuMANIFEST 7
 struct inode { void *i_cdev; };
-#define FMODE_WRITE 2
-struct file { void *private_data; int f_mode; };
-static bool shared;
-#define d585_v2_eligible(s) shared
-#define d585_compat_open(s,f) 0
+struct file { void *private_data; };
 struct client { int dev; };
 struct ds5 { int lock; struct client *client;
  struct { int ds5_cdev, device_open_count, dfu_state_flag, manifest_state;
@@ -595,10 +544,6 @@ open_test = r"""
 int main(void) {
  struct client client={0}; struct ds5 state={.client=&client};
  struct inode inode={.i_cdev=&state.dfu_dev.ds5_cdev}; struct file file={0};
- shared=true;
- assert(!ds5_dfu_device_open(&inode,&file) && file.private_data==&state);
- assert(!lock_calls && !allocations && !state.dfu_dev.device_open_count);
- shared=false;file=(struct file){.f_mode=FMODE_WRITE};
  target=&state;
  state.lock=1; state.dfu_dev.device_open_count=1;
  assert(ds5_dfu_device_open(&inode,&file)==-EBUSY && lock_calls==0 && !allocations);
@@ -792,7 +737,7 @@ with tempfile.TemporaryDirectory(prefix='dfu-control-cleanup-') as temp:
 
 # Firmware manifestation status is independent of timing cleanup, while close
 # must still retry and report a real communication failure (including EBUSY).
-finalize_body = source[source.index('static int ds5_dfu_finalize_download('):source.index('#include "d585_dfu_v2_bench.h"')]
+finalize_body = source[source.index('static int ds5_dfu_finalize_download('):source.index('static ssize_t ds5_dfu_device_write(')]
 release_body = source[source.index('static int ds5_dfu_device_release('):source.index('static const struct file_operations ds5_device_file_ops')]
 completion_shim = r'''
 #include <assert.h>
@@ -808,25 +753,18 @@ completion_shim = r'''
 #define DS5_DFU_DONE 2
 #define DS5_FW_VERSION 0
 #define DS5_FW_BUILD 1
-struct inode { void *i_cdev; }; struct file { int f_mode; };
-#define READ_ONCE(x) (x)
-#define FMODE_WRITE 2
-#define d585_v2_eligible(s) true
-#define d585_compat_release(s) assert(0)
-#define d585_v2_file_session(s) false
-#define d585_v2_close(s) assert(0)
-struct ds5_dev { int hwmc_lock; };
+struct inode { void *i_cdev; }; struct file { int unused; };
 struct client { int dev; };
 enum dfu_fw_state { dfuMANIFEST_WAIT_RESET=8 };
 struct ds5 {
- int lock, fw_version, fw_build; struct client *client; struct ds5_dev *ds5_dev; void *dfu_compat;
+ int lock, fw_version, fw_build; struct client *client;
  struct { int ds5_cdev, device_open_count, dfu_state_flag;
           void *dfu_msg; bool manifest_complete; enum dfu_fw_state manifest_state; } dfu_dev;
 };
 static int write_error, manifest_error, restore_error, end_calls, busy_reads, reads;
 static void mutex_lock(int *l) { assert(!*l); *l=1; }
 static void mutex_unlock(int *l) { assert(*l); *l=0; }
-static int ds5_write(struct ds5 *s,int r,int v) { (void)r;(void)v;assert(s->lock);return write_error; }
+static int ds5_dfu_download_done(struct ds5 *s) { assert(s->lock);return write_error; }
 static int ds5_dfu_wait_for_get_dfu_status(struct ds5 *s,enum dfu_fw_state m) {
  assert(s->lock && m==dfuMANIFEST_WAIT_RESET);return manifest_error;
 }
@@ -839,8 +777,7 @@ static int ds5_read(struct ds5 *s,int r,int *v) {
 '''
 completion_test = r'''
 int main(void) {
- struct ds5_dev camera={0};struct file file={0};
- struct client c={0};struct ds5 s={.client=&c,.ds5_dev=&camera}; struct inode inode={.i_cdev=&s.dfu_dev.ds5_cdev};
+ struct client c={0};struct ds5 s={.client=&c}; struct inode inode={.i_cdev=&s.dfu_dev.ds5_cdev};
  for(int phase=0;phase<4;phase++) {
   s.lock=1;s.dfu_dev.dfu_state_flag=1;s.dfu_dev.manifest_complete=false;
   s.dfu_dev.manifest_state=dfuMANIFEST_WAIT_RESET;end_calls=0;
@@ -853,11 +790,9 @@ int main(void) {
   assert(end_calls==(phase>=2)); s.lock=0;
  }
  restore_error=0;busy_reads=1;reads=0;s.dfu_dev.device_open_count=1;
- assert(ds5_dfu_device_release(&inode,&file)==0 && !reads && s.dfu_dev.device_open_count==1);
- file.f_mode=FMODE_WRITE;
- assert(ds5_dfu_device_release(&inode,&file)==0 && reads==3 && !s.lock);
+ assert(ds5_dfu_device_release(&inode,NULL)==0 && reads==3 && !s.lock);
  busy_reads=100;reads=0;s.dfu_dev.device_open_count=1;
- assert(ds5_dfu_device_release(&inode,&file)==-EBUSY && reads==11 && !s.lock && !camera.hwmc_lock);
+ assert(ds5_dfu_device_release(&inode,NULL)==-EBUSY && reads==11 && !s.lock);
  puts("PASS: completed DFU survives timing-cleanup errors; close retries transport EBUSY and reports persistent failures");
 }
 '''
@@ -926,8 +861,7 @@ struct v4l2_subdev { int unused; };
 struct format { int data_type; };
 struct ds5_sensor { bool streaming, ser_stop_pending;
  int pipe_id, pipe_data_type1, pipe_data_type2, pipe_vc_id; struct { struct format *format; } config; };
-struct ds5_dev { int lock, v2_lock, dfu_stream_starting;
- struct ds5 *v2_owner; bool v2_hwmc, depth_streaming,rgb_streaming,ir_streaming,imu_streaming,link_flush_pending; };
+struct ds5_dev { int lock; bool depth_streaming,rgb_streaming,ir_streaming,imu_streaming,link_flush_pending; };
 struct ser_interface { int (*stream_stop)(struct device *,u32); };
 struct dser_interface { int (*release_pipe)(struct device *,int);
  int (*get_ser_vc_id)(struct device *,u32,u32);
@@ -938,7 +872,6 @@ struct ds5 { struct { struct { struct v4l2_subdev subdev; } sd; struct ds5_senso
  struct { int dev; } *client; struct { u32 dst_vc; } g_ctx;
  struct device *ser_dev,*dser_dev; struct ser_interface *ser_ops;struct dser_interface *dser_ops;u32 gmsl_link;
 };
-#define d585_v2_eligible(s) true
 static int reset_gen, configs, stops, starts, releases, flushes, ser_stops;
 static int stop_error, pending_ticks, stop_delay;
 static bool firmware[4], fail_stop_completion, baseline_reset_case;
@@ -977,10 +910,6 @@ stream_test = r'''
 int main(void) {
  struct ds5_dev shared={0};struct ds5_sensor sensor={.pipe_id=PIPE_NOT_CONFIGURED,.ser_stop_pending=true};
  struct ds5 cam={.ds5_dev=&shared,.is_depth=true,.mux.last_set=&sensor,.ser_ops=&ser_ops,.dser_ops=&dser_ops};
- shared.v2_owner=&cam;
- assert(ds5_mux_s_stream(&cam.mux.sd.subdev,1)==-EBUSY && !configs);
- assert(!shared.v2_lock && !shared.dfu_stream_starting);
- shared.v2_owner=NULL;
  // State left by a blocked stop: VI down/pipe free, firmware still streaming.
  shared.depth_streaming=true;firmware[0]=true;
  assert(ds5_mux_s_stream(&cam.mux.sd.subdev,1)==0);
@@ -1025,7 +954,7 @@ int main(void) {
  old_configs=configs;int old_stops=stops;
  assert(ds5_mux_s_stream(&cam.mux.sd.subdev,0)==0);
  assert(stops==old_stops && configs==old_configs && shared.depth_streaming);
- assert(!shared.lock && !serdes_lock__ && !ds5_io_sem && !shared.v2_lock && !shared.dfu_stream_starting);
+ assert(!shared.lock && !serdes_lock__ && !ds5_io_sem);
  puts("PASS: baseline reset warn-and-reconfigure / duplicate-stop behaviour unchanged; DFU serializer re-arm waits for idle");
  puts("PASS: real stream body restarts/retries blocked stops, waits for firmware idle, preserves active sibling links and reports stop failures without reconfiguration");
 }
@@ -1227,17 +1156,53 @@ write_test = r'''
 #define DS5_DFU_IN_PROGRESS 3
 #define DS5_DFU_ERROR 4
 #define DS5_DFU_IDLE 0
-#define DFU_BLOCK_SIZE 8
+#define DFU_BLOCK_SIZE 1024
+#define min(a,b) ((a)<(b)?(a):(b))
+#define get_random_u32() 42U
 #define dfuDNLOAD_IDLE 5
 #define dev_err(...) ((void)0)
 #define dev_notice(...) ((void)0)
 #define WRITE_ONCE(x,v) ((x)=(v))
-#define d585_v2_file_session(s) false
-#define d585_compat_write(c,b,n) (assert(0), -EIO)
-#define d585_v2_write(s,b,n) (assert(0), -EIO)
-struct ds5 { int lock; bool fast; void *dfu_compat; struct { int dfu_state_flag; bool manifest_complete; void *dfu_msg; } dfu_dev; };
+typedef uint32_t u32, __le32;
+typedef uint8_t u8;
+struct ds5_dfu_dev { int dfu_state_flag; bool manifest_complete; unsigned char *dfu_msg;
+                     u32 transfer_id, committed, image_crc; };
+struct ds5 { int lock; bool fast, checked; struct ds5_dfu_dev dfu_dev; void *regmap; };
 struct file { struct ds5 *private_data; };
-static int begins, switches, detaches, blocks;
+#include <string.h>
+#include <zlib.h>
+#define cpu_to_le32(x) (x)
+#define le32_to_cpu(x) (x)
+#define U32_MAX UINT32_MAX
+#define crc32_le(seed,p,n) ((u32)(crc32((seed)^~0U,p,n)^~0U))
+#define DS5_I2C_RETRY_COUNT 5
+#define ds5_dfu_read_lock(s)
+#define ds5_dfu_read_unlock(s)
+#define ds5_check_i2c_access(s,b) 0
+#define usleep_range(a,b) ((void)0)
+static int begins, switches, detaches, blocks, dropped, corrupt;
+static u32 ack[4];
+static bool ds5_desc_has_dfu_blocks(struct ds5 *s) { return s->checked; }
+static int regmap_raw_write(void *m, int reg, const u8 *frame, size_t n) {
+ (void)m;
+ assert(reg == 0x4a08 && n <= DFU_BLOCK_SIZE && n > 12);
+ ++blocks;
+ if (dropped) { --dropped; return 0; }
+ u32 id, offset;
+ memcpy(&id,frame,4); memcpy(&offset,frame+4,4);
+ assert(id == 42 && offset == ack[1]);
+ ack[0]=id; ack[1]+=n-12;
+ memcpy(&ack[2],frame+n-4,4);
+ assert(ack[2] == crc32(0,frame,n-4));
+ return -EREMOTEIO; /* write reached the camera */
+}
+static int regmap_raw_read(void *m, int reg, void *data, size_t n) {
+ (void)m;
+ assert(reg == 0x5024 && n == sizeof(ack));
+ ack[3]=crc32(0,(u8 *)ack,12) ^ corrupt;
+ memcpy(data,ack,n);
+ return 0;
+}
 static int mutex_lock_interruptible(int *m) { assert(!*m);*m=1;return 0; }
 static void mutex_unlock(int *m) { assert(*m);*m=0; }
 static bool d5xx_i2c_fast_plus_capable(struct ds5 *s) { return s->fast; }
@@ -1245,7 +1210,7 @@ static int ds5_dfu_session_begin(struct ds5 *s) { (void)s;begins++;return 0; }
 static int ds5_dfu_session_end(struct ds5 *s) { (void)s;return 0; }
 static int ds5_dfu_switch_to_dfu(struct ds5 *s) { (void)s;switches++;return 0; }
 static int ds5_dfu_detach(struct ds5 *s) { (void)s;detaches++;return 0; }
-static int copy_from_user(void *d,const void *s,size_t n) { (void)d;(void)s;(void)n;return 0; }
+static int copy_from_user(void *d,const void *s,size_t n) { if (d) memcpy(d,s,n);return 0; }
 static int ds5_raw_write(struct ds5 *s,int r,void *b,size_t n) { (void)s;(void)r;(void)b;(void)n;blocks++;return 0; }
 static int ds5_write(struct ds5 *s,int r,int v) { (void)s;(void)r;(void)v;return 0; }
 static int ds5_dfu_wait_for_get_dfu_status(struct ds5 *s,int st) { (void)s;(void)st;return 0; }
@@ -1265,12 +1230,26 @@ int main(void) {
   assert(ds5_dfu_device_write(&f,data,sizeof(data),NULL)==sizeof(data));
   assert(begins==1 && switches==!recovery && detaches==1 && blocks==1 && !s.lock);
  }
+ unsigned char msg[DFU_BLOCK_SIZE];
+ struct ds5 s={.checked=true, .dfu_dev={.dfu_state_flag=DS5_DFU_OPEN,.dfu_msg=msg}};
+ struct file f={&s};
+ blocks=0; dropped=1;
+ assert(ds5_dfu_device_write(&f,data,sizeof(data),NULL)==sizeof(data));
+ assert(blocks==3 && s.dfu_dev.committed==sizeof(data));
+ assert(s.dfu_dev.dfu_state_flag==DS5_DFU_IN_PROGRESS);
+ assert(~s.dfu_dev.image_crc==crc32(0,(u8 *)data,sizeof(data)));
+ corrupt=1;
+ assert(ds5_dfu_device_write(&f,data,1,NULL)==-EBADMSG);
+ assert(s.dfu_dev.committed==sizeof(data));
+ puts("PASS: skipped write, accepted NACK, split tail, committed CRC and corrupt ACK");
  puts("PASS: legacy empty writes retain DFU entry/detach; Fm+ empty writes leave session and firmware untouched");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='dfu-empty-write-') as temp:
     c = Path(temp)/'test.c'; binary = Path(temp)/'test'
-    c.write_text(write_test + write_body + write_cases)
+    checked = source[source.index('#define DS5_DFU_CHECKED_DATA'):
+                     source.index('static int ds5_dfu_download_done(')]
+    c.write_text(write_test + checked + write_body + write_cases)
     subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-g', str(c), '-o', str(binary)], check=True)
+                    '-fsanitize=address,undefined', '-g', str(c), '-lz', '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

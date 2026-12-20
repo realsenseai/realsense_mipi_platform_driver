@@ -115,6 +115,9 @@ bool ds5_desc_apply(struct ds5 *state);
  */
 void ds5_desc_reload_after_reset(struct ds5 *state, u16 dev_type);
 
+/* Optional offset-checked DFU blocks, shared by all camera roles. */
+bool ds5_desc_has_dfu_blocks(struct ds5 *state);
+
 /* Release every parsed table. Module exit only. */
 void ds5_desc_free_all(void);
 

@@ -19,16 +19,18 @@
  */
 
 #include <linux/bitops.h>
+#include <linux/crc32.h>
 #include <linux/delay.h>
 #include <linux/gpio.h>
 #include <linux/i2c.h>
 #include <linux/kernel.h>
 #include <linux/media.h>
 #include <linux/module.h>
-#include <linux/compat.h>
 #include <linux/of_gpio.h>
+#include <linux/random.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/videodev2.h>
@@ -524,7 +526,6 @@ static void ds5_init_global_slots_once(void)
 	for (i = 0; i < MAX_DS5_NUM; i++) {
 		mutex_init(&ds5_inited[i].lock);
 		mutex_init(&ds5_inited[i].hwmc_lock);
-		mutex_init(&ds5_inited[i].v2_lock);
 	}
 
 	ds5_slots_inited = true;
@@ -653,7 +654,6 @@ static void ds5_init_global_slots_once(void)
 	if (!ds5_slots_inited) {
 		mutex_init(&ds5_inited[0].lock);
 		mutex_init(&ds5_inited[0].hwmc_lock);
-		mutex_init(&ds5_inited[0].v2_lock);
 		ds5_slots_inited = true;
 	}
 	mutex_unlock(&ds5_slots_lock__);
@@ -1214,17 +1214,8 @@ static int ds5_write(struct ds5 *state, u16 reg, u16 val)
 	return ret;
 }
 
-#define DS5_HWMC_DATA			0x4900
-#define DS5_HWMC_STATUS			0x4904
-#define DS5_HWMC_RESP_LEN		0x4908
-#define DS5_HWMC_EXEC			0x490C
-
-#define DS5_HWMC_STATUS_OK		0
-#define DS5_HWMC_STATUS_ERR		1
-#define DS5_HWMC_STATUS_WIP		2
-
-static int ds5_raw_write_internal(struct ds5 *state, u16 reg,
-		const void *val, size_t val_len, bool verify_reset)
+static int ds5_raw_write(struct ds5 *state, u16 reg,
+		const void *val, size_t val_len)
 {
 	int ret;
 	int retry;
@@ -1237,18 +1228,6 @@ static int ds5_raw_write_internal(struct ds5 *state, u16 reg,
 			return ret;
 		}
 		ret = regmap_raw_write(state->regmap, reg, val, val_len);
-		if (!ret && verify_reset) {
-			u16 status;
-
-			/* D585 stages a validated reset frame as WIP. A silent
-			 * short write can leave an error despite I2C success.
-			 * Retry only DATA here, before sending EXEC.
-			 */
-			ret = regmap_raw_read(state->regmap, DS5_HWMC_STATUS,
-					      &status, sizeof(status));
-			if (!ret && status != DS5_HWMC_STATUS_WIP)
-				ret = -EBADMSG;
-		}
 		ds5_dfu_read_unlock(&ds5_io_sem);
 		if (ret == 0)
 			break;
@@ -1270,12 +1249,6 @@ static int ds5_raw_write_internal(struct ds5 *state, u16 reg,
 			__func__, reg, (int)val_len);
 
 	return ret;
-}
-
-static int ds5_raw_write(struct ds5 *state, u16 reg,
-		const void *val, size_t val_len)
-{
-	return ds5_raw_write_internal(state, reg, val, val_len, false);
 }
 
 static int ds5_read(struct ds5 *state, u16 reg, u16 *val)
@@ -3305,6 +3278,14 @@ static const struct d500_dpp_ctrl_desc *d500_dpp_ctrl_desc(u32 ctrl_id)
 	}
 }
 
+#define DS5_HWMC_DATA			0x4900
+#define DS5_HWMC_STATUS			0x4904
+#define DS5_HWMC_RESP_LEN		0x4908
+#define DS5_HWMC_EXEC			0x490C
+
+#define DS5_HWMC_STATUS_OK		0
+#define DS5_HWMC_STATUS_ERR		1
+#define DS5_HWMC_STATUS_WIP		2
 enum DS5_HWMC_ERR {
 	DS5_HWMC_ERR_SUCCESS = 0,
 	DS5_HWMC_ERR_CMD     = -1,
@@ -3428,7 +3409,7 @@ static int ds5_get_hwmc(struct ds5 *state, unsigned char *data,
 
 static int ds5_hwmc_send(struct ds5 *state,
 			u16 cmdLen,
-			const struct hwm_cmd *cmd, bool verify_reset)
+			const struct hwm_cmd *cmd)
 {
 	dev_dbg(&state->client->dev,
 			"%s(): HWMC header: 0x%x, magic: 0x%x, opcode: 0x%x, "
@@ -3436,14 +3417,7 @@ static int ds5_hwmc_send(struct ds5 *state,
 			__func__, cmd->header, cmd->magic_word, cmd->opcode,
 			cmdLen,	cmd->param1, cmd->param2, cmd->param3, cmd->param4);
 
-	if (verify_reset) {
-		int ret = ds5_raw_write_internal(state, DS5_HWMC_DATA, cmd, cmdLen, true);
-
-		if (ret)
-			return ret;
-	} else {
-		ds5_raw_write_with_check(state, DS5_HWMC_DATA, cmd, cmdLen);
-	}
+	ds5_raw_write_with_check(state, DS5_HWMC_DATA, cmd, cmdLen); /* Write command data */
 
 	ds5_write_with_check(state, DS5_HWMC_EXEC, 0x01); /* execute cmd */
 
@@ -3456,7 +3430,7 @@ static int ds5_hwmc_send_dfu_locked(struct ds5 *state, u16 cmd_len,
 				    const struct hwm_cmd *cmd)
 {
 	atomic_inc(ds5_get_reset_gen(state));
-	return ds5_hwmc_send(state, cmd_len, cmd, false);
+	return ds5_hwmc_send(state, cmd_len, cmd);
 }
 
 static int ds5_hwmc_send_dfu(struct ds5 *state, u16 cmd_len,
@@ -3479,12 +3453,6 @@ static int ds5_hwmc_send_dfu(struct ds5 *state, u16 cmd_len,
 /* Caller holds hwmc_lock. Native controls return FW errors as errno; raw
  * HWMC controls preserve the firmware response word for librealsense. The
  * native LOG caller opts into empty responses through allow_empty. */
-static bool d585_v2_eligible(struct ds5 *state);
-static int d585_v2_legacy_activation(struct ds5 *state, u32 opcode);
-static int d585_v2_hwmc_xfer(struct ds5 *state, u16 length, const struct hwm_cmd *cmd,
-                           u8 *data, u16 capacity, u16 *data_len,
-                           bool raw_response, bool allow_empty);
-
 static int ds5_hwmc_xfer_locked(struct ds5 *state, u16 cmd_len,
 			      const struct hwm_cmd *cmd, unsigned char *data,
 			      u16 data_size, u16 *data_len, bool raw_response,
@@ -3494,13 +3462,7 @@ static int ds5_hwmc_xfer_locked(struct ds5 *state, u16 cmd_len,
 
 	if (cmd_len < sizeof(*cmd) || cmd_len > DS5_HWMC_BUFFER_SIZE)
 		return -EINVAL;
-	if (d585_v2_eligible(state)) {
-        ret = d585_v2_legacy_activation(state, cmd->opcode);
-        if (ret < 0) return ret;
-        if (!ret) return d585_v2_hwmc_xfer(state, cmd_len, cmd, data, data_size,
-                                         data_len, raw_response, allow_empty);
-    }
-	ret = ds5_hwmc_send(state, cmd_len, cmd, false);
+	ret = ds5_hwmc_send(state, cmd_len, cmd);
 	if (ret)
 		return ret;
 	if (data)
@@ -4219,8 +4181,6 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 	u16 d585_product_id = READ_ONCE(state->ds5_dev->d585_product_id);
 	bool d585_proto_reset = d585_product_id == D585_2C_PROTO_PID ||
 				 d585_product_id == D585_3C_PROTO_PID;
-	/* Reset invalidates cached_device_type before the HWMC write. */
-	bool verify_reset = d585_v2_eligible(state);
 	bool post_dfu_reset = d585_proto_reset &&
 		READ_ONCE(state->dfu_dev.manifest_complete);
 	unsigned long ds5_last_reset_jiffies = READ_ONCE(state->ds5_dev->last_reset_jiffies);
@@ -4344,7 +4304,7 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 
 	/* 4. Send HW reset command */
 	memcpy(&reset_cmd, &cmd_hw_reset, sizeof(reset_cmd));
-	ret = ds5_hwmc_send(state, sizeof(reset_cmd), &reset_cmd, verify_reset);
+	ret = ds5_hwmc_send(state, sizeof(reset_cmd), &reset_cmd);
 	if (ret < 0) {
 		dev_err(&state->client->dev,
 			"%s(): Failed to send HW reset command: %d\n",
@@ -8577,7 +8537,7 @@ static int ds5_stop_serdes(struct ds5 *state, struct ds5_sensor *sensor, u16 vc_
 	return ret;
 }
 
-static int ds5_mux_s_stream_raw(struct v4l2_subdev *sd, int on)
+static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on)
 {
 	struct ds5 *state = container_of(sd, struct ds5, mux.sd.subdev);
 	u16 streaming, status;
@@ -8901,29 +8861,6 @@ restore_streaming:
 		state->dser_ops->retrigger_datapath(state->dser_dev);
 #endif
 	return ret;
-}
-
-/* Reserve stream start without holding a mutex over callbacks that use HWMC. */
-static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on)
-{
-    struct ds5 *state = container_of(sd, struct ds5, mux.sd.subdev);
-    bool guarded = on && d585_v2_eligible(state);
-    int ret;
-    if (guarded) {
-        mutex_lock(&state->ds5_dev->v2_lock);
-        if (state->ds5_dev->v2_owner && !state->ds5_dev->v2_hwmc) {
-            mutex_unlock(&state->ds5_dev->v2_lock); return -EBUSY;
-        }
-        state->ds5_dev->dfu_stream_starting++;
-        mutex_unlock(&state->ds5_dev->v2_lock);
-    }
-    ret = ds5_mux_s_stream_raw(sd, on);
-    if (guarded) {
-        mutex_lock(&state->ds5_dev->v2_lock);
-        state->ds5_dev->dfu_stream_starting--;
-        mutex_unlock(&state->ds5_dev->v2_lock);
-    }
-    return ret;
 }
 
 static int ds5_mux_get_frame_desc(struct v4l2_subdev *sd,
@@ -9786,9 +9723,11 @@ static int ds5_dfu_wait_for_get_dfu_status(struct ds5 *state,
 						"%s(): Write status error I2C_STATUS_ERROR(1)\n",
 						__func__);
 				return -EINVAL;
-			} else
-				if (status == 0x0002 && dfu_wr_wait_msec)
-					msleep_range(dfu_wr_wait_msec);
+			}
+			if (status && time_after_eq(jiffies, manifest_deadline))
+				return -ETIMEDOUT;
+			if (status == 0x0002 && dfu_wr_wait_msec)
+				msleep_range(dfu_wr_wait_msec);
 
 		} while (status);
 
@@ -9814,7 +9753,7 @@ static int ds5_dfu_wait_for_get_dfu_status(struct ds5 *state,
 	 * manifest_deadline so a stuck device errors out instead of hanging.
 	 */
 	} while ((dfu_asw_buf[4] == dfuDNBUSY &&
-		  exp_state == dfuDNLOAD_IDLE) ||
+		  exp_state == dfuDNLOAD_IDLE && time_before(jiffies, manifest_deadline)) ||
 		 ((dfu_asw_buf[4] == dfuMANIFEST_SYNC ||
 		   dfu_asw_buf[4] == dfuMANIFEST) &&
 		  exp_state == dfuMANIFEST_WAIT_RESET &&
@@ -9925,6 +9864,84 @@ e_dfu_read_failed:
 	return ret;
 };
 
+/* Checked DATA carries a transfer ID, byte offset, payload and CRC32.
+ * ACK echoes the ID, next offset and block CRC with its own CRC32.
+ * Retry a block only when a valid ACK confirms no progress.
+ */
+#define DS5_DFU_CHECKED_DATA	0x4a08
+#define DS5_DFU_BLOCK_ACK	0x5024
+#define DS5_DFU_OVERHEAD	12
+
+static int ds5_dfu_checked_block(struct ds5 *state, size_t size)
+{
+	struct ds5_dfu_dev *dfu = &state->dfu_dev;
+	u8 *frame = dfu->dfu_msg;
+	__le32 header[2], block_crc;
+	u32 next;
+	int attempt, ret;
+
+	if (size > U32_MAX - dfu->committed)
+		return -EFBIG;
+	header[0] = cpu_to_le32(dfu->transfer_id);
+	header[1] = cpu_to_le32(dfu->committed);
+	memcpy(frame, header, sizeof(header));
+	block_crc = cpu_to_le32(crc32_le(~0U, frame, size + sizeof(header)) ^ ~0U);
+	memcpy(frame + sizeof(header) + size, &block_crc, sizeof(block_crc));
+	for (attempt = 0; attempt < DS5_I2C_RETRY_COUNT; attempt++) {
+		__le32 ack[4];
+
+		if (attempt)
+			usleep_range(DS5_I2C_RETRY_DELAY_US, DS5_I2C_RETRY_DELAY_US + 500);
+		ds5_dfu_read_lock(&ds5_io_sem);
+		ret = ds5_check_i2c_access(state, true);
+		if (ret) {
+			ds5_dfu_read_unlock(&ds5_io_sem);
+			return ret;
+		}
+		/* An I2C error can follow acceptance. Read the cursor either way. */
+		ret = regmap_raw_write(state->regmap, DS5_DFU_CHECKED_DATA,
+				       frame, size + DS5_DFU_OVERHEAD);
+		if (ret && ret != -EREMOTEIO && ret != -EIO && ret != -ETIMEDOUT) {
+			ds5_dfu_read_unlock(&ds5_io_sem);
+			return ret;
+		}
+		ret = regmap_raw_read(state->regmap, DS5_DFU_BLOCK_ACK, ack, sizeof(ack));
+		ds5_dfu_read_unlock(&ds5_io_sem);
+		if (ret)
+			return ret;
+		if (le32_to_cpu(ack[3]) != (crc32_le(~0U, (u8 *)ack, 12) ^ ~0U))
+			return -EBADMSG;
+		next = le32_to_cpu(ack[1]);
+		if (!dfu->committed && !next && !ack[0])
+			continue;
+		if (le32_to_cpu(ack[0]) != dfu->transfer_id)
+			return -EPROTO;
+		if (next == dfu->committed)
+			continue;
+		if (next != dfu->committed + size || ack[2] != block_crc)
+			return -EBADMSG;
+		dfu->image_crc = crc32_le(dfu->image_crc, frame + 8, size);
+		dfu->committed = next;
+		return 0;
+	}
+	return -EIO;
+}
+
+static int ds5_dfu_download_done(struct ds5 *state)
+{
+	struct ds5_dfu_dev *dfu = &state->dfu_dev;
+	__le32 done[3];
+
+	if (!dfu->transfer_id)
+		return ds5_write(state, 0x4a04, 0);
+	if (!dfu->committed || (current->flags & PF_EXITING) || fatal_signal_pending(current))
+		return -ECANCELED;
+	done[0] = cpu_to_le32(dfu->transfer_id);
+	done[1] = cpu_to_le32(dfu->committed);
+	done[2] = cpu_to_le32(~dfu->image_crc);
+	return ds5_raw_write(state, 0x4a04, done, sizeof(done));
+}
+
 /* Confirm manifestation, then release this camera's clock session.
  * The caller must hold state->lock; other DFU owners keep the bus fast.
  */
@@ -9933,7 +9950,7 @@ static int ds5_dfu_finalize_download(struct ds5 *state)
 	enum dfu_fw_state manifest_state = state->dfu_dev.manifest_state;
 	int ret, restore;
 
-	ret = ds5_write(state, 0x4a04, 0x00); /* Download complete */
+	ret = ds5_dfu_download_done(state);
 	if (!ret)
 		ret = ds5_dfu_wait_for_get_dfu_status(state, manifest_state);
 	if (!ret)
@@ -9950,9 +9967,6 @@ static int ds5_dfu_finalize_download(struct ds5 *state)
 	return ret;
 }
 
-#include "d585_dfu_v2_bench.h"
-#include "d585_dfu_compat_bench.h"
-
 static ssize_t ds5_dfu_device_write(struct file *flip,
 		const char __user *buffer, size_t len, loff_t *offset)
 {
@@ -9962,11 +9976,6 @@ static ssize_t ds5_dfu_device_write(struct file *flip,
 
 	if (mutex_lock_interruptible(&state->lock))
 		return -ERESTARTSYS;
-    if (state->dfu_compat || d585_v2_file_session(state)) {
-        ssize_t written = state->dfu_compat ?
-            d585_compat_write(state->dfu_compat, buffer, len) : d585_v2_write(state, buffer, len);
-        mutex_unlock(&state->lock); return written;
-    }
 	/* Only the new Fm+ path waits for a nonempty image write.
 	 * Preserve legacy zero-length write behaviour.
 	 */
@@ -9982,6 +9991,13 @@ static ssize_t ds5_dfu_device_write(struct file *flip,
 			return ret;
 		}
 		WRITE_ONCE(state->dfu_dev.manifest_complete, false);
+		state->dfu_dev.transfer_id = 0;
+		if (state->dfu_dev.dfu_state_flag == DS5_DFU_OPEN &&
+		    ds5_desc_has_dfu_blocks(state)) {
+			state->dfu_dev.transfer_id = get_random_u32() ?: 1;
+			state->dfu_dev.committed = 0;
+			state->dfu_dev.image_crc = ~0U;
+		}
 	}
 	switch (state->dfu_dev.dfu_state_flag) {
 
@@ -10007,35 +10023,34 @@ static ssize_t ds5_dfu_device_write(struct file *flip,
 	/* fallthrough - procceed to download */
 	__attribute__((__fallthrough__));
 	case DS5_DFU_IN_PROGRESS: {
-		unsigned int dfu_full_blocks = len / DFU_BLOCK_SIZE;
-		unsigned int dfu_part_blocks = len % DFU_BLOCK_SIZE;
+		bool checked = state->dfu_dev.transfer_id != 0;
+		size_t limit = checked ? DFU_BLOCK_SIZE - DS5_DFU_OVERHEAD : DFU_BLOCK_SIZE;
+		size_t left = len;
 
-		while (dfu_full_blocks--) {
-			if (copy_from_user(state->dfu_dev.dfu_msg, buffer, DFU_BLOCK_SIZE)) {
+		while (left) {
+			size_t n = min(left, limit);
+			unsigned char *msg = state->dfu_dev.dfu_msg;
+
+			if (copy_from_user(checked ? msg + 8 : msg, buffer, n)) {
 				ret = -EFAULT;
 				goto dfu_write_error;
 			}
-			ret = ds5_raw_write(state, 0x4a00,
-					state->dfu_dev.dfu_msg, DFU_BLOCK_SIZE);
-			if (ret < 0)
+			if (checked) {
+				ret = ds5_dfu_checked_block(state, n);
+			} else {
+				ret = ds5_raw_write(state, 0x4a00, msg, n);
+				if (!ret)
+					ret = ds5_dfu_wait_for_get_dfu_status(state, dfuDNLOAD_IDLE);
+			}
+			if (ret)
 				goto dfu_write_error;
-			ret = ds5_dfu_wait_for_get_dfu_status(state, dfuDNLOAD_IDLE);
-			if (ret < 0)
-				goto dfu_write_error;
-			buffer += DFU_BLOCK_SIZE;
+			buffer += n;
+			left -= n;
 		}
-		if (copy_from_user(state->dfu_dev.dfu_msg, buffer, dfu_part_blocks)) {
-				ret = -EFAULT;
-				goto dfu_write_error;
-		}
-		if (dfu_part_blocks) {
-			ret = ds5_raw_write(state, 0x4a00,
-					state->dfu_dev.dfu_msg, dfu_part_blocks);
-			if (!ret)
-				ret = ds5_dfu_wait_for_get_dfu_status(state, dfuDNLOAD_IDLE);
-			if (!ret)
-				ret = ds5_dfu_finalize_download(state);
-			if (ret < 0)
+		/* Checked transfers use close, even for split unaligned writes. */
+		if (!checked && len % DFU_BLOCK_SIZE) {
+			ret = ds5_dfu_finalize_download(state);
+			if (ret)
 				goto dfu_write_error;
 		}
 		if (len)
@@ -10069,17 +10084,12 @@ static int ds5_dfu_device_open(struct inode *inode, struct file *file)
 			dfu_dev.ds5_cdev);
 	int ret;
 
-    if (!(file->f_mode & FMODE_WRITE) && d585_v2_eligible(state)) {
-        file->private_data = state; return 0;
-    }
 	/* Enumeration may probe an updating camera on its way to another one.
 	 * Do not wait behind the full-image write just to reject an exclusive
 	 * open. Recheck under the lock to serialize competing first opens.
 	 */
 	if (READ_ONCE(state->dfu_dev.device_open_count))
 		return -EBUSY;
-    ret = d585_compat_open(state, file);
-    if (ret) return ret > 0 ? 0 : ret;
 	mutex_lock(&state->lock);
 	if (state->dfu_dev.device_open_count) {
 		mutex_unlock(&state->lock);
@@ -10125,19 +10135,14 @@ static int ds5_dfu_device_flush(struct file *file, fl_owner_t id)
 	int ret = 0;
 
 	(void)id;
-    if (!(file->f_mode & FMODE_WRITE) && d585_v2_eligible(state)) return 0;
-    if (READ_ONCE(state->dfu_compat)) return d585_compat_flush(state);
 	mutex_lock(&state->lock);
-    if (d585_v2_file_session(state)) { mutex_unlock(&state->lock); return 0; }
-	/* A partial block finalizes in write(). Use close as the end signal for an
-	 * aligned image because userspace may split it across multiple writes.
-	 */
+	/* Checked transfers and block-aligned legacy images finish on close. */
 	if (state->dfu_dev.dfu_state_flag == DS5_DFU_IN_PROGRESS) {
 		ret = ds5_dfu_finalize_download(state);
 		if (ret < 0) {
 			state->dfu_dev.dfu_state_flag = DS5_DFU_ERROR;
-			/* Reset the DFU device to IDLE, matching the write error path. */
-			if (!ds5_write(state, 0x5010, 0x0))
+			/* A checked DONE may already have reached the Flash worker. */
+			if (!state->dfu_dev.transfer_id && !ds5_write(state, 0x5010, 0x0))
 				state->dfu_dev.dfu_state_flag = DS5_DFU_IDLE;
 		}
 	}
@@ -10312,12 +10317,7 @@ static int ds5_dfu_device_release(struct inode *inode, struct file *file)
 {
 	struct ds5 *state = container_of(inode->i_cdev, struct ds5, dfu_dev.ds5_cdev);
 	int ret = 0, retry = 10;
-    if (!(file->f_mode & FMODE_WRITE) && d585_v2_eligible(state)) return 0;
-    if (READ_ONCE(state->dfu_compat)) { d585_compat_release(state); return 0; }
 	mutex_lock(&state->lock);
-    mutex_lock(&state->ds5_dev->hwmc_lock);
-    if (d585_v2_file_session(state)) d585_v2_close(state);
-    mutex_unlock(&state->ds5_dev->hwmc_lock);
 	WRITE_ONCE(state->dfu_dev.device_open_count,
 		   state->dfu_dev.device_open_count - 1);
 	if (state->dfu_dev.dfu_state_flag != DS5_DFU_RECOVERY)
@@ -10354,11 +10354,7 @@ static int ds5_dfu_device_release(struct inode *inode, struct file *file)
 };
 
 static const struct file_operations ds5_device_file_ops = {
-    .owner = THIS_MODULE,
-    .unlocked_ioctl = d585_v2_ioctl,
-#ifdef CONFIG_COMPAT
-    .compat_ioctl = compat_ptr_ioctl,
-#endif
+	.owner = THIS_MODULE,
 	.read = &ds5_dfu_device_read,
 	.write = &ds5_dfu_device_write,
 	.open = &ds5_dfu_device_open,
