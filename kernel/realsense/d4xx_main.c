@@ -3446,18 +3446,18 @@ static int ds5_hwmc_send(struct ds5 *state,
 	 * triggering it. The caller holds hwmc_lock across both samples.
 	 */
 	if (seq) {
-		u16 status, accepted;
-		int ret = ds5_hwmc_read_status(state, &status, &accepted);
+		u16 staged[2];
+		int ret = ds5_raw_read(state, DS5_HWMC_STATUS, staged, sizeof(staged));
 
 		if (ret)
 			return ret;
-		if (!accepted || accepted == 0xffff)
+		if (!staged[1] || staged[1] == 0xffff)
 			return -EBADMSG;
-		if (accepted == *seq)
+		if (staged[1] == *seq)
 			return DS5_HWMC_DATA_MISSED;
-		if (status != DS5_HWMC_STATUS_WIP)
+		if (staged[0] != DS5_HWMC_STATUS_WIP)
 			return -EBADMSG;
-		*seq = accepted;
+		*seq = staged[1];
 	}
 
 	ds5_write_with_check(state, DS5_HWMC_EXEC, 0x01); /* execute cmd */
@@ -3468,15 +3468,14 @@ static int ds5_hwmc_send(struct ds5 *state,
 /*
  * Send a command and wait until it completes.
  *
- * RSDEV-17228: an I2C access truncated on the GMSL link can lose a command.
- * Repeating that one access cannot recover it, only a new DATA write can. D58x
- * firmware with soc-rs-soc-io-drivers#1043 answers DS5_HWMC_ERR_NOT_RUN when the
- * command did not run, so any command can be sent again. Older firmware never
- * sends it, so nothing is repeated there. Any other error may come from a
- * command that ran.
+ * A valid count lets us suppress EXEC when DATA was lost. The two
+ * pre-EXEC samples use the bounded raw-read retries. Completion polling
+ * retains its own deadline. Never resend on an ambiguous completion.
  *
- * Counted mailboxes reserve 0 and 0xffff for unsupported reads.
- * Never retry an ambiguous completion based on a counter mismatch.
+ * Retry an explicit FW -70 (not run) on counted mailboxes. Without a
+ * usable count, preserve #797's D58x-only rule for that error. If reset
+ * cleared cached_device_type, an unidentified camera cannot use this
+ * legacy retry until it is identified again.
  */
 static int ds5_hwmc_run(struct ds5 *state, u16 cmd_len,
 			const struct hwm_cmd *cmd, int *fw_error)
@@ -3485,15 +3484,15 @@ static int ds5_hwmc_run(struct ds5 *state, u16 cmd_len,
 	int attempt, ret;
 
 	for (attempt = 1; ; attempt++) {
-		u16 status, seq = 0, completed;
+		u16 before[2], completed;
 		u16 *expected = NULL;
 
 		if (counted) {
-			ret = ds5_hwmc_read_status(state, &status, &seq);
+			ret = ds5_raw_read(state, DS5_HWMC_STATUS, before, sizeof(before));
 			if (ret)
 				return ret;
-			if (seq && seq != 0xffff)
-				expected = &seq;
+			if (before[1] && before[1] != 0xffff)
+				expected = &before[1];
 		}
 		ret = ds5_hwmc_send(state, cmd_len, cmd, expected);
 		if (ret == DS5_HWMC_DATA_MISSED) {
@@ -3504,7 +3503,7 @@ static int ds5_hwmc_run(struct ds5 *state, u16 cmd_len,
 			ret = ds5_hwmc_wait(state, fw_error, expected ? &completed : NULL);
 			if (ret)
 				return ret;
-			if (expected && completed != seq)
+			if (expected && completed != *expected)
 				return -EBADMSG;
 			if (*fw_error != DS5_HWMC_ERR_NOT_RUN ||
 			    (!expected && !ds5_is_d58x(state)))

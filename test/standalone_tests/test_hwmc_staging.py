@@ -5,6 +5,8 @@ import subprocess
 import tempfile
 
 source = (Path(__file__).resolve().parents[2] / "kernel/realsense/d4xx_main.c").read_text()
+read_start = source.index("int ds5_raw_read(struct ds5 *state")
+read_end = source.index("\n}", read_start) + 2
 start = source.index("#define DS5_HWMC_DATA_MISSED")
 end = source.index("/* DFU has no HWMC response", start)
 prefix = r"""
@@ -16,6 +18,13 @@ prefix = r"""
 typedef uint16_t u16;
 struct ds5 { bool counted; };
 struct hwm_cmd { int value; };
+#define DS5_HWMC_STATUS 0x4904
+#define DS5_I2C_RETRY_COUNT 5
+#define ds5_dfu_read_lock(...) ((void)0)
+#define ds5_dfu_read_unlock(...) ((void)0)
+#define ds5_check_i2c_access(s,r) ((s)->counted ? 0 : -EINVAL)
+#define dev_err_ratelimited(...) ((void)0)
+#define usleep_range(...) ((void)0)
 #define DS5_HWMC_STATUS_WIP 2
 #define DS5_HWMC_ERR_NOT_RUN (-70)
 #define DS5_HWMC_MAX_TRIES 10
@@ -27,14 +36,17 @@ struct hwm_cmd { int value; };
 static int writes, triggers, staged, applied, runs, lost, fail_read;
 static bool drop_exec, mismatch;
 static u16 counter = 1;
-static int ds5_hwmc_read_status(struct ds5 *s, u16 *status, u16 *seq)
+static int fail_before;
+static int read_status(u16 reg, u16 *words, size_t len)
 {
-    assert(s->counted);
-    if (fail_read && writes) return -EREMOTEIO;
-    *status = staged ? DS5_HWMC_STATUS_WIP : 0;
-    *seq = counter;
+    assert(reg == DS5_HWMC_STATUS && len == 2 * sizeof(u16));
+    int *failures = writes ? &fail_read : &fail_before;
+    if (*failures) { --*failures; return -EREMOTEIO; }
+    words[0] = staged ? DS5_HWMC_STATUS_WIP : 0;
+    words[1] = counter;
     return 0;
 }
+#define regmap_raw_read(map,r,v,n) read_status(r,v,n)
 static void stage(const struct hwm_cmd *cmd, u16 len)
 {
     assert(len == sizeof(*cmd));
@@ -80,12 +92,17 @@ int main(void)
     assert(!ds5_hwmc_run(&camera, sizeof(b), &b, &error));
     assert(error == DS5_HWMC_ERR_NOT_RUN && !lost && triggers == 2);
     writes = 0;
-    fail_read = 1;
+    fail_before = DS5_I2C_RETRY_COUNT;
     assert(ds5_hwmc_run(&camera, sizeof(b), &b, &error) == -EREMOTEIO);
-    assert(triggers == 2);
-    fail_read = 0;
+    assert(!writes && !fail_before);
+    fail_read = DS5_I2C_RETRY_COUNT;
+    assert(ds5_hwmc_run(&camera, sizeof(b), &b, &error) == -EREMOTEIO);
+    assert(triggers == 2 && writes == 1 && !fail_read);
+    writes = 0;
+    fail_before = fail_read = 1;
     counter = 0xfffe;
     assert(!ds5_hwmc_run(&camera, sizeof(b), &b, &error) && counter == 1);
+    assert(!fail_before && !fail_read && writes == 1 && triggers == 3);
     mismatch = true;
     assert(ds5_hwmc_run(&camera, sizeof(a), &a, &error) == -EBADMSG);
     assert(runs == 3);
@@ -97,6 +114,7 @@ int main(void)
 with tempfile.TemporaryDirectory() as directory:
     binary = Path(directory) / "staging"
     subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-xc",
-                    "-", "-o", binary], input=prefix + source[start:end] + checks,
+                    "-", "-o", binary],
+                   input=prefix + source[read_start:read_end] + "\n" + source[start:end] + checks,
                    text=True, check=True)
     subprocess.run([binary], check=True)
