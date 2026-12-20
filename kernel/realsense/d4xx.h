@@ -233,6 +233,10 @@ struct ds5_dfu_dev {
 	enum dfu_state dfu_state_flag;
 	enum dfu_fw_state manifest_state;
 	bool manifest_complete;
+	u32 highest_fw_version;
+	bool dfu_exit_pending;
+	unsigned long dfu_exit_deadline;
+	struct task_struct *download_task;
 	unsigned char *dfu_msg;
 	u32 transfer_id;		/* zero selects legacy blocks */
 	u32 committed;

@@ -57,6 +57,14 @@ typedef uint32_t u32;
 #define dev_warn_ratelimited dev_warn
 #define dev_err_ratelimited dev_err
 #define DS5_DFU_IDLE 0
+#define DS5_I2C_LOGGED_RETRIES 4
+#define DS5_DFU_DOWNLOAD_RETRY_MS 250
+#define current ((void *)1)
+#define time_before(a,b) ((a)<(b))
+#define jiffies 0UL
+#define msecs_to_jiffies(x) (x)
+#define jiffies_to_msecs(t) ((unsigned int)(t))
+#define dev_notice(dev,...) do { (void)(dev); if (0) printf(__VA_ARGS__); } while (0)
 #define DS5_I2C_RETRY_COUNT 5
 #define DS5_I2C_RETRY_DELAY_US 5000
 #define usleep_range(a,b) ((void)0)
@@ -93,7 +101,7 @@ struct ds5_sensor { bool streaming, ser_stop_pending;
  int pipe_id, pipe_data_type1, pipe_data_type2, pipe_vc_id; struct { struct format *format; } config; };
 struct ds5 { pthread_mutex_t lock; struct { struct { struct v4l2_subdev subdev; } sd; struct ds5_sensor *last_set; } mux; struct i2c_client *client; struct ds5_dev *ds5_dev; bool d58x, is_depth, is_y8;
  struct { struct ds5_sensor sensor; } ir;
- struct { int dfu_state_flag; } dfu_dev;
+ struct { int dfu_state_flag; void *download_task; } dfu_dev;
  struct ser_interface *ser_ops; struct dser_interface *dser_ops;
  struct device *ser_dev, *dser_dev; u32 gmsl_link; void *regmap;
 };
@@ -523,6 +531,8 @@ struct client { int dev; };
 struct ds5 { int lock; struct client *client;
  struct { int ds5_cdev, device_open_count, dfu_state_flag, manifest_state;
           void *dfu_msg; } dfu_dev; };
+static int ds5_dfu_redetect(struct ds5 *s) { assert(s->lock);return 0; }
+static int ds5_dfu_session_end(struct ds5 *s) { assert(s->lock);return 0; }
 static int lock_calls, competing_open, allocation_failure, allocations;
 static int fast_capable=1, begin_calls, begin_error;
 static int d5xx_i2c_fast_plus_capable(struct ds5 *s) { (void)s; return fast_capable; }
@@ -764,6 +774,7 @@ struct ds5 {
 static int write_error, manifest_error, restore_error, end_calls, busy_reads, reads;
 static void mutex_lock(int *l) { assert(!*l); *l=1; }
 static void mutex_unlock(int *l) { assert(*l); *l=0; }
+static void ds5_dfu_arm_exit_wait(struct ds5 *s) { assert(s->lock); }
 static int ds5_dfu_download_done(struct ds5 *s) { assert(s->lock);return write_error; }
 static int ds5_dfu_wait_for_get_dfu_status(struct ds5 *s,enum dfu_fw_state m) {
  assert(s->lock && m==dfuMANIFEST_WAIT_RESET);return manifest_error;
@@ -1140,7 +1151,7 @@ with tempfile.TemporaryDirectory(prefix='d585-probe-') as temp:
 
 # Preserve legacy zero-length writes while Fm+ starts only on image data.
 write_body = source[source.index('static ssize_t ds5_dfu_device_write('):
-                    source.index('static int ds5_dfu_device_open(')]
+                    source.index('static int ds5_dfu_redetect(')]
 write_test = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -1165,7 +1176,7 @@ write_test = r'''
 #define WRITE_ONCE(x,v) ((x)=(v))
 typedef uint32_t u32, __le32;
 typedef uint8_t u8;
-struct ds5_dfu_dev { int dfu_state_flag; bool manifest_complete; unsigned char *dfu_msg;
+struct ds5_dfu_dev { void *download_task; int dfu_state_flag; bool manifest_complete; unsigned char *dfu_msg;
                      u32 transfer_id, committed, image_crc; };
 struct ds5 { int lock; bool fast, checked; struct ds5_dfu_dev dfu_dev; void *regmap; };
 struct file { struct ds5 *private_data; };
@@ -1212,7 +1223,9 @@ static int ds5_dfu_switch_to_dfu(struct ds5 *s) { (void)s;switches++;return 0; }
 static int ds5_dfu_detach(struct ds5 *s) { (void)s;detaches++;return 0; }
 static int copy_from_user(void *d,const void *s,size_t n) { if (d) memcpy(d,s,n);return 0; }
 static int ds5_raw_write(struct ds5 *s,int r,void *b,size_t n) { (void)s;(void)r;(void)b;(void)n;blocks++;return 0; }
-static int ds5_write(struct ds5 *s,int r,int v) { (void)s;(void)r;(void)v;return 0; }
+#define current ((void *)1)
+static bool ds5_dfu_is_d4xx(struct ds5 *s) { return !s->checked; }
+static void ds5_dfu_clear_status(struct ds5 *s) { s->dfu_dev.dfu_state_flag=DS5_DFU_ERROR; }
 static int ds5_dfu_wait_for_get_dfu_status(struct ds5 *s,int st) { (void)s;(void)st;return 0; }
 static int ds5_dfu_finalize_download(struct ds5 *s) { (void)s;return 0; }
 '''
