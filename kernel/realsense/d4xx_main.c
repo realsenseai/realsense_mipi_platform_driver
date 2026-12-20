@@ -3427,9 +3427,12 @@ static int ds5_get_hwmc(struct ds5 *state, unsigned char *data,
 	return ret;
 }
 
+/* Positive result is local to the sender. Preserve transport errno values. */
+#define DS5_HWMC_DATA_MISSED 1
+
 static int ds5_hwmc_send(struct ds5 *state,
 			u16 cmdLen,
-			const struct hwm_cmd *cmd)
+			const struct hwm_cmd *cmd, u16 *seq)
 {
 	dev_dbg(&state->client->dev,
 			"%s(): HWMC header: 0x%x, magic: 0x%x, opcode: 0x%x, "
@@ -3438,6 +3441,24 @@ static int ds5_hwmc_send(struct ds5 *state,
 			cmdLen,	cmd->param1, cmd->param2, cmd->param3, cmd->param4);
 
 	ds5_raw_write_with_check(state, DS5_HWMC_DATA, cmd, cmdLen); /* Write command data */
+
+	/* A lost EXEC can leave old DATA staged. Check acceptance before
+	 * triggering it. The caller holds hwmc_lock across both samples.
+	 */
+	if (seq) {
+		u16 status, accepted;
+		int ret = ds5_hwmc_read_status(state, &status, &accepted);
+
+		if (ret)
+			return ret;
+		if (!accepted || accepted == 0xffff)
+			return -EBADMSG;
+		if (accepted == *seq)
+			return DS5_HWMC_DATA_MISSED;
+		if (status != DS5_HWMC_STATUS_WIP)
+			return -EBADMSG;
+		*seq = accepted;
+	}
 
 	ds5_write_with_check(state, DS5_HWMC_EXEC, 0x01); /* execute cmd */
 
@@ -3454,41 +3475,42 @@ static int ds5_hwmc_send(struct ds5 *state,
  * sends it, so nothing is repeated there. Any other error may come from a
  * command that ran.
  *
- * Firmware with descriptor v1.2 also counts the commands it accepts. If the count
- * did not change, this DATA never arrived and the answer belongs to an older
- * command.
+ * Counted mailboxes reserve 0 and 0xffff for unsupported reads.
+ * Never retry an ambiguous completion based on a counter mismatch.
  */
 static int ds5_hwmc_run(struct ds5 *state, u16 cmd_len,
 			const struct hwm_cmd *cmd, int *fw_error)
 {
 	bool counted = ds5_desc_has_hwmc_count(state);
-	u16 before[2] = { 0, 0 };	/* status, count */
-	u16 seq = 0;
 	int attempt, ret;
 
 	for (attempt = 1; ; attempt++) {
+		u16 status, seq = 0, completed;
+		u16 *expected = NULL;
+
 		if (counted) {
-			ret = ds5_raw_read(state, DS5_HWMC_STATUS, before,
-					   sizeof(before));
+			ret = ds5_hwmc_read_status(state, &status, &seq);
 			if (ret)
 				return ret;
+			if (seq && seq != 0xffff)
+				expected = &seq;
 		}
-		ret = ds5_hwmc_send(state, cmd_len, cmd);
-		if (ret)
-			return ret;
-		ret = ds5_hwmc_wait(state, fw_error, counted ? &seq : NULL);
-		if (ret)
-			return ret;
-		/* 0 and 0xffff are never counts. 0: the firmware reports v1.2
-		 * but does not count. 0xffff: the firmware was downgraded and
-		 * the descriptor is not re-read yet.
-		 */
-		if (counted && seq == before[1] && seq && seq != 0xffff)
+		ret = ds5_hwmc_send(state, cmd_len, cmd, expected);
+		if (ret == DS5_HWMC_DATA_MISSED) {
 			*fw_error = DS5_HWMC_ERR_NOT_RUN;
-		else if (!ds5_is_d58x(state))
-			return 0;
-		if (*fw_error != DS5_HWMC_ERR_NOT_RUN ||
-		    attempt == DS5_HWMC_MAX_TRIES)
+		} else {
+			if (ret)
+				return ret;
+			ret = ds5_hwmc_wait(state, fw_error, expected ? &completed : NULL);
+			if (ret)
+				return ret;
+			if (expected && completed != seq)
+				return -EBADMSG;
+			if (*fw_error != DS5_HWMC_ERR_NOT_RUN ||
+			    (!expected && !ds5_is_d58x(state)))
+				return 0;
+		}
+		if (attempt == DS5_HWMC_MAX_TRIES)
 			return 0;
 		dev_warn_ratelimited(&state->client->dev,
 			"%s(): HWMC 0x%x did not run, send again (%d)\n",
@@ -3502,7 +3524,7 @@ static int ds5_hwmc_send_dfu_locked(struct ds5 *state, u16 cmd_len,
 				    const struct hwm_cmd *cmd)
 {
 	atomic_inc(ds5_get_reset_gen(state));
-	return ds5_hwmc_send(state, cmd_len, cmd);
+	return ds5_hwmc_send(state, cmd_len, cmd, NULL);
 }
 
 static int ds5_hwmc_send_dfu(struct ds5 *state, u16 cmd_len,
@@ -4378,7 +4400,7 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 
 	/* 4. Send HW reset command */
 	memcpy(&reset_cmd, &cmd_hw_reset, sizeof(reset_cmd));
-	ret = ds5_hwmc_send(state, sizeof(reset_cmd), &reset_cmd);
+	ret = ds5_hwmc_send(state, sizeof(reset_cmd), &reset_cmd, NULL);
 	if (ret < 0) {
 		dev_err(&state->client->dev,
 			"%s(): Failed to send HW reset command: %d\n",
