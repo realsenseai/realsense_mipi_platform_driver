@@ -3470,10 +3470,10 @@ static int ds5_hwmc_snapshot(struct ds5 *state, struct ds5_hwmc_snapshot *snap)
  * disconnect immediately after EXEC. Never reissue DATA after dispatch.
  */
 static int ds5_hwmc_bound(struct ds5 *state, u16 len, const struct hwm_cmd *cmd,
-			  struct ds5_hwmc_snapshot *result)
+			  __le32 before, struct ds5_hwmc_snapshot *result)
 {
 	struct ds5_hwmc_snapshot snap;
-	__le32 exec[4], before, crc = ds5_hwmc_crc(cmd, len);
+	__le32 exec[4], crc = ds5_hwmc_crc(cmd, len);
 	unsigned long deadline;
 	__le16 prefix;
 	bool replayed = false;
@@ -3487,12 +3487,17 @@ static int ds5_hwmc_bound(struct ds5 *state, u16 len, const struct hwm_cmd *cmd,
 		return ret;
 	if (le16_to_cpu(prefix) != (DS5_HWMC_INTEGRITY_MAGIC & 0xffff))
 		return -EPROTO;
-	ret = ds5_hwmc_snapshot(state, &snap);
-	if (ret)
-		return ret;
-	if (le32_to_cpu(snap.phase) == DS5_HWMC_RUNNING)
-		return -EBUSY;
-	before = snap.generation;
+	/* With a single serialized writer, the last verified completion is
+	 * the next baseline. Still probe the live prefix on every command.
+	 */
+	if (!before) {
+		ret = ds5_hwmc_snapshot(state, &snap);
+		if (ret)
+			return ret;
+		if (le32_to_cpu(snap.phase) == DS5_HWMC_RUNNING)
+			return -EBUSY;
+		before = snap.generation;
+	}
 	for (attempt = 0; attempt < DS5_HWMC_MAX_TRIES; attempt++) {
 		ret = ds5_raw_write(state, DS5_HWMC_INTEGRITY, cmd, len);
 		if (ret)
@@ -3699,13 +3704,14 @@ static int ds5_hwmc_transition(struct ds5 *state, u16 len, const struct hwm_cmd 
 	u16 seq;
 	int ret;
 
+	state->ds5_dev->hwmc_completed_gen = 0;
 	if (ds5_desc_has_hwmc_integrity(state)) {
 		struct ds5_hwmc_snapshot result;
 
 		if (cmd->opcode != cmd_switch_to_dfu.opcode)
-			return ds5_hwmc_bound(state, len, cmd, NULL);
+			return ds5_hwmc_bound(state, len, cmd, 0, NULL);
 		/* The DFU bridge stays on the bus and publishes completion. */
-		ret = ds5_hwmc_bound(state, len, cmd, &result);
+		ret = ds5_hwmc_bound(state, len, cmd, 0, &result);
 		if (ret)
 			return ret;
 		return le16_to_cpu(result.status) == DS5_HWMC_STATUS_OK ? 0 : -EREMOTEIO;
@@ -3751,18 +3757,24 @@ static int ds5_hwmc_xfer_locked(struct ds5 *state, u16 cmd_len,
 			      u16 data_size, u16 *data_len, bool raw_response,
 			      bool allow_empty)
 {
+	__le32 before = state->ds5_dev->hwmc_completed_gen;
 	int ret, fw_error;
 
+	/* Consume once. Errors and legacy transfers force a fresh baseline. */
+	state->ds5_dev->hwmc_completed_gen = 0;
 	if (cmd_len < sizeof(*cmd) || cmd_len > DS5_HWMC_BUFFER_SIZE)
 		return -EINVAL;
 	if (ds5_desc_has_hwmc_integrity(state)) {
 		struct ds5_hwmc_snapshot result;
 
-		ret = ds5_hwmc_bound(state, cmd_len, cmd, &result);
+		ret = ds5_hwmc_bound(state, cmd_len, cmd, before, &result);
 		if (ret)
 			return ret;
-		return ds5_hwmc_bound_reply(state, &result, data, data_size, data_len,
-					    raw_response, allow_empty);
+		ret = ds5_hwmc_bound_reply(state, &result, data, data_size, data_len,
+					   raw_response, allow_empty);
+		if (!ret && le16_to_cpu(result.status) == DS5_HWMC_STATUS_OK)
+			state->ds5_dev->hwmc_completed_gen = result.generation;
+		return ret;
 	}
 	ret = ds5_hwmc_run(state, cmd_len, cmd, &fw_error);
 	if (ret)
@@ -7001,6 +7013,7 @@ static void ds5_init_ds5_dev(struct ds5 *state, struct ds5_dev *ds5_dev)
 	state->ds5_dev = ds5_dev;
 	mutex_lock(&ds5_dev->lock);
 	ds5_dev->ds5_primary = state;
+	ds5_dev->hwmc_completed_gen = 0;
 	ds5_dev->serdes_setup_complete = false;
 	ds5_dev->cached_device_type = DS5_DEVICE_TYPE_UNKNOWN;
 	ds5_dev->d585_product_id = 0;

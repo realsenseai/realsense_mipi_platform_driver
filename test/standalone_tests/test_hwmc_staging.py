@@ -9,6 +9,8 @@ read_start = source.index("int ds5_raw_read(struct ds5 *state")
 read_end = source.index("\n}", read_start) + 2
 start = source.index("#define DS5_HWMC_INTEGRITY ")
 end = source.index("/* DFU has no HWMC response", start)
+xfer_start = source.index("static int ds5_hwmc_xfer_locked(")
+xfer_end = source.index("\n}", xfer_start) + 2
 prefix = r"""
 #include <assert.h>
 #include <errno.h>
@@ -16,7 +18,10 @@ prefix = r"""
 #include <stdint.h>
 #include <stddef.h>
 typedef uint16_t u16;
-struct ds5 { bool counted, integrity; };
+struct ds5_dev { uint32_t hwmc_completed_gen; };
+struct ds5 { bool counted, integrity; struct ds5_dev *ds5_dev; };
+#define DS5_HWMC_BUFFER_SIZE 1024
+#define ds5_get_hwmc(...) (-EINVAL)
 struct hwm_cmd { int value, opcode; };
 static const struct hwm_cmd cmd_switch_to_dfu = {0, 0x1e};
 #define DS5_HWMC_STATUS 0x4904
@@ -102,6 +107,7 @@ static int ds5_hwmc_wait(struct ds5 *s, int *error, u16 *seq)
 checks = r"""
 static struct ds5_hwmc_snapshot snap = {.magic = DS5_HWMC_INTEGRITY_MAGIC};
 static int damage_request, damage_reply, lost_exec, executions, integrity_writes;
+static int prefixes, snapshots;
 static u32 response = 0x2b;
 static int ds5_raw_write(struct ds5 *s, u16 reg, const void *buf, size_t len)
 {
@@ -135,6 +141,8 @@ static int mailbox_read(u16 reg, void *buf, size_t len)
         if (damage_reply) { --damage_reply; ((u8 *)buf)[0] ^= 1; }
     } else {
         assert(reg == DS5_HWMC_INTEGRITY && (len == 2 || len == sizeof(snap)));
+        if (len == 2) ++prefixes;
+        else ++snapshots;
         snap.crc = ds5_hwmc_crc(&snap, offsetof(struct ds5_hwmc_snapshot, crc));
         memcpy(buf, &snap, len);
     }
@@ -142,7 +150,8 @@ static int mailbox_read(u16 reg, void *buf, size_t len)
 }
 int main(void)
 {
-    struct ds5 camera = {true, false};
+    struct ds5_dev dev = {0};
+    struct ds5 camera = {true, false, &dev};
     struct hwm_cmd a = {10, 0x2b}, b = {9, 0x2b};
     int error;
     drop_exec = true;
@@ -181,27 +190,64 @@ int main(void)
     assert(runs == 4 && staged == 10);
 
     camera.integrity = true;
-    struct ds5_hwmc_snapshot result;
     u32 data;
     u16 len;
+#define transfer(cam, cmd) ds5_hwmc_xfer_locked(cam, sizeof(cmd), &(cmd), (u8 *)&data, \
+                                                sizeof(data), &len, true, false)
     damage_request = 1;
-    assert(ds5_hwmc_bound(&camera, sizeof(a), &a, &result) == -EBADMSG);
-    assert(!executions);
+    assert(transfer(&camera, a) == -EBADMSG);
+    assert(!executions && !dev.hwmc_completed_gen);
     damage_request = 0;
     lost_exec = 1;
-    assert(!ds5_hwmc_bound(&camera, sizeof(b), &b, &result));
-    assert(executions == 1 && integrity_writes == 2);
     damage_reply = 1;
-    assert(!ds5_hwmc_bound_reply(&camera, &result, (u8 *)&data, 4, &len, true, false));
-    assert(data == response && len == 4 && executions == 1);
+    assert(!transfer(&camera, b));
+    assert(data == response && len == 4 && executions == 1 && integrity_writes == 2);
+
+    /* Another subdevice reuses the completion, but still probes the prefix. */
+    struct ds5 sibling = camera;
+    prefixes = snapshots = 0;
+    assert(!transfer(&sibling, a));
+    assert(prefixes == 1 && snapshots == 2 && executions == 2);
+    lost = 1;
+    assert(!transfer(&camera, a));
+    assert(!lost && snapshots == 5 && executions == 3);
+
     damage_reply = 2;
-    assert(ds5_hwmc_bound_reply(&camera, &result, (u8 *)&data, 4, &len, true, false) == -EBADMSG);
-    assert(!len && executions == 1);
+    assert(transfer(&camera, b) == -EBADMSG);
+    assert(!len && executions == 4 && !dev.hwmc_completed_gen);
+    snapshots = 0;
+    assert(!transfer(&camera, b));
+    assert(snapshots == 3 && dev.hwmc_completed_gen == snap.generation);
+    snap.magic = 0;
+    assert(transfer(&camera, b) == -EPROTO);
+    assert(snapshots == 3 && executions == 5 && !dev.hwmc_completed_gen);
+    snap.magic = DS5_HWMC_INTEGRITY_MAGIC;
+
+    /* A failed EXEC leaves an identical STAGED request. Losing the next
+     * DATA must not be mistaken for acceptance of the new request. */
+    lost_exec = 2;
+    assert(transfer(&camera, a) == -EIO);
+    lost = DS5_HWMC_MAX_TRIES;
+    assert(transfer(&camera, a) == -EIO);
+    assert(!lost && executions == 5 && !dev.hwmc_completed_gen);
+    assert(!transfer(&camera, a));
+    snapshots = 0;
     lost = DS5_HWMC_MAX_TRIES;
     assert(ds5_hwmc_transition(&camera, sizeof(reset), &reset) == -EIO);
-    assert(executions == 1);
+    assert(snapshots == 1 + DS5_HWMC_MAX_TRIES && !dev.hwmc_completed_gen);
+    assert(executions == 6);
     assert(!ds5_hwmc_transition(&camera, sizeof(reset), &cmd_switch_to_dfu));
-    assert(executions == 2);
+    assert(executions == 7 && !dev.hwmc_completed_gen);
+
+    /* Generation zero is valid on wrap, but cannot seed the fast path. */
+    snap.generation = UINT32_MAX;
+    assert(!transfer(&camera, a) && !dev.hwmc_completed_gen);
+    snapshots = 0;
+    assert(!transfer(&camera, a) && snapshots == 3);
+    snap.status = DS5_HWMC_STATUS_ERR;
+    assert(!transfer(&camera, a) && !dev.hwmc_completed_gen);
+    snap.phase = DS5_HWMC_RUNNING;
+    assert(transfer(&camera, b) == -EBUSY && executions == 10);
     return 0;
 }
 """
@@ -209,6 +255,7 @@ with tempfile.TemporaryDirectory() as directory:
     binary = Path(directory) / "staging"
     subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-xc",
                     "-", "-o", binary, "-lz"],
-                   input=prefix + source[read_start:read_end] + "\n" + source[start:end] + checks,
+                   input=prefix + source[read_start:read_end] + "\n" + source[start:end]
+                         + source[xfer_start:xfer_end] + checks,
                    text=True, check=True)
     subprocess.run([binary], check=True)

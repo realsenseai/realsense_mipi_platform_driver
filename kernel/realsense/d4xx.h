@@ -295,6 +295,7 @@ struct ds5_dev {
 	struct mutex lock;
 	/* One HW-monitor engine is shared by every subdevice of a camera. */
 	struct mutex hwmc_lock;
+	__le32 hwmc_completed_gen; /* Under hwmc_lock, zero requires a fresh snapshot. */
 
 	/*
 	* Per-camera reset generation counter.
