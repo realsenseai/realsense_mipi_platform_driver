@@ -7,7 +7,7 @@ import tempfile
 source = (Path(__file__).resolve().parents[2] / "kernel/realsense/d4xx_main.c").read_text()
 read_start = source.index("int ds5_raw_read(struct ds5 *state")
 read_end = source.index("\n}", read_start) + 2
-start = source.index("#define DS5_HWMC_DATA_MISSED")
+start = source.index("#define DS5_HWMC_INTEGRITY ")
 end = source.index("/* DFU has no HWMC response", start)
 prefix = r"""
 #include <assert.h>
@@ -16,8 +16,9 @@ prefix = r"""
 #include <stdint.h>
 #include <stddef.h>
 typedef uint16_t u16;
-struct ds5 { bool counted; };
-struct hwm_cmd { int value; };
+struct ds5 { bool counted, integrity; };
+struct hwm_cmd { int value, opcode; };
+static const struct hwm_cmd cmd_switch_to_dfu = {0, 0x1e};
 #define DS5_HWMC_STATUS 0x4904
 #define DS5_I2C_RETRY_COUNT 5
 #define ds5_dfu_read_lock(...) ((void)0)
@@ -33,6 +34,29 @@ struct hwm_cmd { int value; };
 #define ds5_desc_has_hwmc_count(s) ((s)->counted)
 #define ds5_is_d58x(s) false
 
+/* Use the same CRC convention as firmware and the kernel. */
+#include <zlib.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint32_t u32, __le32;
+typedef uint16_t __le16;
+#define le16_to_cpu(n) (n)
+#define le32_to_cpu(n) (n)
+#define cpu_to_le32(n) (n)
+#define crc32_le(init,p,n) (~(u32)crc32(0, (p), (n)))
+#define DS5_HWMC_DATA 0x4900
+#define DS5_HWMC_EXEC 0x490c
+#define DS5_HWMC_STATUS_OK 0
+#define DS5_HWMC_STATUS_ERR 1
+#define DS5_HWMC_MAX_TIME 2000
+#define ds5_desc_has_hwmc_integrity(s) ((s)->integrity)
+static unsigned long jiffies;
+#define msecs_to_jiffies(x) (x)
+#define time_before(a,b) ((a)<(b))
+#define msleep_range(x) (jiffies += (x))
+static int ds5_raw_write(struct ds5 *, u16, const void *, size_t);
+static int mailbox_read(u16, void *, size_t);
+
 static int writes, triggers, staged, applied, runs, lost, fail_read;
 static bool drop_exec, mismatch;
 static u16 counter = 1;
@@ -46,7 +70,7 @@ static int read_status(u16 reg, u16 *words, size_t len)
     words[1] = counter;
     return 0;
 }
-#define regmap_raw_read(map,r,v,n) read_status(r,v,n)
+#define regmap_raw_read(map,r,v,n) mailbox_read(r,v,n)
 static void stage(const struct hwm_cmd *cmd, u16 len)
 {
     assert(len == sizeof(*cmd));
@@ -76,10 +100,50 @@ static int ds5_hwmc_wait(struct ds5 *s, int *error, u16 *seq)
 }
 """
 checks = r"""
+static struct ds5_hwmc_snapshot snap = {.magic = DS5_HWMC_INTEGRITY_MAGIC};
+static int damage_request, damage_reply, lost_exec, executions, integrity_writes;
+static u32 response = 0x2b;
+static int ds5_raw_write(struct ds5 *s, u16 reg, const void *buf, size_t len)
+{
+    assert(s->integrity);
+    if (reg == DS5_HWMC_INTEGRITY) {
+        ++integrity_writes;
+        if (lost) { --lost; return 0; }
+        snap.generation++;
+        snap.phase = DS5_HWMC_STAGED;
+        snap.request_crc = ds5_hwmc_crc(buf, len) ^ damage_request;
+    } else {
+        const u32 *exec = buf;
+        assert(reg == DS5_HWMC_EXEC && len == 16 && exec[0] == snap.magic);
+        assert(exec[1] == snap.generation && exec[2] == snap.request_crc);
+        assert(exec[3] == ds5_hwmc_crc(exec, 12));
+        if (lost_exec) { --lost_exec; return 0; }
+        assert(snap.phase == DS5_HWMC_STAGED);
+        ++executions;
+        snap.phase = DS5_HWMC_COMPLETE;
+        snap.len = sizeof(response);
+        snap.response_crc = ds5_hwmc_crc(&response, sizeof(response));
+    }
+    return 0;
+}
+static int mailbox_read(u16 reg, void *buf, size_t len)
+{
+    if (reg == DS5_HWMC_STATUS) return read_status(reg, buf, len);
+    if (reg == DS5_HWMC_DATA) {
+        assert(len == sizeof(response));
+        memcpy(buf, &response, len);
+        if (damage_reply) { --damage_reply; ((u8 *)buf)[0] ^= 1; }
+    } else {
+        assert(reg == DS5_HWMC_INTEGRITY && (len == 2 || len == sizeof(snap)));
+        snap.crc = ds5_hwmc_crc(&snap, offsetof(struct ds5_hwmc_snapshot, crc));
+        memcpy(buf, &snap, len);
+    }
+    return 0;
+}
 int main(void)
 {
-    struct ds5 camera = {true};
-    struct hwm_cmd a = {10}, b = {9};
+    struct ds5 camera = {true, false};
+    struct hwm_cmd a = {10, 0x2b}, b = {9, 0x2b};
     int error;
     drop_exec = true;
     assert(ds5_hwmc_run(&camera, sizeof(a), &a, &error) == -ETIMEDOUT);
@@ -108,13 +172,43 @@ int main(void)
     assert(runs == 3);
     camera.counted = false;
     assert(!ds5_hwmc_run(&camera, sizeof(a), &a, &error) && runs == 4);
+    struct hwm_cmd reset = {0, 0x20};
+    camera.counted = true;
+    lost = 2;
+    staged = 10;
+    assert(ds5_hwmc_transition(&camera, sizeof(reset), &reset) == -EIO);
+    assert(ds5_hwmc_transition(&camera, sizeof(reset), &cmd_switch_to_dfu) == -EIO);
+    assert(runs == 4 && staged == 10);
+
+    camera.integrity = true;
+    struct ds5_hwmc_snapshot result;
+    u32 data;
+    u16 len;
+    damage_request = 1;
+    assert(ds5_hwmc_bound(&camera, sizeof(a), &a, &result) == -EBADMSG);
+    assert(!executions);
+    damage_request = 0;
+    lost_exec = 1;
+    assert(!ds5_hwmc_bound(&camera, sizeof(b), &b, &result));
+    assert(executions == 1 && integrity_writes == 2);
+    damage_reply = 1;
+    assert(!ds5_hwmc_bound_reply(&camera, &result, (u8 *)&data, 4, &len, true, false));
+    assert(data == response && len == 4 && executions == 1);
+    damage_reply = 2;
+    assert(ds5_hwmc_bound_reply(&camera, &result, (u8 *)&data, 4, &len, true, false) == -EBADMSG);
+    assert(!len && executions == 1);
+    lost = DS5_HWMC_MAX_TRIES;
+    assert(ds5_hwmc_transition(&camera, sizeof(reset), &reset) == -EIO);
+    assert(executions == 1);
+    assert(!ds5_hwmc_transition(&camera, sizeof(reset), &cmd_switch_to_dfu));
+    assert(executions == 2);
     return 0;
 }
 """
 with tempfile.TemporaryDirectory() as directory:
     binary = Path(directory) / "staging"
     subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-xc",
-                    "-", "-o", binary],
+                    "-", "-o", binary, "-lz"],
                    input=prefix + source[read_start:read_end] + "\n" + source[start:end] + checks,
                    text=True, check=True)
     subprocess.run([binary], check=True)
