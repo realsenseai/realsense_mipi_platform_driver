@@ -80,7 +80,8 @@ enum rs_desc_table {
 	RS_DESC_T_CTRL_BOUNDS,
 	RS_DESC_T_CTRL_STRING,          /* flat NUL-separated pool: names and menu labels */
 	RS_DESC_T_CTRL_MENU_WIRE_MAP,   /* flat u16 pool: menu index -> firmware value */
-	RS_DESC_T_MAX = RS_DESC_T_CTRL_MENU_WIRE_MAP,
+	RS_DESC_T_HWMC_INTEGRITY = 11, /* type 10 is reserved for DFU */
+	RS_DESC_T_MAX = RS_DESC_T_HWMC_INTEGRITY,
 };
 
 /* 6 B in v1.0, 14 B with controls; ds5_desc_rec() zero-fills what an older
@@ -201,6 +202,7 @@ struct ds5_desc {
 	u32 crc;
 	u8 ver_major;
 	u8 ver_minor;
+	bool hwmc_integrity;
 };
 
 /* A sibling subdev can outlive the primary that owns the slot (sysfs unbind),
@@ -1246,6 +1248,12 @@ static struct ds5_desc *ds5_desc_build(struct ds5 *state, const u8 *blob)
 	desc->crc = header->crc32;
 	desc->ver_major = header->ver_major;
 	desc->ver_minor = header->ver_minor;
+	if (tabs[RS_DESC_T_HWMC_INTEGRITY]) {
+		const struct rs_desc_toc *toc = tabs[RS_DESC_T_HWMC_INTEGRITY];
+
+		desc->hwmc_integrity = toc->entry_size == 1 && toc->n_entries == 1 &&
+				       blob[toc->offset] == 1;
+	}
 
 	ret = ds5_desc_parse_framerates(state, desc, blob,
 					tabs[RS_DESC_T_FRAMERATE],
@@ -1551,6 +1559,14 @@ bool ds5_desc_has_hwmc_count(struct ds5 *state)
 
 	return READ_ONCE(dd->desc_state) == DS5_DESC_READY && desc &&
 	       desc->ver_minor >= RS_DESC_VER_HWMC_COUNT;
+}
+
+bool ds5_desc_has_hwmc_integrity(struct ds5 *state)
+{
+	struct ds5_dev *dd = state->ds5_dev;
+	const struct ds5_desc *desc = READ_ONCE(dd->desc);
+
+	return READ_ONCE(dd->desc_state) == DS5_DESC_READY && desc && desc->hwmc_integrity;
 }
 
 /* Module exit: the parsed tables outlive every instance, so they are freed

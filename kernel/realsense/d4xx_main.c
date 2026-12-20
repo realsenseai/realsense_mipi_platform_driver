@@ -19,6 +19,7 @@
  */
 
 #include <linux/bitops.h>
+#include <linux/crc32.h>
 #include <linux/delay.h>
 #include <linux/gpio.h>
 #include <linux/i2c.h>
@@ -3427,9 +3428,176 @@ static int ds5_get_hwmc(struct ds5 *state, unsigned char *data,
 	return ret;
 }
 
+/* RSDS table 11 revision 1 extends the existing mailbox. The DATA alias
+ * stages a frame without side effects, including for switch-to-DFU.
+ * Reading the same address takes a non-consuming snapshot.
+ */
+#define DS5_HWMC_INTEGRITY       0x493c
+#define DS5_HWMC_INTEGRITY_MAGIC 0x31434d48 /* HMC1 */
+#define DS5_HWMC_STAGED          1
+#define DS5_HWMC_RUNNING         2
+#define DS5_HWMC_COMPLETE        3
+
+struct ds5_hwmc_snapshot {
+	__le32 magic;
+	__le32 generation;
+	__le32 request_crc;
+	__le32 phase;
+	__le16 status;
+	__le16 len;
+	__le32 response_crc;
+	__le32 crc;
+};
+
+static __le32 ds5_hwmc_crc(const void *data, size_t len)
+{
+	return cpu_to_le32(crc32_le(~0U, data, len) ^ ~0U);
+}
+
+static int ds5_hwmc_snapshot(struct ds5 *state, struct ds5_hwmc_snapshot *snap)
+{
+	int ret = ds5_raw_read(state, DS5_HWMC_INTEGRITY, snap, sizeof(*snap));
+
+	if (ret)
+		return ret;
+	if (le32_to_cpu(snap->magic) != DS5_HWMC_INTEGRITY_MAGIC ||
+	    snap->crc != ds5_hwmc_crc(snap, offsetof(struct ds5_hwmc_snapshot, crc)))
+		return -EBADMSG;
+	return 0;
+}
+
+/* Caller holds hwmc_lock. A reset has its own readiness poll and can
+ * disconnect immediately after EXEC. Never reissue DATA after dispatch.
+ */
+static int ds5_hwmc_bound(struct ds5 *state, u16 len, const struct hwm_cmd *cmd,
+			  __le32 before, struct ds5_hwmc_snapshot *result)
+{
+	struct ds5_hwmc_snapshot snap;
+	__le32 exec[4], crc = ds5_hwmc_crc(cmd, len);
+	unsigned long deadline;
+	__le16 prefix;
+	bool replayed = false;
+	int ret, attempt;
+
+	/* A cached descriptor can outlive a downgrade. An old camera may
+	 * supply just one word for an unknown register. Fail before DATA.
+	 */
+	ret = ds5_raw_read(state, DS5_HWMC_INTEGRITY, &prefix, sizeof(prefix));
+	if (ret)
+		return ret;
+	if (le16_to_cpu(prefix) != (DS5_HWMC_INTEGRITY_MAGIC & 0xffff))
+		return -EPROTO;
+	/* With a single serialized writer, the last verified completion is
+	 * the next baseline. Still probe the live prefix on every command.
+	 */
+	if (!before) {
+		ret = ds5_hwmc_snapshot(state, &snap);
+		if (ret)
+			return ret;
+		if (le32_to_cpu(snap.phase) == DS5_HWMC_RUNNING)
+			return -EBUSY;
+		before = snap.generation;
+	}
+	for (attempt = 0; attempt < DS5_HWMC_MAX_TRIES; attempt++) {
+		ret = ds5_raw_write(state, DS5_HWMC_INTEGRITY, cmd, len);
+		if (ret)
+			return ret;
+		ret = ds5_hwmc_snapshot(state, &snap);
+		if (ret)
+			return ret;
+		if (snap.generation != before)
+			break;
+	}
+	if (snap.generation == before)
+		return -EIO;
+	if (le32_to_cpu(snap.phase) != DS5_HWMC_STAGED || snap.request_crc != crc)
+		return -EBADMSG;
+
+	exec[0] = snap.magic;
+	exec[1] = snap.generation;
+	exec[2] = crc;
+	exec[3] = ds5_hwmc_crc(exec, 3 * sizeof(*exec));
+	ret = ds5_raw_write(state, DS5_HWMC_EXEC, exec, sizeof(exec));
+	if (ret || !result)
+		return ret;
+
+	deadline = jiffies + msecs_to_jiffies(DS5_HWMC_MAX_TIME);
+	do {
+		ret = ds5_hwmc_snapshot(state, result);
+		if (ret)
+			return ret;
+		if (result->generation != exec[1] || result->request_crc != crc)
+			return -EBADMSG;
+		switch (le32_to_cpu(result->phase)) {
+		case DS5_HWMC_COMPLETE:
+			return 0;
+		case DS5_HWMC_STAGED:
+			/* Only this generation can consume this EXEC. */
+			if (replayed)
+				return -EIO;
+			replayed = true;
+			ret = ds5_raw_write(state, DS5_HWMC_EXEC, exec, sizeof(exec));
+			if (ret)
+				return ret;
+			break;
+		case DS5_HWMC_RUNNING:
+			msleep_range(1);
+			break;
+		default:
+			return -EBADMSG;
+		}
+	} while (time_before(jiffies, deadline));
+	return -ETIMEDOUT;
+}
+
+static int ds5_hwmc_bound_reply(struct ds5 *state, const struct ds5_hwmc_snapshot *snap,
+				u8 *data, u16 capacity, u16 *data_len,
+				bool raw_response, bool allow_empty)
+{
+	u16 status = le16_to_cpu(snap->status);
+	u16 len = le16_to_cpu(snap->len);
+	int ret, attempt;
+
+	if (data_len)
+		*data_len = 0;
+	if (status == DS5_HWMC_STATUS_ERR) {
+		if (len != sizeof(u32))
+			return -EBADMSG;
+		if (!raw_response || !data)
+			return -EREMOTEIO;
+	} else if (status != DS5_HWMC_STATUS_OK) {
+		return -EBADMSG;
+	}
+	if (!data)
+		return 0;
+	memset(data, 0, capacity);
+	if (len > capacity)
+		return -ENOBUFS;
+	if (!len && allow_empty)
+		return 0;
+	if (len < sizeof(u32))
+		return -ENODATA;
+
+	/* The worker retains its response until the next accepted DATA. */
+	for (attempt = 0; attempt < 2; attempt++) {
+		ret = ds5_raw_read(state, DS5_HWMC_DATA, data, len);
+		if (ret)
+			return ret;
+		if (ds5_hwmc_crc(data, len) == snap->response_crc) {
+			if (data_len)
+				*data_len = len;
+			return 0;
+		}
+	}
+	return -EBADMSG;
+}
+
+/* Positive result is local to the sender. Preserve transport errno values. */
+#define DS5_HWMC_DATA_MISSED 1
+
 static int ds5_hwmc_send(struct ds5 *state,
 			u16 cmdLen,
-			const struct hwm_cmd *cmd)
+			const struct hwm_cmd *cmd, u16 *seq)
 {
 	dev_dbg(&state->client->dev,
 			"%s(): HWMC header: 0x%x, magic: 0x%x, opcode: 0x%x, "
@@ -3439,61 +3607,120 @@ static int ds5_hwmc_send(struct ds5 *state,
 
 	ds5_raw_write_with_check(state, DS5_HWMC_DATA, cmd, cmdLen); /* Write command data */
 
+	/* A lost EXEC can leave old DATA staged. Check acceptance before
+	 * triggering it. The caller holds hwmc_lock across both samples.
+	 */
+	if (seq) {
+		u16 staged[2];
+		int ret = ds5_raw_read(state, DS5_HWMC_STATUS, staged, sizeof(staged));
+
+		if (ret)
+			return ret;
+		if (!staged[1] || staged[1] == 0xffff)
+			return -EBADMSG;
+		if (staged[1] == *seq)
+			return DS5_HWMC_DATA_MISSED;
+		/* Count-only firmware can finish switch-to-DFU on DATA. */
+		if (cmd->opcode == cmd_switch_to_dfu.opcode &&
+		    staged[0] == DS5_HWMC_STATUS_OK)
+			return 0;
+		if (staged[0] != DS5_HWMC_STATUS_WIP)
+			return -EBADMSG;
+		*seq = staged[1];
+	}
+
 	ds5_write_with_check(state, DS5_HWMC_EXEC, 0x01); /* execute cmd */
 
 	return 0;
 }
 
+/* Zero selects the legacy path when no usable counter is available. */
+static int ds5_hwmc_baseline(struct ds5 *state, u16 *seq)
+{
+	u16 before[2];
+	int ret;
+
+	*seq = 0;
+	if (!ds5_desc_has_hwmc_count(state))
+		return 0;
+	ret = ds5_raw_read(state, DS5_HWMC_STATUS, before, sizeof(before));
+	if (!ret && before[1] != 0xffff)
+		*seq = before[1];
+	return ret;
+}
+
 /*
  * Send a command and wait until it completes.
  *
- * RSDEV-17228: an I2C access truncated on the GMSL link can lose a command.
- * Repeating that one access cannot recover it, only a new DATA write can. D58x
- * firmware with soc-rs-soc-io-drivers#1043 answers DS5_HWMC_ERR_NOT_RUN when the
- * command did not run, so any command can be sent again. Older firmware never
- * sends it, so nothing is repeated there. Any other error may come from a
- * command that ran.
+ * A valid count lets us suppress EXEC when DATA was lost. The two
+ * pre-EXEC samples use the bounded raw-read retries. Completion polling
+ * retains its own deadline. Never resend on an ambiguous completion.
  *
- * Firmware with descriptor v1.2 also counts the commands it accepts. If the count
- * did not change, this DATA never arrived and the answer belongs to an older
- * command.
+ * Retry an explicit FW -70 (not run) on counted mailboxes. Without a
+ * usable count, preserve #797's D58x-only rule for that error. If reset
+ * cleared cached_device_type, an unidentified camera cannot use this
+ * legacy retry until it is identified again.
  */
 static int ds5_hwmc_run(struct ds5 *state, u16 cmd_len,
 			const struct hwm_cmd *cmd, int *fw_error)
 {
-	bool counted = ds5_desc_has_hwmc_count(state);
-	u16 before[2] = { 0, 0 };	/* status, count */
-	u16 seq = 0;
 	int attempt, ret;
 
 	for (attempt = 1; ; attempt++) {
-		if (counted) {
-			ret = ds5_raw_read(state, DS5_HWMC_STATUS, before,
-					   sizeof(before));
+		u16 seq, completed;
+
+		ret = ds5_hwmc_baseline(state, &seq);
+		if (ret)
+			return ret;
+		ret = ds5_hwmc_send(state, cmd_len, cmd, seq ? &seq : NULL);
+		if (ret == DS5_HWMC_DATA_MISSED) {
+			*fw_error = DS5_HWMC_ERR_NOT_RUN;
+		} else {
 			if (ret)
 				return ret;
+			ret = ds5_hwmc_wait(state, fw_error, seq ? &completed : NULL);
+			if (ret)
+				return ret;
+			if (seq && completed != seq)
+				return -EBADMSG;
+			if (*fw_error != DS5_HWMC_ERR_NOT_RUN ||
+			    (!seq && !ds5_is_d58x(state)))
+				return 0;
 		}
-		ret = ds5_hwmc_send(state, cmd_len, cmd);
-		if (ret)
-			return ret;
-		ret = ds5_hwmc_wait(state, fw_error, counted ? &seq : NULL);
-		if (ret)
-			return ret;
-		/* 0 and 0xffff are never counts. 0: the firmware reports v1.2
-		 * but does not count. 0xffff: the firmware was downgraded and
-		 * the descriptor is not re-read yet.
-		 */
-		if (counted && seq == before[1] && seq && seq != 0xffff)
-			*fw_error = DS5_HWMC_ERR_NOT_RUN;
-		else if (!ds5_is_d58x(state))
-			return 0;
-		if (*fw_error != DS5_HWMC_ERR_NOT_RUN ||
-		    attempt == DS5_HWMC_MAX_TRIES)
+		if (attempt == DS5_HWMC_MAX_TRIES)
 			return 0;
 		dev_warn_ratelimited(&state->client->dev,
 			"%s(): HWMC 0x%x did not run, send again (%d)\n",
 			__func__, cmd->opcode, attempt);
 	}
+}
+
+/* A reset or DFU transition can take the mailbox offline. Its caller
+ * checks readiness separately. A known lost DATA must never trigger an
+ * older SET, even on a camera with only the original count feature.
+ */
+static int ds5_hwmc_transition(struct ds5 *state, u16 len, const struct hwm_cmd *cmd)
+{
+	u16 seq;
+	int ret;
+
+	state->ds5_dev->hwmc_completed_gen = 0;
+	if (ds5_desc_has_hwmc_integrity(state)) {
+		struct ds5_hwmc_snapshot result;
+
+		if (cmd->opcode != cmd_switch_to_dfu.opcode)
+			return ds5_hwmc_bound(state, len, cmd, 0, NULL);
+		/* The DFU bridge stays on the bus and publishes completion. */
+		ret = ds5_hwmc_bound(state, len, cmd, 0, &result);
+		if (ret)
+			return ret;
+		return le16_to_cpu(result.status) == DS5_HWMC_STATUS_OK ? 0 : -EREMOTEIO;
+	}
+	ret = ds5_hwmc_baseline(state, &seq);
+	if (ret)
+		return ret;
+	ret = ds5_hwmc_send(state, len, cmd, seq ? &seq : NULL);
+	return ret == DS5_HWMC_DATA_MISSED ? -EIO : ret;
 }
 
 /* DFU has no HWMC response. Use the same generation transition for
@@ -3502,7 +3729,7 @@ static int ds5_hwmc_send_dfu_locked(struct ds5 *state, u16 cmd_len,
 				    const struct hwm_cmd *cmd)
 {
 	atomic_inc(ds5_get_reset_gen(state));
-	return ds5_hwmc_send(state, cmd_len, cmd);
+	return ds5_hwmc_transition(state, cmd_len, cmd);
 }
 
 static int ds5_hwmc_send_dfu(struct ds5 *state, u16 cmd_len,
@@ -3530,10 +3757,25 @@ static int ds5_hwmc_xfer_locked(struct ds5 *state, u16 cmd_len,
 			      u16 data_size, u16 *data_len, bool raw_response,
 			      bool allow_empty)
 {
+	__le32 before = state->ds5_dev->hwmc_completed_gen;
 	int ret, fw_error;
 
+	/* Consume once. Errors and legacy transfers force a fresh baseline. */
+	state->ds5_dev->hwmc_completed_gen = 0;
 	if (cmd_len < sizeof(*cmd) || cmd_len > DS5_HWMC_BUFFER_SIZE)
 		return -EINVAL;
+	if (ds5_desc_has_hwmc_integrity(state)) {
+		struct ds5_hwmc_snapshot result;
+
+		ret = ds5_hwmc_bound(state, cmd_len, cmd, before, &result);
+		if (ret)
+			return ret;
+		ret = ds5_hwmc_bound_reply(state, &result, data, data_size, data_len,
+					   raw_response, allow_empty);
+		if (!ret && le16_to_cpu(result.status) == DS5_HWMC_STATUS_OK)
+			state->ds5_dev->hwmc_completed_gen = result.generation;
+		return ret;
+	}
 	ret = ds5_hwmc_run(state, cmd_len, cmd, &fw_error);
 	if (ret)
 		return ret;
@@ -4378,7 +4620,7 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 
 	/* 4. Send HW reset command */
 	memcpy(&reset_cmd, &cmd_hw_reset, sizeof(reset_cmd));
-	ret = ds5_hwmc_send(state, sizeof(reset_cmd), &reset_cmd);
+	ret = ds5_hwmc_transition(state, sizeof(reset_cmd), &reset_cmd);
 	if (ret < 0) {
 		dev_err(&state->client->dev,
 			"%s(): Failed to send HW reset command: %d\n",
@@ -6771,6 +7013,7 @@ static void ds5_init_ds5_dev(struct ds5 *state, struct ds5_dev *ds5_dev)
 	state->ds5_dev = ds5_dev;
 	mutex_lock(&ds5_dev->lock);
 	ds5_dev->ds5_primary = state;
+	ds5_dev->hwmc_completed_gen = 0;
 	ds5_dev->serdes_setup_complete = false;
 	ds5_dev->cached_device_type = DS5_DEVICE_TYPE_UNKNOWN;
 	ds5_dev->d585_product_id = 0;
