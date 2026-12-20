@@ -19,7 +19,6 @@
  */
 
 #include <linux/bitops.h>
-#include <linux/crc32.h>
 #include <linux/delay.h>
 #include <linux/gpio.h>
 #include <linux/i2c.h>
@@ -58,8 +57,11 @@ struct dser_interface {
 	int (*get_ser_vc_id)(struct device *dev, u32 link, u32 dser_vc);
 	/* Allocate/return a sticky multi-VC pipe for a link. Used for MAX96717
 	 * serializers, which funnel all of a camera's VCs through one pipe.
-	 * Optional - NULL if the deserializer has no multi-VC support. */
+	 * Optional - NULL, or -EOPNOTSUPP in a mode without one (max96724
+	 * tunnel), and the stream takes a pipe of its own. */
 	int (*get_multi_vc_pipe_id)(struct device *dev, u32 link);
+	/* Optional: the link mode of a deserializer that has both (max96724). */
+	bool (*pixel_mode)(struct device *dev);
 	int (*bind_ser_to_dser_pipe)(struct device *dev, int dser_pipe_id, int ser_pipe_id,
 				     u32 link);
 
@@ -335,6 +337,8 @@ struct ser_interface {
  * flight; a shorter budget makes the HWMC falsely time out (-110 to the host).
  */
 #define DS5_HWMC_MAX_TIME	2000
+/* RSDEV-17228: tries for a command the firmware reports as DS5_HWMC_ERR_NOT_RUN */
+#define DS5_HWMC_MAX_TRIES	10
 #define MAX_DS5_CONFIG_RETRIES	5
 
 /* I2C retry configuration */
@@ -581,6 +585,8 @@ static const struct dser_interface max96724_interface = {
 	.set_i2c_fast_plus_mode = max96724_set_i2c_fast_plus_mode,
 	.get_available_pipe_id = max96724_get_available_pipe_id,
 	.get_ser_vc_id = max96724_get_ser_vc_id,
+	.get_multi_vc_pipe_id = max96724_get_multi_vc_pipe_id,
+	.pixel_mode = max96724_pixel_mode,
 	.bind_ser_to_dser_pipe = max96724_bind_ser_to_dser_pipe,
 	.set_pipe = max96724_set_pipe,
 	.release_pipe = max96724_release_pipe,
@@ -2791,19 +2797,16 @@ static int ds5_configure(struct ds5 *state, bool *ser_pipe_setup_attempted)
 		/* Serialize pipe allocation across the d4xx instances sharing the
 		 * deserializer; ds5_setup_pipeline() serializes the configuration. */
 		mutex_lock(&serdes_lock__);
-		/*
-		 * A MAX96717 serializer funnels all of a camera's streams through
-		 * a single serializer pipe carrying multiple VCs, so the
-		 * deserializer must dedicate one sticky pipe to this camera's link
-		 * and reuse it for every stream. All other serializers (MAX9295)
-		 * keep allocating a fresh deserializer pipe per stream.
-		 */
+		/* A MAX96717 sends all its VCs through one serializer pipe, so the
+		 * deserializer keeps one pipe per link where it has the scheme;
+		 * MAX9295, and a mode without it (-EOPNOTSUPP), take one per stream. */
+		pipe_id = -EOPNOTSUPP;
 		if (state->ser_ops == &max96717_interface &&
 		    state->dser_ops->get_multi_vc_pipe_id)
 			pipe_id =
 				state->dser_ops->get_multi_vc_pipe_id(state->dser_dev,
 								      state->gmsl_link);
-		else
+		if (pipe_id == -EOPNOTSUPP)
 			pipe_id =
 				state->dser_ops->get_available_pipe_id(state->dser_dev, (int)vc_id);
 		mutex_unlock(&serdes_lock__);
@@ -3289,11 +3292,33 @@ enum DS5_HWMC_ERR {
 	DS5_HWMC_ERR_CMD     = -1,
 	DS5_HWMC_ERR_PARAM   = -6,
 	DS5_HWMC_ERR_NODATA  = -21,
+	/* Lost on the link before it ran. D58x FW with soc-rs-soc-io-drivers#1043. */
+	DS5_HWMC_ERR_NOT_RUN = -70,
 	DS5_HWMC_ERR_UNKNOWN = -64,
 	DS5_HWMC_ERR_LAST,
 };
 
-static int ds5_hwmc_wait(struct ds5 *state, int *fw_error)
+/* STATUS and, unless seq is NULL, the count of accepted commands beside it */
+static int ds5_hwmc_read_status(struct ds5 *state, u16 *status, u16 *seq)
+{
+	u16 val[2] = { 0, 0 };
+	int ret;
+
+	ds5_dfu_read_lock(&ds5_io_sem);
+	ret = ds5_check_i2c_access(state, true);
+	if (!ret)
+		ret = regmap_raw_read(state->regmap, DS5_HWMC_STATUS, val,
+				      seq ? sizeof(val) : sizeof(val[0]));
+	ds5_dfu_read_unlock(&ds5_io_sem);
+	if (!ret) {
+		*status = val[0];
+		if (seq)
+			*seq = val[1];
+	}
+	return ret;
+}
+
+static int ds5_hwmc_wait(struct ds5 *state, int *fw_error, u16 *seq)
 {
 	int ret = 0;
 	u16 status = DS5_HWMC_STATUS_WIP;
@@ -3315,7 +3340,7 @@ static int ds5_hwmc_wait(struct ds5 *state, int *fw_error)
 		if (!first)
 			msleep_range(1);
 		first = false;
-		ret = ds5_read_poll(state, DS5_HWMC_STATUS, &status);
+		ret = ds5_hwmc_read_status(state, &status, seq);
 		if (ret) {
 			dev_dbg(&state->client->dev,
 				"%s(): I2C read failed (%d)\n", __func__, ret);
@@ -3348,10 +3373,10 @@ static int ds5_hwmc_wait(struct ds5 *state, int *fw_error)
 }
 
 static int ds5_get_hwmc(struct ds5 *state, unsigned char *data,
-		u16 cmdDataLen, u16 *dataLen, bool raw_response, bool allow_empty)
+		u16 cmdDataLen, u16 *dataLen, bool raw_response, bool allow_empty,
+		int fw_error)
 {
 	int ret = 0;
-	int fw_error;
 	u16 tmp_len = 0;
 
 	if (!data)
@@ -3360,9 +3385,6 @@ static int ds5_get_hwmc(struct ds5 *state, unsigned char *data,
 	if (dataLen)
 		*dataLen = 0;
 	memset(data, 0, cmdDataLen);
-	ret = ds5_hwmc_wait(state, &fw_error);
-	if (ret)
-		return ret;
 	if (fw_error) {
 		dev_dbg(&state->client->dev,
 			"%s(): HWMC status not clear, ret: %d\n",
@@ -3422,6 +3444,58 @@ static int ds5_hwmc_send(struct ds5 *state,
 	return 0;
 }
 
+/*
+ * Send a command and wait until it completes.
+ *
+ * RSDEV-17228: an I2C access truncated on the GMSL link can lose a command.
+ * Repeating that one access cannot recover it, only a new DATA write can. D58x
+ * firmware with soc-rs-soc-io-drivers#1043 answers DS5_HWMC_ERR_NOT_RUN when the
+ * command did not run, so any command can be sent again. Older firmware never
+ * sends it, so nothing is repeated there. Any other error may come from a
+ * command that ran.
+ *
+ * Firmware with descriptor v1.2 also counts the commands it accepts. If the count
+ * did not change, this DATA never arrived and the answer belongs to an older
+ * command.
+ */
+static int ds5_hwmc_run(struct ds5 *state, u16 cmd_len,
+			const struct hwm_cmd *cmd, int *fw_error)
+{
+	bool counted = ds5_desc_has_hwmc_count(state);
+	u16 before[2] = { 0, 0 };	/* status, count */
+	u16 seq = 0;
+	int attempt, ret;
+
+	for (attempt = 1; ; attempt++) {
+		if (counted) {
+			ret = ds5_raw_read(state, DS5_HWMC_STATUS, before,
+					   sizeof(before));
+			if (ret)
+				return ret;
+		}
+		ret = ds5_hwmc_send(state, cmd_len, cmd);
+		if (ret)
+			return ret;
+		ret = ds5_hwmc_wait(state, fw_error, counted ? &seq : NULL);
+		if (ret)
+			return ret;
+		/* 0 and 0xffff are never counts. 0: the firmware reports v1.2
+		 * but does not count. 0xffff: the firmware was downgraded and
+		 * the descriptor is not re-read yet.
+		 */
+		if (counted && seq == before[1] && seq && seq != 0xffff)
+			*fw_error = DS5_HWMC_ERR_NOT_RUN;
+		else if (!ds5_is_d58x(state))
+			return 0;
+		if (*fw_error != DS5_HWMC_ERR_NOT_RUN ||
+		    attempt == DS5_HWMC_MAX_TRIES)
+			return 0;
+		dev_warn_ratelimited(&state->client->dev,
+			"%s(): HWMC 0x%x did not run, send again (%d)\n",
+			__func__, cmd->opcode, attempt);
+	}
+}
+
 /* DFU has no HWMC response. Use the same generation transition for
  * legacy HWMC, HWMC_RW and the DFU character-device entry point. */
 static int ds5_hwmc_send_dfu_locked(struct ds5 *state, u16 cmd_len,
@@ -3442,203 +3516,6 @@ static int ds5_hwmc_send_dfu(struct ds5 *state, u16 cmd_len,
 	return ret;
 }
 
-#define DS5_HWMC_V2_DATA		0x4b00
-#define DS5_HWMC_V2_METADATA		0x4b04
-#define DS5_HWMC_V2_EXEC		0x4b0c
-#define DS5_HWMC_V2_RESPONSE		0x4b10
-#define DS5_HWMC_V2_MAGIC		0x324d5748
-#define DS5_HWMC_V2_STAGED		1
-#define DS5_HWMC_V2_RUNNING		2
-#define DS5_HWMC_V2_COMPLETE		3
-
-struct ds5_hwmc_v2_metadata {
-	__le32 magic;
-	__le32 generation;
-	__le32 phase;
-	__le32 response_len;
-	__le32 request_crc;
-	__le32 response_crc;
-	__le32 metadata_crc;
-};
-
-static u32 ds5_hwmc_v2_crc(const void *buf, size_t len)
-{
-	return crc32_le(~0U, buf, len) ^ ~0U;
-}
-
-static int ds5_hwmc_v2_read_metadata(struct ds5 *state,
-				     struct ds5_hwmc_v2_metadata *meta,
-				     bool probe, bool poll)
-{
-	bool all_ff = true;
-	u16 magic;
-	int attempt, ret;
-
-	for (attempt = 0; attempt < 2; attempt++) {
-		if (probe) {
-			/* Legacy FW may load only one word for an unmapped register.
-			 * Check the low magic word before clocking the full metadata;
-			 * the read below validates the complete magic and CRC.
-			 */
-			ret = ds5_read(state, DS5_HWMC_V2_METADATA, &magic);
-			if (ret)
-				return ret;
-			if (magic != (DS5_HWMC_V2_MAGIC & 0xffff)) {
-				if (magic != 0xffff)
-					all_ff = false;
-				continue;
-			}
-		}
-		if (poll) {
-			ds5_dfu_read_lock(&ds5_io_sem);
-			ret = ds5_check_i2c_access(state, true);
-			if (!ret) {
-				ret = regmap_raw_read(state->regmap, DS5_HWMC_V2_METADATA,
-						      meta, sizeof(*meta));
-				/* Retry bus faults under the completion deadline, but
-				 * preserve permanent admission errors above.
-				 */
-				if (ret == -EIO || ret == -EREMOTEIO || ret == -ETIMEDOUT)
-					ret = -EAGAIN;
-			}
-			ds5_dfu_read_unlock(&ds5_io_sem);
-		} else {
-			ret = ds5_raw_read(state, DS5_HWMC_V2_METADATA, meta, sizeof(*meta));
-		}
-		if (ret)
-			return ret;
-		if (le32_to_cpu(meta->magic) == DS5_HWMC_V2_MAGIC &&
-		    le32_to_cpu(meta->phase) <= DS5_HWMC_V2_COMPLETE &&
-		    le32_to_cpu(meta->metadata_crc) == ds5_hwmc_v2_crc(meta,
-			offsetof(struct ds5_hwmc_v2_metadata, metadata_crc)))
-			return 0;
-		if (memchr_inv(meta, 0xff, sizeof(*meta)))
-			all_ff = false;
-	}
-
-	/* Legacy firmware fills a read of the unimplemented register with FF. */
-	return probe && all_ff ? -EOPNOTSUPP : -EBADMSG;
-}
-
-static int ds5_hwmc_v2_xfer(struct ds5 *state, u16 cmd_len,
-			    const struct hwm_cmd *cmd, unsigned char *data,
-			    u16 data_size, u16 *data_len, bool raw_response,
-			    bool allow_empty,
-			    struct ds5_hwmc_v2_metadata *meta)
-{
-	const u32 before = le32_to_cpu(meta->generation);
-	const u32 request_crc = ds5_hwmc_v2_crc(cmd, cmd_len);
-	const bool want_data = data;
-	unsigned long timeout;
-	u32 generation, response_len, phase;
-	__le32 exec[2], word;
-	bool exec_retried = false;
-	int attempt, ret, exec_ret;
-
-	if (data_len)
-		*data_len = 0;
-	if (le32_to_cpu(meta->phase) == DS5_HWMC_V2_RUNNING)
-		return -EBUSY;
-
-	for (attempt = 0; attempt < 2; attempt++) {
-		ret = ds5_raw_write(state, DS5_HWMC_V2_DATA, cmd, cmd_len);
-		if (ret)
-			return ret;
-		ret = ds5_hwmc_v2_read_metadata(state, meta, false, false);
-		if (ret)
-			return ret;
-		generation = le32_to_cpu(meta->generation);
-		if (generation != before)
-			break;
-	}
-	if (generation == before)
-		return -EIO;
-	if (le32_to_cpu(meta->phase) != DS5_HWMC_V2_STAGED ||
-	    le32_to_cpu(meta->request_crc) != request_crc)
-		return -EBADMSG;
-
-	exec[0] = cpu_to_le32(generation);
-	exec[1] = cpu_to_le32(~generation);
-	timeout = jiffies + msecs_to_jiffies(DS5_HWMC_MAX_TIME);
-	exec_ret = ds5_raw_write(state, DS5_HWMC_V2_EXEC, exec, sizeof(exec));
-
-	for (;;) {
-		ret = ds5_hwmc_v2_read_metadata(state, meta, false, true);
-		if (ret) {
-			if (ret != -EAGAIN)
-				return ret;
-			if (!time_before(jiffies, timeout))
-				return -ETIMEDOUT;
-			msleep_range(1);
-			continue;
-		}
-		if (le32_to_cpu(meta->generation) != generation ||
-		    le32_to_cpu(meta->request_crc) != request_crc)
-			return -EBADMSG;
-
-		phase = le32_to_cpu(meta->phase);
-		if (phase == DS5_HWMC_V2_COMPLETE)
-			break;
-		if (!time_before(jiffies, timeout))
-			return -ETIMEDOUT;
-		if (phase == DS5_HWMC_V2_STAGED) {
-			if (exec_ret)
-				return exec_ret;
-			if (exec_retried)
-				return -EIO;
-			/* DATA is still staged for this generation, so EXEC did not run. */
-			exec_retried = true;
-			exec_ret = ds5_raw_write(state, DS5_HWMC_V2_EXEC, exec, sizeof(exec));
-		} else if (phase == DS5_HWMC_V2_RUNNING) {
-			msleep_range(1);
-		} else {
-			return -EBADMSG;
-		}
-	}
-
-	response_len = le32_to_cpu(meta->response_len);
-	if (want_data && !response_len && allow_empty) {
-		/* The CRC of an empty payload is zero; no response bytes are read. */
-		if (le32_to_cpu(meta->response_crc))
-			return -EBADMSG;
-		memset(data, 0, data_size);
-		return 0;
-	}
-	if (response_len < sizeof(u32))
-		return -ENODATA;
-	if (!want_data) {
-		/*
-		 * Callers without a buffer need only the outcome. FW reports an
-		 * error as one negative word, so a longer response succeeded.
-		 */
-		if (response_len != sizeof(word))
-			return 0;
-		data = (unsigned char *)&word;
-		data_size = sizeof(word);
-	}
-	if (response_len > data_size)
-		return -ENOBUFS;
-
-	for (attempt = 0; attempt < 2; attempt++) {
-		ret = ds5_raw_read(state, DS5_HWMC_V2_RESPONSE, data, response_len);
-		if (ret)
-			return ret;
-		if (ds5_hwmc_v2_crc(data, response_len) == le32_to_cpu(meta->response_crc))
-			break;
-	}
-	if (attempt == 2)
-		return -EBADMSG;
-
-	/* Match the legacy mailbox: only raw controls receive the FW error word. */
-	memcpy(&word, data, sizeof(word));
-	if ((!raw_response || !want_data) && response_len == sizeof(word) &&
-	    (s32)le32_to_cpu(word) < 0)
-		return -EREMOTEIO;
-	if (data_len)
-		*data_len = response_len;
-	return 0;
-}
-
 /*
  * HKR exposes one HW-monitor engine for the whole camera, while Linux exposes
  * it through multiple V4L2 subdevices.  Serialize the complete transaction,
@@ -3653,34 +3530,18 @@ static int ds5_hwmc_xfer_locked(struct ds5 *state, u16 cmd_len,
 			      u16 data_size, u16 *data_len, bool raw_response,
 			      bool allow_empty)
 {
-	struct ds5_hwmc_v2_metadata meta;
 	int ret, fw_error;
 
 	if (cmd_len < sizeof(*cmd) || cmd_len > DS5_HWMC_BUFFER_SIZE)
 		return -EINVAL;
-	/*
-	 * The tagged mailbox runs each command at most once, so lost writes and
-	 * reads of any command can be retried. Legacy FW lacks it.
-	 */
-	if (ds5_is_d58x(state)) {
-		ret = ds5_hwmc_v2_read_metadata(state, &meta, true, false);
-		if (ret != -EOPNOTSUPP) {
-			if (ret)
-				return ret;
-			return ds5_hwmc_v2_xfer(state, cmd_len, cmd, data, data_size,
-					       data_len, raw_response, allow_empty, &meta);
-		}
-	}
-	ret = ds5_hwmc_send(state, cmd_len, cmd);
+	ret = ds5_hwmc_run(state, cmd_len, cmd, &fw_error);
 	if (ret)
 		return ret;
+	/* data may be the command's own payload: touch it only from here on. */
 	if (data)
 		return ds5_get_hwmc(state, data, data_size, data_len, raw_response,
-				    allow_empty);
+				    allow_empty, fw_error);
 
-	ret = ds5_hwmc_wait(state, &fw_error);
-	if (ret)
-		return ret;
 	return fw_error ? -EREMOTEIO : 0;
 }
 
@@ -4319,6 +4180,9 @@ static int __ds5_d585_serdes_recover(struct ds5 *primary)
 {
 	int ret;
 
+	/* Link recovery temporarily gates peer links to restore the alias.
+	 * Keep camera I2C paused through serializer setup. */
+	ds5_dfu_write_lock(&ds5_io_sem);
 	ret = primary->ser_ops->reset_control(primary->ser_dev);
 	if (!ret)
 		ret = primary->dser_ops->recover_link(primary->dser_dev,
@@ -4328,6 +4192,7 @@ static int __ds5_d585_serdes_recover(struct ds5 *primary)
 		ret = primary->ser_ops->setup_control(primary->ser_dev);
 	if (!ret)
 		ret = primary->ser_ops->init_settings(primary->ser_dev);
+	ds5_dfu_write_unlock(&ds5_io_sem);
 	return ret;
 }
 
@@ -9773,9 +9638,11 @@ static int ds5_fixed_configuration(struct i2c_client *client, struct ds5 *state)
 
 	state->d58x_pixel_mode = false;
 #ifdef CONFIG_VIDEO_D4XX_SERDES
-	/* D58x on a MAX96712 deserializer runs the serdes link in PIXEL mode. */
+	/* A MAX96712 always runs its links in PIXEL mode, a MAX96724 per its DT. */
 	state->d58x_pixel_mode = (dev_type == DS5_DEVICE_TYPE_D58X) &&
-				 (state->dser_ops == &max96712_interface);
+				 (state->dser_ops == &max96712_interface ||
+				  (state->dser_ops->pixel_mode &&
+				   state->dser_ops->pixel_mode(state->dser_dev)));
 	/* The FW serves only the formats valid for the serdes link mode, which
 	 * the host alone knows: tell it before asking for the descriptor.
 	 * Non-fatal, as in ds5_hw_init(): FW without this register rejects the
@@ -11110,4 +10977,4 @@ MODULE_AUTHOR("Guennadi Liakhovetski <guennadi.liakhovetski@intel.com>,\n\
 				Shikun Ding <shikun.ding@intel.com>,\n\
 				Dmitry Perchanov <dmitry.perchanov@intel.com>");
 MODULE_LICENSE("GPL v2");
-MODULE_VERSION("1.0.8.19");
+MODULE_VERSION("1.0.9.2");

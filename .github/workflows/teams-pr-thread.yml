@@ -1,8 +1,10 @@
 name: Teams PR thread
 
 # Keep the PR's Teams card in step with its state, base, agent and human reviews and head commit.
+# pull_request_target, not pull_request: fork PRs get no secrets and wait for "Approve and run" under
+# pull_request. This job runs base-branch code only and never checks out or executes the PR head.
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, ready_for_review, reopened, closed, synchronize, labeled, unlabeled,
             enqueued, dequeued, review_requested, review_request_removed]
   pull_request_review:
