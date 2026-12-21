@@ -239,10 +239,14 @@ both drive it.
   drops the trigger for the siblings still in External sync, and a second camera at another
   fps would retune the ones already running — so a later link at a different rate is warned
   about and joins at the running rate instead.
-  The MAX96712 and MAX96724 FSYNC blocks are **register-for-register identical** —
-  `FSYNC_0` `0x04A0`, period `0x04A5..0x04A7`, `FSYNC_15` `0x04AF`, `FSYNC_17` `0x04B1`,
-  same fields, same decodes — so `max96712_setup_fsync()` is a literal port of
-  `max96724_setup_fsync()`; keep them in step.
+  The MAX96712 and MAX96724 FSYNC blocks match for every register both drivers write —
+  `FSYNC_0` `0x04A0`, period `0x04A5..0x04A7`, `FRM_DIFF_ERR_THR` `0x04A8/0x04A9`,
+  `FSYNC_15` `0x04AF`, `FSYNC_17` `0x04B1`, same fields, same decodes — so keep those writes
+  in step between `max96712_setup_fsync()` and `max96724_setup_fsync()`. Both zero
+  `FRM_DIFF_ERR_THR` before the enable (RSDEV-16339): at its reset value, with every pipe
+  compared, the generator emits short and stray pulses and cameras lose frames. That covers
+  the internal generator only: a `maxim,fsync-from-mfp` board returns before these writes, so
+  the external-sync fg12-16ch setup RSDEV-16339 was reported on is not changed by it.
 - **A board that feeds a host sync signal in on a deserializer MFP pin opts out with
   `maxim,fsync-from-mfp`** on its max96712 node. Only then does `max96712_setup_control()`
   program the MFP2/MFP6 GPIO-TX forwarding onto channel 23, and only then do the two fsync
