@@ -20,11 +20,11 @@ External sync must not drop the trigger its siblings still use.
 
 Signed-off-by: ejgoldik <ehud.joseph.goldik@realsenseai.com>
 ---
- drivers/media/i2c/max96712.c | 1602 lines
- 1 file changed, 1525 insertions(+), 77 deletions(-)
+ drivers/media/i2c/max96712.c | 1610 lines
+ 1 file changed, 1533 insertions(+), 77 deletions(-)
 
 diff --git a/drivers/media/i2c/max96712.c b/drivers/media/i2c/max96712.c
-index 8e237eef049896820fa58cacbac1cfe7c26fbf43..ce66d3affe63469c4b733af180a33e112bdb39fe 100644
+index 8e237eef049896820fa58cacbac1cfe7c26fbf43..19ccffefee79cf441b0e27d1b409d782665bca6b 100644
 --- a/drivers/media/i2c/max96712.c
 +++ b/drivers/media/i2c/max96712.c
 @@ -1,4 +1,5 @@
@@ -728,7 +728,7 @@ index 8e237eef049896820fa58cacbac1cfe7c26fbf43..ce66d3affe63469c4b733af180a33e11
  	if (err)
  		return err;
  
-@@ -274,15 +711,1025 @@
+@@ -274,15 +711,1033 @@
  static void max96712_remove(struct i2c_client *client)
  #endif
  {
@@ -1558,13 +1558,15 @@ index 8e237eef049896820fa58cacbac1cfe7c26fbf43..ce66d3affe63469c4b733af180a33e11
 +EXPORT_SYMBOL(max96712_setup_control);
 +
 +/* Internal FSYNC generator, broadcast to serializers on GPIO channel 23.
-+ * Register block, fields and values are identical to MAX96724. */
++ * Every register write here, FRM_DIFF_ERR_THR included, matches max96724.c. */
 +#define MAX96712_FSYNC_0_ADDR		0x04A0	/* mode / method / enable      */
 +#define MAX96712_FSYNC_PER_L_ADDR	0x04A5	/* FSYNC_PERIOD[7:0]           */
 +#define MAX96712_FSYNC_PER_M_ADDR	0x04A6	/* FSYNC_PERIOD[15:8]          */
 +#define MAX96712_FSYNC_PER_H_ADDR	0x04A7	/* FSYNC_PERIOD[23:16]         */
 +#define MAX96712_FSYNC_15_ADDR		0x04AF	/* link select / XTAL time base*/
 +#define MAX96712_FSYNC_TXID_ADDR	0x04B1	/* FSYNC_TX_ID[7:3]            */
++#define MAX96712_FSYNC_THR_L_ADDR	0x04A8	/* FRM_DIFF_ERR_THR[7:0]       */
++#define MAX96712_FSYNC_THR_H_ADDR	0x04A9	/* FRM_DIFF_ERR_THR[12:8]      */
 +
 +#define MAX96712_FSYNC_XTAL_HZ		25000000U
 +#define MAX96712_FSYNC_FPS_DEFAULT	30U
@@ -1620,7 +1622,13 @@ index 8e237eef049896820fa58cacbac1cfe7c26fbf43..ce66d3affe63469c4b733af180a33e11
 +	mutex_lock(&priv->lock);
 +
 +	if (!priv->fsync_links) {
-+		err = max96712_set_registers(priv, map, ARRAY_SIZE(map));
++		/* Threshold 0 disables the frame-difference check: with it on, compared
++		 * pipes drifting apart make the generator emit short and stray pulses. */
++		err = max96712_write_reg(priv, MAX96712_FSYNC_THR_L_ADDR, 0);
++		if (!err)
++			err = max96712_write_reg(priv, MAX96712_FSYNC_THR_H_ADDR, 0);
++		if (!err)
++			err = max96712_set_registers(priv, map, ARRAY_SIZE(map));
 +		if (!err)
 +			priv->fsync_period = period;
 +	} else if (period != priv->fsync_period) {
@@ -1757,7 +1765,7 @@ index 8e237eef049896820fa58cacbac1cfe7c26fbf43..ce66d3affe63469c4b733af180a33e11
  
  static const struct i2c_device_id max96712_id[] = {
  	{ "max96712", 0 },
-@@ -290,7 +1737,7 @@
+@@ -290,7 +1745,7 @@
  };
  
  static const struct of_device_id max96712_of_match[] = {
@@ -1766,7 +1774,7 @@ index 8e237eef049896820fa58cacbac1cfe7c26fbf43..ce66d3affe63469c4b733af180a33e11
  	{ },
  };
  
-@@ -300,6 +1747,7 @@
+@@ -300,6 +1755,7 @@
  	.driver = {
  		.name = "max96712",
  		.owner = THIS_MODULE,

@@ -1822,6 +1822,8 @@ EXPORT_SYMBOL(max96724_set_pipe);
 #define MAX96724_FSYNC_PER_H_ADDR	0x04A7	/* FSYNC_PERIOD[23:16]         */
 #define MAX96724_FSYNC_15_ADDR		0x04AF	/* link select / XTAL time base*/
 #define MAX96724_FSYNC_TXID_ADDR	0x04B1	/* FSYNC_TX_ID[7:3]            */
+#define MAX96724_FSYNC_THR_L_ADDR	0x04A8	/* FRM_DIFF_ERR_THR[7:0]       */
+#define MAX96724_FSYNC_THR_H_ADDR	0x04A9	/* FRM_DIFF_ERR_THR[12:8]      */
 
 #define MAX96724_FSYNC_XTAL_HZ		25000000U
 #define MAX96724_FSYNC_FPS_DEFAULT	30U
@@ -1873,7 +1875,13 @@ int max96724_setup_fsync(struct device *dev, u32 link, u32 fps)
 	mutex_lock(&priv->lock);
 
 	if (!priv->fsync_links) {
-		err = max96724_set_registers(dev, map, ARRAY_SIZE(map));
+		/* Threshold 0 disables the frame-difference check: with it on, compared
+		 * pipes drifting apart make the generator emit short and stray pulses. */
+		err = max96724_write_reg(dev, MAX96724_FSYNC_THR_L_ADDR, 0);
+		if (!err)
+			err = max96724_write_reg(dev, MAX96724_FSYNC_THR_H_ADDR, 0);
+		if (!err)
+			err = max96724_set_registers(dev, map, ARRAY_SIZE(map));
 		if (!err)
 			priv->fsync_period = period;
 	} else if (period != priv->fsync_period) {
