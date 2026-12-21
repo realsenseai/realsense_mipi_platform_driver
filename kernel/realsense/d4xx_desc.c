@@ -223,10 +223,10 @@ static const struct {
 	 */
 	{ RS_PIXFMT_Z16,        MEDIA_BUS_FMT_UYVY8_1X16, GMSL_CSI_DT_YUV422_8 },
 	{ RS_PIXFMT_Y8,         MEDIA_BUS_FMT_Y8_1X8 },
-	{ RS_PIXFMT_Y8I,        MEDIA_BUS_FMT_VYUY8_1X16, GMSL_CSI_DT_YUV422_8 },
+	{ RS_PIXFMT_Y8I,        MEDIA_BUS_FMT_RS_Y8I_1X16, GMSL_CSI_DT_YUV422_8 },
 	{ RS_PIXFMT_Y12I,       MEDIA_BUS_FMT_RGB888_1X24 },
 	{ RS_PIXFMT_Y16I,       MEDIA_BUS_FMT_ARGB8888_1X32 },
-	{ RS_PIXFMT_UYVY,       MEDIA_BUS_FMT_YUYV8_1X16 },
+	{ RS_PIXFMT_UYVY,       MEDIA_BUS_FMT_RS_YUYV8_1X16 },
 	/* Flat NV12 bytes ride RAW8 as an opaque 8-bit carrier */
 	{ RS_PIXFMT_NV12_FLAT,  MEDIA_BUS_FMT_RS_NV12_FLAT_1X8, GMSL_CSI_DT_RAW_8 },
 	{ RS_PIXFMT_GRBG16,     MEDIA_BUS_FMT_SGRBG16_1X16 },
@@ -1422,8 +1422,8 @@ static void ds5_mark_channel_fmts_dirty(struct ds5 *inst)
 			 __func__, sd->name);
 }
 
-/* Same mark for the control set: the VI re-syncs each subdev's handler on
- * the next control ioctl, outside video_lock and every handler lock.
+/* Marking stays lock-free during reset. The next control ioctl refreshes
+ * subdev handlers under video_lock, before taking control handler locks.
  */
 static void ds5_mark_channel_ctrls_dirty(struct ds5 *inst)
 {

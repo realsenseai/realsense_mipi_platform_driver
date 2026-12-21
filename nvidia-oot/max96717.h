@@ -54,6 +54,16 @@ int max96717_stream_stop(struct device *dev, u32 vc_id);
 int max96717_setup_control(struct device *dev);
 
 /**
+ * Checks that the serializer still holds the camera I2C translation
+ * programmed by max96717_setup_control().
+ *
+ * @param  [in]  dev            The serializer device handle.
+ *
+ * @return  0 if intact, -ENOLINK if lost, or an I2C error.
+ */
+int max96717_check_control(struct device *dev);
+
+/**
  * Reverts I2C overrides and resets a serializer device.
  *
  * @param  [in]  dev            The serializer device handle.
@@ -87,7 +97,11 @@ int max96717_sdev_pair(struct device *dev, struct gmsl_link_ctx *g_ctx);
 int max96717_sdev_unpair(struct device *dev, struct device *s_dev);
 
 int max96717_init_settings(struct device *dev);
+/* Caller selects a confirmed D585; false restores saved MST_BT. */
+int max96717_set_i2c_fast_plus_mode(struct device *dev, bool enable);
 
+/* Selects up to two MFPs (-1 = none) that the two calls below arm and release. */
+int max96717_set_sync_mfps(struct device *dev, int mfp_a, int mfp_b);
 int max96717_enable_gpio_tunneling(struct device *dev);
 int max96717_disable_gpio_tunneling(struct device *dev);
 
