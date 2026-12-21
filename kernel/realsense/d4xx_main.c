@@ -4803,9 +4803,9 @@ static int ds5_ctrl_seq_status(struct ds5 *state, u16 status_addr, u16 seq0)
 	return status == RS_CTRL_STATUS_BUSY ? -EBUSY : -EIO;
 }
 
-/* Menu translation (§12.3): entry i of the run is the firmware value for
- * V4L2 index i; without a run the index is the value. The reverse search
- * skips masked indices, whose entries hold nothing meaningful.
+/* Menu runs map absolute indices to wire values; no run means identity.
+ * Reverse lookup uses only unmasked indices in [min,max]. Slots below min
+ * retain absolute wire-map positions but are not supported choices.
  */
 static u16 ds5_ctrl_menu_to_wire(const struct ds5_desc_ctrl *c, s32 index)
 {
@@ -4818,12 +4818,12 @@ static int ds5_ctrl_wire_to_menu(const struct ds5_desc_ctrl *c, u16 wire,
 	s32 i;
 
 	if (!c->wire_map) {
-		if (wire > c->max || (c->menu_mask & BIT(wire)))
+		if (wire < c->min || wire > c->max || (c->menu_mask & BIT(wire)))
 			return -EBADMSG;
 		*index = wire;
 		return 0;
 	}
-	for (i = 0; i <= c->max; i++) {
+	for (i = c->min; i <= c->max; i++) {
 		if (c->menu_mask & BIT(i))
 			continue;
 		if (c->wire_map[i] == wire) {
@@ -5074,7 +5074,7 @@ static int ds5_ctrl_desc_set(struct ds5 *state, const struct ds5_desc_ctrl *c,
 	 * may be newer, and the wire map is only as long as its max.
 	 */
 	if (c->type == V4L2_CTRL_TYPE_MENU &&
-	    (ctrl->val < 0 || ctrl->val > c->max ||
+	    (ctrl->val < c->min || ctrl->val > c->max ||
 	     (c->menu_mask & BIT(ctrl->val))))
 		return -ERANGE;
 	if (c->transport == RS_CTRL_XPORT_REG)
@@ -5632,6 +5632,12 @@ unlock_dpp:
 			ret = d500_set_device_mode(state, ctrl->val);
 		break;
 	case D500_CAMERA_CID_DUAL_RGB_AE_POLICY:
+		if (desc_ctrl &&
+		    (ctrl->val < desc_ctrl->min || ctrl->val > desc_ctrl->max ||
+		     (desc_ctrl->menu_mask & BIT(ctrl->val)))) {
+			ret = -ERANGE;
+			break;
+		}
 		if (state->is_depth &&
 		    READ_ONCE(state->ds5_dev->cached_device_type) ==
 			    DS5_DEVICE_TYPE_D58X)
@@ -6117,6 +6123,10 @@ static int ds5_g_volatile_ctrl_impl(struct ds5 *state, struct v4l2_ctrl *ctrl,
 			u32 policy;
 
 			ret = d500_get_ae_policy(state, &policy);
+			if (!ret && desc_ctrl &&
+			    (policy < desc_ctrl->min || policy > desc_ctrl->max ||
+			     (desc_ctrl->menu_mask & BIT(policy))))
+				ret = -EBADMSG;
 			if (!ret)
 				*ctrl->p_new.p_s32 = policy;
 		}
