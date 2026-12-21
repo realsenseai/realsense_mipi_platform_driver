@@ -799,6 +799,19 @@ slot has to exist; the core never returns the string. Publishing the real name k
 blob auditable — a cross-check tool can assert that every camera in the family agrees on
 index → label, the only mechanical defence against a renumber.
 
+**Firmware owns the menu bounds too.** A menu may publish any
+`0 <= min <= max < RS_CTRL_MENU_MAX`; the driver passes these bounds to V4L2
+unchanged, without deriving them from the mask or knowing the policy semantics.
+Labels and wire-map runs still contain `max + 1` slots indexed absolutely,
+including slots below `min`. For D585 2C AE policy (RSDEV-17299), firmware
+publishes `min=1`, `max=3`, `def=3`: Depth=1, Color=2 and Hybrid=3. Slot 0
+remains reserved, not renumbered; no SDK range override is required.
+
+Drivers that require menu `min=0` reject a nonzero-minimum record. Deploy this
+driver support before firmware using such bounds. The updated driver continues
+to accept older firmware's zero-based menus and masks. Legacy fixed-menu
+drivers do not consume the published bounds and are not changed by this support.
+
 The wire map does not subsume the mask: the map translates an index, the mask says which
 indices exist. A menu needs both when its values and indices diverge *and* some entries are
 absent.
@@ -1166,10 +1179,12 @@ to defend than a list of special cases: *a control gets driver code only when ho
 requires touching something that is not the camera.*
 
 A hook is not a new structure. `ds5_s_ctrl()` and `ds5_g_volatile_ctrl()` already have
-a `case` for each of the four, and those arms stay exactly as they are: dispatch (§12.3)
-looks the CID up in a four-entry list, `ds5_ctrl_hooked()`, and lets a hooked control fall
-through to its arm instead of the generic executor. Nothing is duplicated, and the arms keep
-their own locking, which is what makes `hw_reset` safe to leave alone.
+a `case` for each of the four, and dispatch still works the same way: `ds5_ctrl_hooked()`
+looks the CID up in a four-entry list and sends a hooked control to its arm instead of the
+generic executor. The `2c_ae_policy` arm now also applies the descriptor gate
+(`[minimum, maximum]` plus `menu_skip_mask`) before forwarding the write, so this hook owns
+both the 2C mode gate and the descriptor validity gate in one place. Nothing is duplicated,
+and the arms keep their own locking, which is what makes `hw_reset` safe to leave alone.
 
 **`camera_sync_mode` is not a hook.** Its register write is the camera's, so it runs through
 the generic executor like every other control — under the same lock, waiting for its own
@@ -1196,7 +1211,7 @@ the generic write, it does not replace it.
 | `hw_reset` | `s_ctrl` arm | cooldown · `dser_ops->recover_link` · stop four FW streams · bump reset generation · clear `cached_device_type` and the streaming flags · scratch readiness · send `0x20` · poll · re-alias I2C · `ds5_hw_init()` · per-link line-buffer flush · `ds5_desc_reload_after_reset()` | reaches the deserializer, the I2C alias and the driver's own lifecycle |
 | `erb` | `g_volatile_ctrl` arm | offset and size taken from the caller's payload header; the actual size written back into it | a librealsense payload ABI |
 | `ewb` | `s_ctrl` arm | the same convention, write direction | the same |
-| `2c_ae_policy` | `s_ctrl` arm | `-EOPNOTSUPP` unless `device_mode_valid && active_device_mode == 2C` | driver-cached boot state — **removable** if firmware publishes the control only when the camera booted in 2C, since `active_device_mode` is refreshed exactly when the descriptor is (§13). `2c_passive_depth_mode` (A8) is no sixth hook: fixup 3, `d500_adjust_device_mode_controls()`, still runs for a descriptor sensor and disables both controls on a 3C camera through the pointers `ds5_ctrl_find_stored()` resolves by CID |
+| `2c_ae_policy` | `s_ctrl` arm | on SET, descriptor gate (`minimum/maximum` + `menu_skip_mask`) runs first and returns `-ERANGE` for out-of-range or masked entries, then mode gate in `d500_set_ae_policy()` returns `-EOPNOTSUPP` unless `device_mode_valid && active_device_mode == 2C`; on GET, mode gate runs in `d500_get_ae_policy()`, and then descriptor gate returns `-EBADMSG` if firmware reports an out-of-range or masked value | driver-cached boot state — **removable** if firmware publishes the control only when the camera booted in 2C, since `active_device_mode` is refreshed exactly when the descriptor is (§13). `2c_passive_depth_mode` (A8) is no sixth hook: fixup 3, `d500_adjust_device_mode_controls()`, still runs for a descriptor sensor and disables both controls on a 3C camera through the pointers `ds5_ctrl_find_stored()` resolves by CID |
 
 **No hook exists because of a camera fact.** Each is the host operating hardware the camera
 cannot see, or a convention between the driver and the SDK.
@@ -1361,6 +1376,8 @@ arbitrary `mech.reg.addr`/`extent`, and the first `VIDIOC_S_CTRL` clocks that on
    record is skipped and the rest of the blob still loads. An unknown `transport` matters
    most, since it discriminates the `mech` union. A menu whose `bounds.max > 15` is refused
    here too: `menu_mask` is a `u16`, so a seventeenth index could not be masked.
+   A negative menu minimum or a minimum greater than the maximum is also refused;
+   a nonzero minimum is valid and does not change label or wire-map indexing.
 7. **The transfer does not fit.** `mech` is a union discriminated by `transport`, so each
    arm is checked on its own fields — a rule written against `extent` alone leaves the HWMC
    arm unbounded.
@@ -1385,7 +1402,7 @@ arbitrary `mech.reg.addr`/`extent`, and the first `VIDIOC_S_CTRL` clocks that on
    in `Data` shares the buffer with the command.
 
    Either way a mismatch reads or writes past a buffer.
-8. A menu's `def` is an index the `menu_mask` skips. `check_range()` does test this —
+8. A menu's `def` is outside `[min,max]` or is an index the `menu_mask` skips. `check_range()` does test this —
    `if (step && ((1 << def) & step)) return -EINVAL;`, `step` *being* the mask for a menu —
    so `v4l2_ctrl_new()` returns NULL and the record never registers at all. There is no
    runtime symptom to look for: the control is simply absent.
@@ -1501,14 +1518,18 @@ switch (ctrl->id) {
 The sync-mode SerDes step runs after `ds5_ctrl_desc_set()` returns, so outside
 `ds5_dev->lock`: the GMSL transactions it makes never hold up the camera's other control
 writes. `ds5_ctrl_desc_set()`/`_get()` pick the executor from `c->transport`. A hooked control (§10.1)
-has a record too — firmware publishes it like any other — but the lookup skips it, so it
-reaches the arm it always had. Because the arm reads the control's storage the way the
+has a record too — firmware publishes it like any other — and the lookup still finds it,
+but generic executor dispatch is bypassed in favor of the existing switch arm. The 2C AE
+hook checks the record's `[min,max]` and `menu_mask` before SET and before publishing a GET
+result: unsupported values return `-ERANGE` on SET or `-EBADMSG` on GET, with the control
+value unchanged on failed GET. Its native data transport and existing 2C/idle guards remain
+in place; no menu index is remapped. Because the arm reads the control's storage the way the
 built-in config declares it (`erb`/`ewb` as a 1020-byte U8 array), a hooked record of
 another shape is not registered at all.
 
 **The record found by CID is used only if it fits the registered control** — same
-`type`, `elems` and `elem_size` — and a menu value is re-checked against the record's `max`
-and mask before the wire map is indexed. The registered control is what the executors copy
+`type`, `elems` and `elem_size` — and a menu value is re-checked against the record's
+`[min,max]` and mask before the wire map is indexed. The registered control is what the executors copy
 into; the record can be newer (§12.4), and the core validated the value against the range it
 was told at registration, not the one firmware holds now. A record that does not fit answers
 `-EIO`. The `desc_ctrls`/`n_desc_ctrls` pair is read under `ds5_dev->lock`, like
@@ -1577,7 +1598,10 @@ the value the camera returned and reports its index. Where the field is `RS_DESC
 index **is** the wire value and both directions are the identity — true for every private
 menu shipping today, and for the standard `V4L2_CID_POWER_LINE_FREQUENCY` as well.
 
-**The reverse search must skip every index set in `menu_mask`.** A masked entry holds no
+**The reverse search must stay within `[min,max]` and skip every index set in `menu_mask`.**
+Slots below `min` retain their absolute wire-map positions and may contain real wire values,
+but are not supported choices. If no in-range, unmasked entry matches, GET returns
+`-EBADMSG`; the identity path enforces the same bounds and mask. A masked entry holds no
 meaningful value, and a generator that zero-fills the ones it was not told about is the
 normal case — so an unskipped search finds a hole before the real entry and reports an index
 the mask says does not exist. In §7.1 that is exactly `control[4]`: its run is
