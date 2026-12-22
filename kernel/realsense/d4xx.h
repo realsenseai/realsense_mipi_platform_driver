@@ -238,6 +238,9 @@ struct ds5_dfu_dev {
 	unsigned long dfu_exit_deadline;
 	struct task_struct *download_task;
 	unsigned char *dfu_msg;
+	u32 transfer_id;		/* zero selects legacy blocks */
+	u32 committed;
+	u32 image_crc;
 	u16 msg_write_once;
 	// unsigned char init_v4l_f; // need refactoring
 };
