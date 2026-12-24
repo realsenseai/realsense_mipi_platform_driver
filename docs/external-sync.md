@@ -60,7 +60,7 @@ To change the rate, set every camera of that deserializer back to Default first,
 
 ## Sync mode control
 
-`camera_sync_mode` is a menu: 0 = Default, 1 = Master, 2 = External Sync. The index means the same on every model, D4xx and D5xx alike. D5xx hides Master, so it lists 0 and 2. There is no mode 3.
+`camera_sync_mode` is a menu: 0 = Default, 1 = Master, 2 = External Sync. The index means the same on every model, D4xx and D5xx alike. D5xx hides Master, so it lists 0 and 2. The menu has no mode 3; on D41X/D43X/D45X with FW before 5.17.3.20 the driver writes External Sync to the camera as 3 (Full Slave), which dmesg shows as `value: 3`.
 
 A camera HW reset returns the camera to Default, and the driver returns that camera's serializer and its share of the generator to match. Set External Sync again after a reset.
 

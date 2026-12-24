@@ -3139,13 +3139,33 @@ static int ds5_hw_set_exposure(struct ds5 *state, u32 base, s32 val)
 #define D500_CAMERA_CID_PASSIVE_DEPTH		(DS5_CAMERA_CID_BASE+17)
 #define DS5_CAMERA_CID_VISUAL_PRESET		(DS5_CAMERA_CID_BASE+21)
 
-/* Sync mode public values (RSDEV-6449).  FW maps EXTERNAL → Slave or SlaveFull
- * per platform; the driver passes the public value through unchanged. */
+/* Sync mode public values (RSDEV-6449). FW 5.17.3.20+ maps EXTERNAL to Slave or
+ * SlaveFull per platform; older FW reads 2 Slave, 3 Full Slave, 4 Snapshot.
+ */
 enum ds5_sync_mode {
 	DS5_SYNC_MODE_DEFAULT  = 0,
 	DS5_SYNC_MODE_MASTER   = 1,
 	DS5_SYNC_MODE_EXTERNAL = 2,
 };
+
+/* All four version parts: 5.17.3.19 and 5.17.3.20 differ only in the build. */
+#define DS5_FW_SYNC_PUBLIC_MIN		(DS5_FW_VER(5, 17, 3) << 8 | 20)
+#define DS5_SYNC_WIRE_SLAVE_FULL	3
+#define DS5_SYNC_WIRE_SNAPSHOT		4
+
+/* D41X/D43X/D45X FW before 5.17.3.20 takes External as Full Slave; D40X takes Slave.
+ * Read live: the DFU release's re-read can catch the bootloader's version.
+ */
+static bool ds5_sync_full_slave(struct ds5 *state)
+{
+	u16 type = READ_ONCE(state->ds5_dev->cached_device_type), ver, build;
+
+	return (type == DS5_DEVICE_TYPE_D41X || type == DS5_DEVICE_TYPE_D43X ||
+		type == DS5_DEVICE_TYPE_D45X) &&
+	       !ds5_read(state, DS5_FW_VERSION, &ver) &&
+	       !ds5_read(state, DS5_FW_BUILD, &build) &&
+	       ((u32)ver << 16 | build) < DS5_FW_SYNC_PUBLIC_MIN;
+}
 
 #define DS5_CAMERA_CID_PWM			(DS5_CAMERA_CID_BASE+22)
 #define DS5_CAMERA_CID_SOC_PVT_TEMPERATURE	(DS5_CAMERA_CID_BASE+24)
@@ -5618,9 +5638,13 @@ unlock_dpp:
 		dev_info(&state->client->dev, "%s(): XU SYNC_MODE control received, value: %d\n",
 			__func__, ctrl->val);
 		if (state->is_depth) {
-			ret = ds5_write(state, base | DS5_CAMERA_SYNC_MODE, ctrl->val);
+			u16 wire = ctrl->val == DS5_SYNC_MODE_EXTERNAL &&
+				   ds5_sync_full_slave(state) ?
+				   DS5_SYNC_WIRE_SLAVE_FULL : ctrl->val;
+
+			ret = ds5_write(state, base | DS5_CAMERA_SYNC_MODE, wire);
 			dev_info(&state->client->dev, "%s(): SYNC_MODE command passed to FW, addr: 0x%x, value: %d, ret: %d\n",
-				__func__, base | DS5_CAMERA_SYNC_MODE, ctrl->val, ret);
+				__func__, base | DS5_CAMERA_SYNC_MODE, wire, ret);
 			if (!ret)
 				ret = ds5_sync_mode_serdes(state, ctrl, ctrl->val);
 		}
@@ -6098,8 +6122,13 @@ static int ds5_g_volatile_ctrl_impl(struct ds5 *state, struct v4l2_ctrl *ctrl,
 			break;
 		}
 	case DS5_CAMERA_CID_SYNC_MODE:
-		if (state->is_depth)
-			ds5_read(state, base | DS5_CAMERA_SYNC_MODE, ctrl->p_new.p_u16);
+		/* Only old FW reports 3 or 4; FW 5.17.3.20+ reads back 0-2. */
+		if (state->is_depth &&
+		    !ds5_read(state, base | DS5_CAMERA_SYNC_MODE, &reg))
+			*ctrl->p_new.p_s32 = reg > DS5_SYNC_MODE_EXTERNAL &&
+					     reg <= DS5_SYNC_WIRE_SNAPSHOT &&
+					     ds5_sync_full_slave(state) ?
+					     DS5_SYNC_MODE_EXTERNAL : reg;
 		break;
 	case D500_CAMERA_CID_DEVICE_MODE:
 		if (state->is_depth && ctrl->p_new.p_s32 &&
@@ -10886,6 +10915,9 @@ static int ds5_probe(struct i2c_client *c
 				ds5_get_sensor_name(state),
 				(state->fw_version >> 8) & 0xff, state->fw_version & 0xff,
 				(state->fw_build >> 8) & 0xff, state->fw_build & 0xff);
+		if (state->is_depth && ds5_sync_full_slave(state))
+			dev_info(&c->dev, "sync mode External Sync written as %d (Full Slave)\n",
+				 DS5_SYNC_WIRE_SLAVE_FULL);
 
 		ret = ds5_v4l_init(c, state);
 	}
