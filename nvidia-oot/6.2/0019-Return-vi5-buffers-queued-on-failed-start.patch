@@ -1,0 +1,194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Inga Pilchin <inga.pilchin@realsenseai.com>
+Date: Tue, 22 Dec 2026 15:00:00 +0200
+Subject: [PATCH] media: tegra: return buffers as queued when a stream start
+ fails
+
+The capture kthreads run before the sensor is told to stream. When the
+sensor refuses the start, the first capture request times out (or is
+aborted by the unwind) while start_streaming() is still pending, and
+that buffer, plus everything error recovery drains, is completed as
+ERROR. vb2 requires QUEUED after a failed start_streaming() and warns
+that its done list is not empty. The buffers also stay linked on that
+list, so a retry on the same queue hands them to the driver again.
+
+Park completions until the outcome of the start is known: deliver them
+with their real state when it succeeds, return them as QUEUED when it
+fails.
+
+Also reset the in-flight request count on every start. It was reset only
+by REQBUFS and by a completed error recovery, so after a start aborted
+before recovery ran, a retry on the same buffers found the queue "full",
+submitted nothing and never delivered a frame.
+
+Three more failures broke the same contract: a failed power-on kept the
+buffers linked on the capture list, a capture request that could not be
+submitted lost its buffer, and a VI channel that could not be opened was
+reported as a successful start.
+
+Signed-off-by: Inga Pilchin <inga.pilchin@realsenseai.com>
+---
+ drivers/media/platform/tegra/camera/vi/channel.c  |  5 +-
+ drivers/media/platform/tegra/camera/vi/vi5_fops.c | 64 +++++++++++++++++++++--
+ include/media/mc_common.h                         |  2 +
+ 3 files changed, 65 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/platform/tegra/camera/vi/channel.c
+index 3a5cb951..f785760a 100644
+--- a/drivers/media/platform/tegra/camera/vi/channel.c
++++ b/drivers/media/platform/tegra/camera/vi/channel.c
+@@ -1265,8 +1265,11 @@ static int tegra_channel_start_streaming(struct vb2_queue *vq, u32 count)
+ 
+ 		/* power on hw at the start of streaming */
+ 		ret = vi->fops->vi_power_on(chan);
+-		if (ret < 0)
++		if (ret < 0) {
++			tegra_channel_queued_buf_done(chan,
++				VB2_BUF_STATE_QUEUED, false);
+ 			return ret;
++		}
+ 
+ 		return vi->fops->vi_start_streaming(vq, count);
+ 	}
+diff --git a/drivers/media/platform/tegra/camera/vi/vi5_fops.c b/drivers/media/platform/tegra/camera/vi/vi5_fops.c
+index 85e22f13..8d8f3185 100644
+--- a/drivers/media/platform/tegra/camera/vi/vi5_fops.c
++++ b/drivers/media/platform/tegra/camera/vi/vi5_fops.c
+@@ -538,6 +538,47 @@ static void vi5_release_metadata_buffer(struct tegra_channel *chan,
+ 	vb2_buffer_done(evb, VB2_BUF_STATE_DONE);
+ }
+ 
++/* vb2 wants every buffer back as QUEUED when a stream start fails, so park
++ * completions until the outcome of the start is known.
++ */
++static void vi5_buffer_done(struct tegra_channel *chan,
++	struct tegra_channel_buffer *buf, enum vb2_buffer_state state)
++{
++	spin_lock(&chan->dequeue_lock);
++	if (chan->start_pending) {
++		buf->vb2_state = state;
++		list_add_tail(&buf->queue, &chan->start_done);
++		spin_unlock(&chan->dequeue_lock);
++		return;
++	}
++	spin_unlock(&chan->dequeue_lock);
++
++	vb2_buffer_done(&buf->buf.vb2_buf, state);
++}
++
++static void vi5_start_begin(struct tegra_channel *chan)
++{
++	spin_lock(&chan->dequeue_lock);
++	INIT_LIST_HEAD(&chan->start_done);
++	chan->start_pending = true;
++	spin_unlock(&chan->dequeue_lock);
++}
++
++/* Completes under the lock so later frames cannot overtake the parked ones. */
++static void vi5_start_end(struct tegra_channel *chan, bool started)
++{
++	struct tegra_channel_buffer *buf, *nbuf;
++
++	spin_lock(&chan->dequeue_lock);
++	chan->start_pending = false;
++	list_for_each_entry_safe(buf, nbuf, &chan->start_done, queue) {
++		list_del_init(&buf->queue);
++		vb2_buffer_done(&buf->buf.vb2_buf,
++			started ? buf->vb2_state : VB2_BUF_STATE_QUEUED);
++	}
++	spin_unlock(&chan->dequeue_lock);
++}
++
+ static void vi5_release_buffer(struct tegra_channel *chan,
+ 	struct tegra_channel_buffer *buf)
+ {
+@@ -550,7 +591,7 @@ static void vi5_release_buffer(struct tegra_channel *chan,
+ 	if (chan->embedded_data_height == 1 && buf->vb2_state == VB2_BUF_STATE_DONE)
+ 		vi5_release_metadata_buffer(chan, buf);
+ 
+-	vb2_buffer_done(&vbuf->vb2_buf, buf->vb2_state);
++	vi5_buffer_done(chan, buf, buf->vb2_state);
+ }
+ 
+ static void vi5_capture_enqueue(struct tegra_channel *chan,
+@@ -600,6 +641,14 @@ uncorr_err:
+ 	spin_lock_irqsave(&chan->capture_state_lock, flags);
+ 	chan->capture_state = CAPTURE_ERROR;
+ 	spin_unlock_irqrestore(&chan->capture_state_lock, flags);
++
++	/* Error recovery or stream-off returns it once the channel is released. */
++	buf->vb2_state = VB2_BUF_STATE_ERROR;
++	spin_lock(&chan->dequeue_lock);
++	list_add_tail(&buf->queue, &chan->dequeue);
++	spin_unlock(&chan->dequeue_lock);
++
++	wake_up_interruptible(&chan->dequeue_wait);
+ }
+ 
+ static void vi5_capture_dequeue(struct tegra_channel *chan,
+@@ -743,7 +792,7 @@ static int vi5_channel_error_recover(struct tegra_channel *chan,
+ 		buf = dequeue_buffer(chan, false);
+ 		if (!buf)
+ 			break;
+-		vb2_buffer_done(&buf->buf.vb2_buf, VB2_BUF_STATE_ERROR);
++		vi5_buffer_done(chan, buf, VB2_BUF_STATE_ERROR);
+ 	}
+ 	while (!list_empty(&chan->dequeue)) {
+ 		buf = dequeue_dequeue_buffer(chan);
+@@ -1089,12 +1138,13 @@ static int vi5_channel_start_streaming(struct vb2_queue *vq, u32 count)
+ 	struct sensor_mode_properties *sensor_mode;
+ 	struct camera_common_data *s_data;
+ 
++	vi5_start_begin(chan);
++
+ 	/* Skip in bypass mode */
+ 	if (!chan->bypass) {
+ 		for (vi_port = 0; vi_port < chan->valid_ports; vi_port++) {
+-			int err = vi5_channel_open(chan, vi_port);
+-
+-			if (err)
++			ret = vi5_channel_open(chan, vi_port);
++			if (ret)
+ 				goto err_open_ex;
+ 
+ 			spin_lock_irqsave(&chan->capture_state_lock, flags);
+@@ -1138,6 +1188,7 @@ static int vi5_channel_start_streaming(struct vb2_queue *vq, u32 count)
+ 				goto err_setup;
+ 		}
+ 		chan->sequence = 0;
++		chan->capture_reqs_enqueued = 0;
+ 		tegra_channel_init_ring_buffer(chan);
+ 
+ 		ret = vi5_channel_start_kthreads(chan);
+@@ -1154,6 +1205,8 @@ static int vi5_channel_start_streaming(struct vb2_queue *vq, u32 count)
+ 	if (ret < 0)
+ 		goto err_write_blobs;
+ 
++	vi5_start_end(chan, true);
++
+ 	return 0;
+ 
+ err_write_blobs:
+@@ -1179,6 +1232,7 @@ err_setup:
+ 
+ err_open_ex:
+ 	vq->start_streaming_called = 0;
++	vi5_start_end(chan, false);
+ 	tegra_channel_queued_buf_done(chan, VB2_BUF_STATE_QUEUED, false);
+ 
+ 	return ret;
+diff --git a/include/media/mc_common.h b/include/media/mc_common.h
+index d4052daf..20939e0b 100644
+--- a/include/media/mc_common.h
++++ b/include/media/mc_common.h
+@@ -213,6 +213,8 @@ struct tegra_channel {
+ 	spinlock_t start_lock;
+ 	spinlock_t release_lock;
+ 	spinlock_t dequeue_lock;
++	struct list_head start_done;	/* under dequeue_lock */
++	bool start_pending;		/* under dequeue_lock */
+ 	struct work_struct status_work;
+ 	struct work_struct error_work;
+ 
+-- 
+2.34.1
