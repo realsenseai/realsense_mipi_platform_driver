@@ -26,6 +26,8 @@
 #include <linux/media.h>
 #include <linux/module.h>
 #include <linux/of_gpio.h>
+#include <linux/acpi.h>		/* ACPI_PTR(), the INTC10CD match */
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
@@ -37,6 +39,7 @@
 #include <media/media-entity.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
+#include <media/v4l2-fwnode.h>
 #include <media/v4l2-subdev.h>
 #include <media/v4l2-mediabus.h>
 
@@ -689,26 +692,9 @@ static inline bool ds5_ser_is_max96717(const struct ds5 *state)
 
 #else /* !CONFIG_VIDEO_D4XX_SERDES */
 
-static atomic_t ds5_reset_gen = ATOMIC_INIT(0);
 static inline atomic_t *ds5_get_reset_gen(struct ds5 *state)
 {
-	return &ds5_reset_gen;
-}
-
-#define MAX_DS5_NUM (1) /* assuming max 1 DS5 camera with RDK(?) */
-static struct ds5_dev ds5_inited[MAX_DS5_NUM];
-static bool ds5_slots_inited;
-static DEFINE_MUTEX(ds5_slots_lock__);
-
-static void ds5_init_global_slots_once(void)
-{
-	mutex_lock(&ds5_slots_lock__);
-	if (!ds5_slots_inited) {
-		mutex_init(&ds5_inited[0].lock);
-		mutex_init(&ds5_inited[0].hwmc_lock);
-		ds5_slots_inited = true;
-	}
-	mutex_unlock(&ds5_slots_lock__);
+	return &state->ds5_dev->reset_gen;
 }
 
 #endif /* !CONFIG_VIDEO_D4XX_SERDES */
@@ -1911,7 +1897,21 @@ static const struct ds5_resolution ds5_size_imu_extended_d58x_pixel_mode[] = {
 	},
 };
 
+/* The Z16 entry once more under MEDIA_BUS_FMT_FIXED, first so it is the default. */
+#if DS5_DEPTH_FIXED
+#define DS5_DEPTH_FIXED_FORMAT(sizes) {				\
+	.data_type = DS5_FW_DT_Z16,				\
+	.override_data_type = GMSL_CSI_DT_YUV422_8,		\
+	.mbus_code = MEDIA_BUS_FMT_FIXED,			\
+	.n_resolutions = ARRAY_SIZE(sizes),			\
+	.resolutions = sizes,					\
+},
+#else
+#define DS5_DEPTH_FIXED_FORMAT(sizes)
+#endif
+
 static const struct ds5_format ds5_depth_formats_d40x[] = {
+	DS5_DEPTH_FIXED_FORMAT(d40x_depth_sizes)
 	{
 		.data_type = DS5_FW_DT_Z16,		/* Z16 */
 		.override_data_type = GMSL_CSI_DT_YUV422_8,
@@ -1932,6 +1932,7 @@ static const struct ds5_format ds5_depth_formats_d40x[] = {
 };
 
 static const struct ds5_format ds5_depth_formats_d41x[] = {
+	DS5_DEPTH_FIXED_FORMAT(d41x_depth_sizes)
 	{
 		.data_type = DS5_FW_DT_Z16,		/* Z16 */
 		.override_data_type = GMSL_CSI_DT_YUV422_8,
@@ -1952,6 +1953,7 @@ static const struct ds5_format ds5_depth_formats_d41x[] = {
 };
 
 static const struct ds5_format ds5_depth_formats_d43x[] = {
+	DS5_DEPTH_FIXED_FORMAT(d43x_depth_sizes)
 	{
 		.data_type = DS5_FW_DT_Z16,		/* Z16 */
 		.override_data_type = GMSL_CSI_DT_YUV422_8,
@@ -2136,6 +2138,7 @@ static const struct ds5_resolution d58x_rgb_sizes[] = {
 };
 
 static const struct ds5_format ds5_depth_formats_d58x[] = {
+	DS5_DEPTH_FIXED_FORMAT(d58x_depth_sizes)
 	{
 		.data_type = DS5_FW_DT_Z16,		/* Z16 */
 		.override_data_type = GMSL_CSI_DT_YUV422_8,
@@ -2297,7 +2300,7 @@ void ds5_apply_builtin_tables(struct ds5 *state, u16 dev_type)
 			 __func__, dev_type);
 		sensor->formats = ds5_depth_formats_d43x;
 	}
-	sensor->n_formats = 1;
+	sensor->n_formats = 1 + DS5_DEPTH_FIXED;
 	sensor->mux_pad = DS5_MUX_PAD_DEPTH;
 
 	sensor = &state->ir.sensor;
@@ -4708,7 +4711,9 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 
 	/* RSDEV-12608: drop the stale partial frame a mid-stream camera reset leaves
 	 * in this link's line buffer (NULL-safe; max9296 leaves none). */
+#ifdef CONFIG_VIDEO_D4XX_SERDES
 	ds5_reset_oneshot_link(state);
+#endif
 
 	/* Re-apply ESYNC tunneling to match cached sync_mode control; a
 	 * re-sync on a sibling node may swap the pointer meanwhile.
@@ -8204,10 +8209,6 @@ static int ds5_sensor_init(struct i2c_client *c, struct ds5 *state,
 	struct media_entity *entity = &sensor->sd.entity;
 	struct media_pad *pad = &sensor->pad;
 	dev_t *dev_num = &state->client->dev.devt;
-#ifndef CONFIG_OF
-	struct d4xx_pdata *dpdata = c->dev.platform_data;
-	char suffix = dpdata->suffix;
-#endif
 	sensor->pipe_id = PIPE_NOT_CONFIGURED;
 	v4l2_i2c_subdev_init(sd, c, ops);
 	// See tegracam_v4l2.c tegracam_v4l2subdev_register()
@@ -8216,19 +8217,13 @@ static int ds5_sensor_init(struct i2c_client *c, struct ds5 *state,
 	sd->internal_ops = &ds5_sensor_internal_ops;
 	sd->grp_id = *dev_num;
 	v4l2_set_subdevdata(sd, state);
-#ifndef CONFIG_OF
-	/*
-	 * TODO: suffix for 2 D457 connected to 1 Deser
-	 */
-	if (state->aggregated & 1)
-		suffix += 4;
-	snprintf(sd->name, sizeof(sd->name), "D4XX %s %c", name, suffix);
-#else
 	snprintf(sd->name, sizeof(sd->name), "D4XX %s %d-%04x",
 		 name, i2c_adapter_id(c->adapter), c->addr);
-#endif
 
 	sd->flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
+	/* The IPU video nodes carry no controls: these nodes do, with their events. */
+	if (IS_ENABLED(CONFIG_VIDEO_D4XX_IPU))
+		sd->flags |= V4L2_SUBDEV_FL_HAS_EVENTS;
 
 	pad->flags = MEDIA_PAD_FL_SOURCE;
 	entity->obj_type = MEDIA_ENTITY_TYPE_V4L2_SUBDEV;
@@ -9257,7 +9252,7 @@ static const struct v4l2_subdev_pad_ops ds5_mux_pad_ops = {
 #endif
 };
 
-#ifdef CONFIG_TEGRA_CAMERA_PLATFORM
+#if defined(CONFIG_TEGRA_CAMERA_PLATFORM) || defined(CONFIG_VIDEO_D4XX_IPU)
 /* Scalars __v4l2_ctrl_modify_range() handles safely: it compares and resets
  * through p_s32, 4 bytes, so a U8 scalar keeps its range like an array does.
  */
@@ -9535,8 +9530,9 @@ static void ds5_ctrl_sync_to_builtin(struct ds5 *state,
 
 static DEFINE_MUTEX(ds5_ctrl_refresh_lock);
 
-/* Re-sync controls after descriptor/SKU reload under the VI's video_lock,
- * which excludes unregister. Handler locks are acquired inside the refresh;
+/* Re-sync controls after descriptor/SKU reload: under the VI's video_lock,
+ * which excludes unregister, or on Intel from a work item that ds5_remove()
+ * cancels. Handler locks are acquired inside the refresh;
  * the reload marks the channel after publishing its module-lifetime records.
  */
 
@@ -9554,8 +9550,17 @@ static void ds5_ctrl_refresh(struct ds5 *state)
 	/* The built-in set depends on the SKU; mid-reset it is not known yet */
 	if (READ_ONCE(state->ds5_dev->cached_device_type) ==
 	    DS5_DEVICE_TYPE_UNKNOWN) {
+#ifdef CONFIG_VIDEO_D4XX_IPU
+		if (++state->ctrl_refresh_tries > DS5_CTRL_REFRESH_MAX_TRIES)
+			dev_warn(&state->client->dev,
+				 "camera not back from reset, controls not re-synced\n");
+		else
+			schedule_delayed_work(&state->ctrl_refresh,
+				msecs_to_jiffies(DS5_CTRL_REFRESH_DELAY_MS));
+#else
 		tegra_channel_mark_ctrls_dirty(
 			v4l2_get_subdev_hostdata(&state->mux.sd.subdev));
+#endif
 		return;
 	}
 
@@ -9598,6 +9603,13 @@ static void ds5_ctrl_refresh(struct ds5 *state)
 	mutex_unlock(&ds5_ctrl_refresh_lock);
 }
 
+#ifdef CONFIG_VIDEO_D4XX_IPU
+static void ds5_ctrl_refresh_work(struct work_struct *work)
+{
+	ds5_ctrl_refresh(container_of(to_delayed_work(work), struct ds5,
+				      ctrl_refresh));
+}
+#else
 static long ds5_mux_command(struct v4l2_subdev *sd, unsigned int cmd,
 			    void *arg)
 {
@@ -9608,7 +9620,8 @@ static long ds5_mux_command(struct v4l2_subdev *sd, unsigned int cmd,
 	ds5_ctrl_refresh(state);
 	return 0;
 }
-#endif
+#endif /* CONFIG_VIDEO_D4XX_IPU */
+#endif /* CONFIG_TEGRA_CAMERA_PLATFORM || CONFIG_VIDEO_D4XX_IPU */
 
 static const struct v4l2_subdev_core_ops ds5_mux_core_ops = {
 	//.s_power = ds5_mux_set_power,
@@ -9689,6 +9702,27 @@ static int ds5_mux_register(struct i2c_client *c, struct ds5 *state)
 	return v4l2_async_register_subdev(&state->mux.sd.subdev);
 }
 
+#ifdef CONFIG_VIDEO_D4XX_IPU
+/* The camera's MIPI TX lane count, from its endpoint (ACPI mipi-img-data-lanes). */
+static u16 ds5_endpoint_lanes(struct ds5 *state)
+{
+	struct v4l2_fwnode_endpoint ep = { .bus_type = V4L2_MBUS_CSI2_DPHY };
+	struct device *dev = &state->client->dev;
+	struct fwnode_handle *fw;
+	u16 lanes = 0;
+
+	fw = fwnode_graph_get_next_endpoint(dev_fwnode(dev), NULL);
+	if (fw && !v4l2_fwnode_endpoint_parse(fw, &ep))
+		lanes = ep.bus.mipi_csi2.num_data_lanes;
+	fwnode_handle_put(fw);
+	if (lanes)
+		return lanes;
+
+	dev_warn(dev, "no data lanes on the endpoint, assuming 2\n");
+	return 2;
+}
+#endif
+
 static int ds5_hw_init(struct i2c_client *c, struct ds5 *state)
 {
 	struct v4l2_subdev *sd = &state->mux.sd.subdev;
@@ -9716,15 +9750,15 @@ static int ds5_hw_init(struct i2c_client *c, struct ds5 *state)
 	 * capabilities so the camera and serializer cannot silently drift.
 	 */
 	lane_rate = is_d58x ? MIPI_LANE_RATE_HKR : MIPI_LANE_RATE_DS5;
-	if (sd->dev->of_node &&
-	    of_find_property(sd->dev->of_node, "mipi-lane-rate-mbps", NULL)) {
+	/* DT or ACPI _DSD: a firmware-node property either way. */
+	if (device_property_present(sd->dev, "mipi-lane-rate-mbps")) {
 		if (ret) {
 			dev_err(sd->dev,
 				"cannot validate DT MIPI lane rate: FW caps unavailable\n");
 			return ret;
 		}
-		ret = of_property_read_u32(sd->dev->of_node,
-					   "mipi-lane-rate-mbps", &dt_lane_rate);
+		ret = device_property_read_u32(sd->dev, "mipi-lane-rate-mbps",
+					       &dt_lane_rate);
 		if (ret) {
 			dev_err(sd->dev, "invalid mipi-lane-rate-mbps property\n");
 			return ret;
@@ -9741,6 +9775,8 @@ static int ds5_hw_init(struct i2c_client *c, struct ds5 *state)
 
 #ifdef CONFIG_TEGRA_CAMERA_PLATFORM
 	n_lanes = state->mux.sd.numlanes;
+#elif defined(CONFIG_VIDEO_D4XX_IPU)
+	n_lanes = ds5_endpoint_lanes(state);
 #else
 	n_lanes = 2;
 #endif
@@ -9771,6 +9807,23 @@ static int ds5_hw_init(struct i2c_client *c, struct ds5 *state)
 	return ret;
 }
 
+/* A camera that kept power across a driver reload may still be streaming:
+ * start from all four streams stopped, as Intel's driver does.
+ */
+static void ds5_stop_all_streams(struct ds5 *state)
+{
+	static const u16 ids[] = {
+		DS5_STREAM_DEPTH, DS5_STREAM_IR, DS5_STREAM_RGB, DS5_STREAM_IMU,
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(ids); i++) {
+		if (ds5_write(state, DS5_START_STOP_STREAM, DS5_STREAM_STOP | ids[i]))
+			dev_warn(&state->client->dev, "stream %u stop failed\n", ids[i]);
+		msleep(50);
+	}
+}
+
 static int ds5_mux_init(struct i2c_client *c, struct ds5 *state)
 {
 	struct v4l2_subdev *sd = &state->mux.sd.subdev;
@@ -9778,27 +9831,22 @@ static int ds5_mux_init(struct i2c_client *c, struct ds5 *state)
 	struct media_pad *pads = state->mux.pads, *pad;
 	unsigned int i;
 	int ret;
-#ifndef CONFIG_OF
-	struct d4xx_pdata *dpdata = c->dev.platform_data;
-	char suffix = dpdata->suffix;
-#endif
 	v4l2_i2c_subdev_init(sd, c, &ds5_mux_subdev_ops);
 	// See tegracam_v4l2.c tegracam_v4l2subdev_register()
 	// Set owner to NULL so we can unload the driver module
 	sd->owner = NULL;
 	sd->internal_ops = &ds5_mux_internal_ops;
 	v4l2_set_subdevdata(sd, state);
-#ifdef CONFIG_OF
 	snprintf(sd->name, sizeof(sd->name), "DS5 mux %d-%04x",
 		 i2c_adapter_id(c->adapter), c->addr);
-#else
-	if (state->aggregated)
-		suffix += 4;
-	snprintf(sd->name, sizeof(sd->name), "DS5 mux %c", suffix);
-#endif
 	sd->flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
 	entity->obj_type = MEDIA_ENTITY_TYPE_V4L2_SUBDEV;
 	entity->function = MEDIA_ENT_F_CAM_SENSOR;
+	/* The bridge the camera's four sensors feed, as in Intel's driver */
+	if (IS_ENABLED(CONFIG_VIDEO_D4XX_IPU)) {
+		sd->flags |= V4L2_SUBDEV_FL_HAS_EVENTS;
+		entity->function = MEDIA_ENT_F_VID_IF_BRIDGE;
+	}
 
 	pads[0].flags = MEDIA_PAD_FL_SOURCE;
 	for (i = 1, pad = pads + 1; i < ARRAY_SIZE(state->mux.pads); i++, pad++)
@@ -10755,10 +10803,6 @@ static int ds5_chrdev_init(struct i2c_client *c, struct ds5 *state)
 {
 	struct cdev *ds5_cdev = &state->dfu_dev.ds5_cdev;
 	struct class **ds5_class = &state->dfu_dev.ds5_class;
-#ifndef CONFIG_OF
-	struct d4xx_pdata *pdata = c->dev.platform_data;
-	char suffix = pdata->suffix;
-#endif
 	struct device *chr_dev;
 	char dev_name[sizeof(DS5_DRIVER_NAME_DFU) + 8];
 	dev_t *dev_num = &c->dev.devt;
@@ -10798,15 +10842,8 @@ static int ds5_chrdev_init(struct i2c_client *c, struct ds5 *state)
 	/* Build up the current device number. To be used further */
 	*dev_num = MKDEV(MAJOR(*dev_num), MINOR(*dev_num));
 	/* Create a device node for this device. */
-#ifndef CONFIG_OF
-	if (state->aggregated)
-		suffix += 4;
-	snprintf(dev_name, sizeof(dev_name), "%s-%c",
-		DS5_DRIVER_NAME_DFU, suffix);
-#else
 	snprintf (dev_name, sizeof(dev_name), "%s-%d-%04x",
 			DS5_DRIVER_NAME_DFU, i2c_adapter_id(c->adapter), c->addr);
-#endif
 	chr_dev = device_create(*ds5_class, NULL, *dev_num, NULL, dev_name);
 	if (IS_ERR(chr_dev)) {
 		ret = PTR_ERR(chr_dev);
@@ -11038,14 +11075,15 @@ static int ds5_probe(struct i2c_client *c
 	if (ret < 0)
 		goto e_regulator;
 #else
-	ds5_init_global_slots_once();
-	mutex_lock(&ds5_inited[0].lock);
-	if (NULL == ds5_inited[0].ds5_primary) {
-		ds5_init_ds5_dev(state, &ds5_inited[0]);
-		dev_dbg(&c->dev, "%s(): set primary ds5 instance\n", __func__);
+	/* No SerDes code to group instances into cameras: each one is a camera. */
+	state->ds5_dev = devm_kzalloc(&c->dev, sizeof(*state->ds5_dev), GFP_KERNEL);
+	if (!state->ds5_dev) {
+		ret = -ENOMEM;
+		goto e_regulator;
 	}
-	state->ds5_dev = &ds5_inited[0];
-	mutex_unlock(&ds5_inited[0].lock);
+	mutex_init(&state->ds5_dev->lock);
+	mutex_init(&state->ds5_dev->hwmc_lock);
+	ds5_init_ds5_dev(state, state->ds5_dev);
 #endif
 	state->reset_ref_ds5 = atomic_read(ds5_get_reset_gen(state));
 
@@ -11066,6 +11104,9 @@ static int ds5_probe(struct i2c_client *c
 		goto e_regulator;
 	}
 
+#ifdef CONFIG_VIDEO_D4XX_IPU
+	INIT_DELAYED_WORK(&state->ctrl_refresh, ds5_ctrl_refresh_work);
+#endif
 	state->role = DS5_ROLE_ANY;
 #ifdef CONFIG_OF
 	ret = of_property_read_string(c->dev.of_node, "cam-type", &str);
@@ -11101,8 +11142,6 @@ static int ds5_probe(struct i2c_client *c
 		goto e_regulator;
 	}
 	dev_dbg(&state->client->dev, "metadata_enabled = %d\n", state->metadata_enabled);
-#else
-	state->role = DS5_MUX_PAD_DEPTH;
 #endif
 
 	/* create DFU chardev once */
@@ -11180,6 +11219,8 @@ static int ds5_probe(struct i2c_client *c
 				(state->fw_version >> 8) & 0xff, state->fw_version & 0xff,
 				(state->fw_build >> 8) & 0xff, state->fw_build & 0xff);
 
+		if (IS_ENABLED(CONFIG_VIDEO_D4XX_IPU))
+			ds5_stop_all_streams(state);
 		ret = ds5_v4l_init(c, state);
 	}
 	if (ret < 0)
@@ -11262,6 +11303,10 @@ static void ds5_remove(struct i2c_client *c)
 				state->ds5_dev->role_inst[role] = NULL;
 		mutex_unlock(&state->ds5_dev->lock);
 	}
+#ifdef CONFIG_VIDEO_D4XX_IPU
+	/* The reload can no longer reach this instance to queue it again. */
+	cancel_delayed_work_sync(&state->ctrl_refresh);
+#endif
 
 #ifdef CONFIG_VIDEO_D4XX_SERDES
 	ds5_serdes_cleanup(state);
@@ -11311,9 +11356,19 @@ static const struct of_device_id d4xx_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, d4xx_of_match);
 
+#ifdef CONFIG_ACPI
+/* The D4xx camera node of Intel's IPU camera tables. */
+static const struct acpi_device_id d4xx_acpi_match[] = {
+	{ "INTC10CD" },
+	{ },
+};
+MODULE_DEVICE_TABLE(acpi, d4xx_acpi_match);
+#endif
+
 static struct i2c_driver ds5_i2c_driver = {
 	.driver = {
 		.owner = THIS_MODULE,
+		.acpi_match_table = ACPI_PTR(d4xx_acpi_match),
 		.of_match_table = of_match_ptr(d4xx_of_match),
 		.name = DS5_DRIVER_NAME
 	},

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * RealSense private media-bus codes and pixel formats for the Qualcomm build
- * (RSDEV-15171).
+ * RealSense private media-bus codes and pixel formats for the out-of-tree
+ * builds: Qualcomm (RSDEV-15171) and Intel (intel/dkms-stage.sh, RSDEV-17057).
  *
  * On Jetson these live in a kernel UAPI patch because the Tegra VI format rows
  * are in-tree. Here every consumer is out-of-tree - d4xx and our camss fork -

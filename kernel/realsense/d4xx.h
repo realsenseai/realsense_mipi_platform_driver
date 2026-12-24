@@ -27,6 +27,7 @@
 #include <linux/cdev.h>		/* struct cdev in struct ds5_dfu_dev */
 #include <linux/mutex.h>
 #include <linux/types.h>
+#include <linux/workqueue.h>	/* struct delayed_work in struct ds5 */
 #include <media/media-entity.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-mediabus.h>
@@ -63,10 +64,11 @@ struct ds5_variant;
 #include <media/max96724.h>
 #endif
 #else
-#include <media/gmsl-link.h>
+#define GMSL_CSI_DT_YUV420_8 0x18
 #define GMSL_CSI_DT_YUV422_8 0x1E
 #define GMSL_CSI_DT_RGB_888 0x24
 #define GMSL_CSI_DT_RAW_8 0x2A
+#define GMSL_CSI_DT_RAW_16 0x2E
 #define GMSL_CSI_DT_EMBED 0x12
 #endif
 
@@ -246,6 +248,21 @@ struct ds5_mux_subdev {
 
 struct ds5_dfu_status;
 
+/* Intel's userspace (mc-setup.sh, librealsense) tells depth from colour by a
+ * MEDIA_BUS_FMT_FIXED entry listed first, the same Z16 as the UYVY8_1X16 one.
+ */
+#ifdef CONFIG_VIDEO_D4XX_IPU
+#define DS5_DEPTH_FIXED		1
+#else
+#define DS5_DEPTH_FIXED		0
+#endif
+
+/* Intel's control re-sync polls a camera that is mid-reset this often, and
+ * gives up on one that never comes back.
+ */
+#define DS5_CTRL_REFRESH_DELAY_MS	100
+#define DS5_CTRL_REFRESH_MAX_TRIES	300
+
 struct ds5_dfu_dev {
 	struct cdev ds5_cdev;
 	struct class *ds5_class;
@@ -263,6 +280,10 @@ struct ds5_dfu_dev {
 };
 
 struct ds5 {
+#ifdef CONFIG_VIDEO_D4XX_IPU
+	struct delayed_work ctrl_refresh;
+	unsigned int ctrl_refresh_tries;
+#endif
 	struct { struct ds5_sensor sensor; } depth;
 	struct { struct ds5_sensor sensor; } ir;
 	struct { struct ds5_sensor sensor; } rgb;
