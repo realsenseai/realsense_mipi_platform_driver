@@ -1,0 +1,58 @@
+Subject: [PATCH] realsense: drop the in-package d4xx, keep Module.symvers
+
+realsense-d4xx provides d4xx.ko, built against this package's V4L2 core:
+- dkms.conf, Makefile: do not build or install d4xx
+- script/dkms-keep-symvers.sh: POST_BUILD, saves Module.symvers per kernel
+---
+ Makefile                    | 1 -
+ dkms.conf                   | 6 +-----
+ script/dkms-keep-symvers.sh | 8 ++++++++
+ 3 files changed, 9 insertions(+), 6 deletions(-)
+
+diff --git a/Makefile b/Makefile
+index 5ef21d8..91ae552 100644
+--- a/Makefile
++++ b/Makefile
+@@ -68,7 +68,6 @@ export CONFIG_VIDEO_MAX9296A=m
+ endif
+ endif
+ export CONFIG_MEDIA_CONTROLLER=m
+-export CONFIG_VIDEO_D4XX=m
+ 
+ # Define config macros for conditional compilation in ipu-acpi.c
+ # IS_ENABLED() checks for CONFIG_XXX or CONFIG_XXX_MODULE
+diff --git a/dkms.conf b/dkms.conf
+index 3cbc5ef..536b8c0 100644
+--- a/dkms.conf
++++ b/dkms.conf
+@@ -17,6 +17,7 @@ MODULE_DEST="/kernel/drivers/media/i2c/"
+ POST_ADD="script/dkms-kernel-source.sh"
+ POST_INSTALL="script/dkms-post-install.sh"
+ POST_REMOVE="script/dkms-post-remove.sh ${PACKAGE_NAME} ${kernelver}"
++POST_BUILD="script/dkms-keep-symvers.sh ${kernelver} ${arch}"
+ 
+ j=0
+ 
+@@ -327,8 +328,3 @@ else
+ fi
+ 
+ fi
+-
+-BUILT_MODULE_NAME[$((++i))]="d4xx"
+-BUILT_MODULE_LOCATION[$i]="drivers/media/i2c"
+-DEST_MODULE_LOCATION[$i]="/updates"
+-STRIP[$i]=no
+diff --git a/script/dkms-keep-symvers.sh b/script/dkms-keep-symvers.sh
+new file mode 100755
+index 0000000..dfae174
+--- /dev/null
++++ b/script/dkms-keep-symvers.sh
+@@ -0,0 +1,8 @@
++#!/bin/bash
++# SPDX-License-Identifier: GPL-2.0
++# Keep this build's Module.symvers beside its modules: realsense-d4xx links
++# against the V4L2 core this package installs, not the kernel's own.
++set -e
++dest="../$1/$2"
++[ -d "$dest" ] || exit 0
++cp Module.symvers "$dest/Module.symvers"
