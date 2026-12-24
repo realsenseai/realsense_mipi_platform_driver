@@ -1,0 +1,342 @@
+i2c: qcom-cci: writes of up to 4096 bytes on a v2 controller
+
+A WRITE command carries at most 11 bytes and the driver put each message in
+one command, so it declared an 11-byte write limit. regmap honours that limit
+by splitting a longer write into separate transfers, each with its own START,
+register address and STOP, which a target that streams a write into one
+register takes as unrelated writes. Seen on an RB3 Gen 2 with a RealSense D457
+(i2c tracepoints): every 24-byte HWMC command went out as writes to 0x4900,
+0x4909 and 0x4912, the camera kept only the first, and the command failed;
+its firmware update, 1024-byte writes to 0x4a00, could not work at all.
+
+The hardware chains commands: a WRITE of length 0xf carries 11 bytes and the
+controller goes on with the next WRITE in the queue without a STOP or a new
+address, which is how Qualcomm's vendor driver (cam_cci_core.c) sends a
+sequential write. Build a long write as such a chain, ended by a WRITE of the
+remaining length; up to 220 bytes fit in queue 0 with its SET_PARAM and
+REPORT. For a longer one, keep the transfer going while the queue runs, as
+the vendor driver does (cam_cci_data_queue_burst_apply): load as many whole
+commands as fit, and mark every tenth chained command with length 0xe, which
+raises queue 0's threshold interrupt when it runs; on each one, append as
+many whole commands as now fit and add them to EXEC_WORD_CNT with another
+QUEUE_START, until the final command and its REPORT are in. The write is over
+at the REPORT. A write of up to 11 bytes is unchanged; CCI 1.2.9, which gets
+no threshold interrupts here, refuses one longer than 220 bytes. Raise the v2
+write limit to 4096 bytes.
+
+Checked on an RB3 Gen 2: HWMC commands work, 200/512/1024-byte register
+write-backs leave a MAX9296A's map unchanged, and the D457 updated its
+firmware over GMSL in 1 MiB chunks.
+
+--- a/i2c-qcom-cci.c
++++ b/i2c-qcom-cci.c
+@@ -11,6 +11,7 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
++#include <linux/slab.h>
+ #include <linux/spinlock.h>
+ 
+ #define CCI_HW_VERSION				0x0
+@@ -72,6 +73,7 @@
+ #define CCI_IRQ_CLEAR_1				0xc14
+ #define CCI_IRQ_STATUS_1			0xc18
+ #define CCI_IRQ_1_I2C_Mm_RD_THRESHOLD(m)	BIT(16 + 4 * (m))
++#define CCI_IRQ_1_I2C_Mm_Q0_THRESHOLD(m)	BIT(18 + 4 * (m))
+ 
+ /* The read FIFO holds 64 words, the first byte of a read not data */
+ #define CCI_READ_FIFO_MAX	255
+@@ -96,6 +98,16 @@
+ /* A write that does not end in a STOP */
+ #define CCI_I2C_WRITE_DISABLE_P	11
+ 
++/* A WRITE command carries up to 11 bytes; length 0xf chains the next one */
++#define CCI_I2C_WRITE_MAX	11
++#define CCI_I2C_WRITE_CHAIN	0xf
++/* ... and 0xe also raises the queue's threshold interrupt when it runs */
++#define CCI_I2C_WRITE_CHAIN_IRQ	0xe
++/* A write that fits queue 0 whole; past it the queue is refilled as it runs */
++#define CCI_WRITE_QUEUED_MAX	(20 * CCI_I2C_WRITE_MAX)
++/* Every so many chained commands one raises the threshold interrupt */
++#define CCI_WRITE_IRQ_EVERY	10
++
+ #define CCI_I2C_REPORT_IRQ_EN	BIT(8)
+ 
+ enum {
+@@ -130,6 +142,8 @@ struct cci_master {
+ 	u8 mode;
+ 	int status;
+ 	bool rd_done;
++	bool report_done;
++	atomic_t q0_thresholds;
+ 	struct completion irq_complete;
+ 	struct cci *cci;
+ };
+@@ -167,6 +181,15 @@ static irqreturn_t cci_isr(int irq, void
+ 	writel(val1, cci->base + CCI_IRQ_CLEAR_1);
+ 	writel(0x1, cci->base + CCI_IRQ_GLOBAL_CLEAR_CMD);
+ 
++	/* A long write's chained command ran: wake the writer to refill */
++	for (m = 0; m < NUM_MASTERS; m++) {
++		if (!(val1 & CCI_IRQ_1_I2C_Mm_Q0_THRESHOLD(m)))
++			continue;
++		atomic_inc(&cci->master[m].q0_thresholds);
++		complete(&cci->master[m].irq_complete);
++		ret = IRQ_HANDLED;
++	}
++
+ 	/* A read past the FIFO: wake its reader, masked until it has drained */
+ 	for (m = 0; m < NUM_MASTERS; m++) {
+ 		if (!(val1 & CCI_IRQ_1_I2C_Mm_RD_THRESHOLD(m)))
+@@ -193,6 +216,8 @@ static irqreturn_t cci_isr(int irq, void
+ 		cci->master[0].status = 0;
+ 		if (val & CCI_IRQ_STATUS_0_I2C_M0_RD_DONE)
+ 			WRITE_ONCE(cci->master[0].rd_done, true);
++		if (val & CCI_IRQ_STATUS_0_I2C_M0_Q0_REPORT)
++			WRITE_ONCE(cci->master[0].report_done, true);
+ 		complete(&cci->master[0].irq_complete);
+ 		ret = IRQ_HANDLED;
+ 	}
+@@ -203,6 +228,8 @@ static irqreturn_t cci_isr(int irq, void
+ 		cci->master[1].status = 0;
+ 		if (val & CCI_IRQ_STATUS_0_I2C_M1_RD_DONE)
+ 			WRITE_ONCE(cci->master[1].rd_done, true);
++		if (val & CCI_IRQ_STATUS_0_I2C_M1_Q0_REPORT)
++			WRITE_ONCE(cci->master[1].report_done, true);
+ 		complete(&cci->master[1].irq_complete);
+ 		ret = IRQ_HANDLED;
+ 	}
+@@ -378,7 +405,7 @@ static int cci_validate_queue(struct cci
+ 	return cci_run_queue(cci, master, queue);
+ }
+ 
+-static void cci_rd_threshold_irq(struct cci *cci, u8 master, bool on)
++static void cci_irq_mask_1(struct cci *cci, u32 bit, bool on)
+ {
+ 	unsigned long flags;
+ 	u32 val;
+@@ -386,13 +413,18 @@ static void cci_rd_threshold_irq(struct
+ 	spin_lock_irqsave(&cci->irq_mask_1_lock, flags);
+ 	val = readl(cci->base + CCI_IRQ_MASK_1);
+ 	if (on)
+-		val |= CCI_IRQ_1_I2C_Mm_RD_THRESHOLD(master);
++		val |= bit;
+ 	else
+-		val &= ~CCI_IRQ_1_I2C_Mm_RD_THRESHOLD(master);
++		val &= ~bit;
+ 	writel(val, cci->base + CCI_IRQ_MASK_1);
+ 	spin_unlock_irqrestore(&cci->irq_mask_1_lock, flags);
+ }
+ 
++static void cci_rd_threshold_irq(struct cci *cci, u8 master, bool on)
++{
++	cci_irq_mask_1(cci, CCI_IRQ_1_I2C_Mm_RD_THRESHOLD(master), on);
++}
++
+ /* Move what the read FIFO holds into @buf; the read's first byte is no data */
+ static u32 cci_drain_read_fifo(struct cci *cci, u8 master, u8 *buf, u16 len,
+ 			       u16 *index, bool *first)
+@@ -568,14 +600,31 @@ static int cci_i2c_read(struct cci *cci,
+ 	return 0;
+ }
+ 
++static int cci_i2c_long_write(struct cci *cci, u16 master, u16 addr,
++			      u8 *buf, u16 len);
++
++/*
++ * Write @len bytes as one I2C transfer. Past one command's 11 bytes the write
++ * is a chain of WRITE commands in the queue, each but the last of length 0xf:
++ * the controller goes on with the next without a STOP or a new address, as
++ * Qualcomm's vendor driver does for a sequential write.
++ */
+ static int cci_i2c_write(struct cci *cci, u16 master,
+ 			 u16 addr, u8 *buf, u16 len)
+ {
+ 	u8 queue = QUEUE_0;
+-	u8 load[12] = { 0 };
+-	int i = 0, j, ret;
++	u8 load[CCI_I2C_WRITE_MAX + 1];
++	u16 done = 0, n;
++	int j, ret;
+ 	u32 val;
+ 
++	if (len > CCI_WRITE_QUEUED_MAX) {
++		/* As for reads: 1.2.9 is left without threshold interrupts */
++		if (cci->hw_version == CCI_HW_VERSION_1_2_9)
++			return -EOPNOTSUPP;
++		return cci_i2c_long_write(cci, master, addr, buf, len);
++	}
++
+ 	/*
+ 	 * Call validate queue to make sure queue is empty before starting.
+ 	 * This is to avoid overflow / underflow of queue.
+@@ -587,18 +636,23 @@ static int cci_i2c_write(struct cci *cci
+ 	val = CCI_I2C_SET_PARAM | (addr & 0x7f) << 4;
+ 	writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
+ 
+-	load[i++] = CCI_I2C_WRITE | len << 4;
+-
+-	for (j = 0; j < len; j++)
+-		load[i++] = buf[j];
++	do {
++		n = min_t(u16, len - done, CCI_I2C_WRITE_MAX);
++		memset(load, 0, sizeof(load));
++		load[0] = CCI_I2C_WRITE |
++			  (done + n < len ? CCI_I2C_WRITE_CHAIN : n) << 4;
++		memcpy(&load[1], buf + done, n);
+ 
+-	for (j = 0; j < i; j += 4) {
+-		val = load[j];
+-		val |= load[j + 1] << 8;
+-		val |= load[j + 2] << 16;
+-		val |= load[j + 3] << 24;
+-		writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
+-	}
++		for (j = 0; j < n + 1; j += 4) {
++			val = load[j];
++			val |= load[j + 1] << 8;
++			val |= load[j + 2] << 16;
++			val |= load[j + 3] << 24;
++			writel(val, cci->base +
++			       CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
++		}
++		done += n;
++	} while (done < len);
+ 
+ 	val = CCI_I2C_REPORT | CCI_I2C_REPORT_IRQ_EN;
+ 	writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
+@@ -606,6 +660,124 @@ static int cci_i2c_write(struct cci *cci
+ 	return cci_run_queue(cci, master, queue);
+ }
+ 
++/*
++ * Write past what queue 0 holds, as one transfer. The commands are built
++ * first; the queue takes as many as fit and, each time a command marked 0xe
++ * runs, the threshold interrupt has us append more, the way Qualcomm's vendor
++ * driver (cam_cci_data_queue_burst_apply) keeps a burst write going.
++ */
++static int cci_i2c_long_write(struct cci *cci, u16 master, u16 addr,
++			      u8 *buf, u16 len)
++{
++	struct cci_master *m = &cci->master[master];
++	u16 ncmd = DIV_ROUND_UP(len, CCI_I2C_WRITE_MAX);
++	u32 nunits = ncmd + 2, unit = 0, nwords = 0, word = 0;
++	u16 queue_size = cci->data->queue_size[QUEUE_0];
++	u8 queue = QUEUE_0;
++	u32 *words, *size;
++	int seen = 0, i, j, ret;
++
++	words = kcalloc(3 * ncmd + 2, sizeof(*words), GFP_KERNEL);
++	size = kcalloc(nunits, sizeof(*size), GFP_KERNEL);
++	if (!words || !size) {
++		ret = -ENOMEM;
++		goto out;
++	}
++
++	/* One unit is what must reach the queue in one go: a whole command */
++	words[nwords++] = CCI_I2C_SET_PARAM | (addr & 0x7f) << 4;
++	size[unit++] = 1;
++	for (i = 0; i < ncmd; i++) {
++		u16 off = i * CCI_I2C_WRITE_MAX;
++		u16 cnt = min_t(u16, len - off, CCI_I2C_WRITE_MAX);
++		u8 load[CCI_I2C_WRITE_MAX + 1] = { 0 };
++		u8 nib = CCI_I2C_WRITE_CHAIN;
++
++		if (i + 1 == ncmd)
++			nib = cnt;
++		else if ((i + 1) % CCI_WRITE_IRQ_EVERY == 0)
++			nib = CCI_I2C_WRITE_CHAIN_IRQ;
++		load[0] = CCI_I2C_WRITE | nib << 4;
++		memcpy(&load[1], buf + off, cnt);
++		size[unit] = 0;
++		for (j = 0; j < cnt + 1; j += 4) {
++			words[nwords++] = load[j] | load[j + 1] << 8 |
++					  load[j + 2] << 16 | load[j + 3] << 24;
++			size[unit]++;
++		}
++		unit++;
++	}
++	words[nwords++] = CCI_I2C_REPORT | CCI_I2C_REPORT_IRQ_EN;
++	size[unit++] = 1;
++
++	ret = cci_validate_queue(cci, master, queue);
++	if (ret < 0)
++		goto out;
++
++	m->status = 0;
++	WRITE_ONCE(m->report_done, false);
++	atomic_set(&m->q0_thresholds, 0);
++	reinit_completion(&m->irq_complete);
++	cci_irq_mask_1(cci, CCI_IRQ_1_I2C_Mm_Q0_THRESHOLD(master), true);
++
++	for (unit = 0; ; ) {
++		u32 cur, room, added = 0;
++
++		cur = readl(cci->base + CCI_I2C_Mm_Qn_CUR_WORD_CNT(master, queue));
++		room = queue_size > cur + 1 ? queue_size - cur - 1 : 0;
++		while (unit < nunits && size[unit] <= room - added) {
++			for (j = 0; j < size[unit]; j++)
++				writel(words[word++], cci->base +
++				       CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
++			added += size[unit++];
++		}
++		if (added) {
++			/* A NACK since the last wake means the master is resetting */
++			ret = READ_ONCE(m->status);
++			if (ret < 0)
++				goto done;
++			writel(added, cci->base +
++			       CCI_I2C_Mm_Qn_EXEC_WORD_CNT(master, queue));
++			writel(BIT(master * 2 + queue), cci->base + CCI_QUEUE_START);
++		}
++
++		/* Wait for a marked command to run, or for the final REPORT */
++		do {
++			if (READ_ONCE(m->report_done))
++				goto done;
++			if (!wait_for_completion_timeout(&m->irq_complete,
++							 CCI_TIMEOUT)) {
++				dev_err(cci->dev,
++					"master %d queue %d write timeout, %u of %u words queued\n",
++					master, queue, word, nwords);
++				ret = -ETIMEDOUT;
++				goto done;
++			}
++			reinit_completion(&m->irq_complete);
++			ret = READ_ONCE(m->status);
++			if (ret < 0) {
++				/* The ISR halts and resets the master: let that finish */
++				wait_for_completion_timeout(&m->irq_complete,
++							    CCI_TIMEOUT);
++				goto done;
++			}
++		} while (seen == atomic_read(&m->q0_thresholds) ||
++			 unit == nunits);
++		seen = atomic_read(&m->q0_thresholds);
++	}
++
++done:
++	cci_irq_mask_1(cci, CCI_IRQ_1_I2C_Mm_Q0_THRESHOLD(master), false);
++	if (ret == -ETIMEDOUT) {
++		cci_reset(cci);
++		cci_init(cci);
++	}
++out:
++	kfree(size);
++	kfree(words);
++	return ret;
++}
++
+ static int cci_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[], int num)
+ {
+ 	struct cci_master *cci_master = i2c_get_adapdata(adap);
+@@ -957,7 +1129,8 @@ static const struct cci_data cci_v2_data
+ 	.num_masters = 2,
+ 	.queue_size = { 64, 16 },
+ 	.quirks = {
+-		.max_write_len = 11,
++		/* Past queue 0 a write is refilled while it runs */
++		.max_write_len = 4096,
+ 		/* Past the FIFO a read is drained while it runs */
+ 		.max_read_len = 4096,
+ 	},

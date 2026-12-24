@@ -1,4 +1,4 @@
-# GMSL virtual-channel remapping (MAX96712, MAX96724 pixel mode)
+# GMSL virtual-channel remapping (MAX96712, MAX96724 pixel mode, MAX9296 with `link-mask`)
 
 Lets a device tree state, per GMSL link, which deserializer CSI virtual channel
 each serializer virtual channel comes out on. Before this, the mapping was
@@ -6,9 +6,10 @@ hardcoded as `dser_vc = link * 4 + ser_vc`, and the link itself was derived from
 the camera's `vc-id` — so VC assignment and link topology could not be chosen
 independently.
 
-Applies to **max96712**, and to **max96724 in pixel mode** (`adi,pixel-mode`), which parses the
-same property with the same rules. max9296 and max96724 in tunnel mode keep using the value d4xx
-passes them unchanged.
+Applies to **max96712**, to **max96724 in pixel mode** (`adi,pixel-mode`) and to **max9296 with a
+`link-mask`** (two cameras, links 0 and 1), which parse the same property with the same rules. A
+max9296 without a `link-mask` has the unity map, so its VCs pass through as they always did.
+max96724 in tunnel mode keeps using the value d4xx passes it unchanged.
 
 ## Device tree
 
@@ -60,7 +61,7 @@ useful — the Tegra side still demultiplexes on the old VC.
 
 | where | consumer |
 |---|---|
-| `maxim,linkN-vc-remap` on the deserializer | max96712 / max96724 (pixel mode) register programming |
+| `maxim,linkN-vc-remap` on the deserializer | max96712 / max96724 (pixel mode) / max9296 register programming |
 | `ds5_N/ports/port@0/endpoint` `vc-id` | sensor's declared output VC |
 | `ds5_N/gmsl-link/vc-id` | d4xx `g_ctx.dst_vc` |
 | `tegra-capture-vi/ports/port@N/endpoint` `vc-id` | VI channel demux |
@@ -81,10 +82,14 @@ table.
 | `set_pipe` | `link`, `vc_id` |
 | `reset_oneshot_link` | `link` |
 | `get_ser_vc_id` | `link`, `dser_vc` → serializer VC |
+| `get_dser_vc_id` (max9296 only) | `link`, `ser_vc` → deserializer VC |
 
-`get_ser_vc_id` is the reverse lookup, and is `NULL` on deserializers that do not
-remap (where the two VCs are the same). d4xx uses it in `ds5_configure()` to
-resolve the serializer VC once per configure.
+`get_ser_vc_id` is the reverse lookup. Every deserializer provides it, and where
+nothing is remapped it returns the VC it was given (a max9296 without a
+`link-mask`, a max96724 in tunnel mode). d4xx uses it in `ds5_configure()` to
+resolve the serializer VC once per configure. `get_dser_vc_id` is the forward
+lookup, for a node that serves every stream of its camera (the RB3 model): it has
+one `vc-id` for all of them, so each stream's output VC comes from the table.
 
 In the max96712 registers the two VCs are separate fields: the `SRC_n_MAP`
 register carries the incoming serializer VC, `DST_n_MAP` the outgoing one, and
@@ -106,7 +111,8 @@ that never arrives.
 - A duplicate *source* VC within one table is not diagnosed; the last pair wins.
 - Every generation shares one `d4xx.c`, so the max96712 change ships via
   `nvidia-oot/6.0/0003` (JP6.1/6.2 and JP7 symlink it) and must be ported to the
-  JP5 carriers `kernel/nvidia/5.1.2/0007` and `5.0.2/0017`.
+  JP5 carriers `kernel/nvidia/5.1.2/0007` and `5.0.2/0017`. The max9296's is
+  `nvidia-oot/6.0/0020`, with its JP5 twin `kernel/nvidia/5.1.2/0017`.
 
 ## Example: swapping depth across two links
 

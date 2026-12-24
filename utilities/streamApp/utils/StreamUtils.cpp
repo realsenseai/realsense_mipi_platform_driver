@@ -33,6 +33,17 @@ namespace realsense {
 namespace utils {
 namespace V4L2Utils {
 
+v4l2_buf_type StreamUtils::captureBufType(int fd)
+{
+    struct v4l2_capability cap {};
+    if (ioctl(fd, VIDIOC_QUERYCAP, &cap) < 0)
+        return V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    uint32_t caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS) ? cap.device_caps : cap.capabilities;
+    if ((caps & V4L2_CAP_VIDEO_CAPTURE_MPLANE) && !(caps & V4L2_CAP_VIDEO_CAPTURE))
+        return V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    return V4L2_BUF_TYPE_VIDEO_CAPTURE;
+}
+
 int StreamUtils::getStreamSupportedFormats(unsigned nodeNum, std::unordered_map<FourCC, std::vector<Resolution>> &formatsMap) {
     RS_AUTOLOG();
 
@@ -43,7 +54,7 @@ int StreamUtils::getStreamSupportedFormats(unsigned nodeNum, std::unordered_map<
     struct v4l2_fmtdesc fmtdesc
     {
         .index = 0,
-        .type = V4L2_BUF_TYPE_VIDEO_CAPTURE
+        .type = captureBufType(fd.get())
     };
 
     int ret = 0;
