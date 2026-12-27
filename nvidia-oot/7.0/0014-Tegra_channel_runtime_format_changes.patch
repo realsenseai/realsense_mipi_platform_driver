@@ -24,6 +24,9 @@ first-match by mbus code, which is lossy for formats sharing a code).
 On sensor start failure, reverse-stop the invoked CSI/sensor chain and
 release clock/bandwidth before returning the original error. VI remains
 idle on failed start, so its ordinary stop guard cannot perform this cleanup.
+Stop the subdev that refused directly: v4l2_subdev_call() warns and skips a
+subdev that never started. Make tegracam sensors ignore a stop while not
+streaming: their failed start already dropped the module reference.
 
 On stop, clear is_streaming even when a subdevice reports an error, and
 warn with that error. The stop path has already stopped CSI and released
@@ -101,7 +104,15 @@ diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/pl
  /*
   * -----------------------------------------------------------------------------
   * Tegra channel frame setup and capture operations
-@@ -990,8 +1023,10 @@
+@@ -969,6 +1002,7 @@
+ int tegra_channel_set_stream(struct tegra_channel *chan, bool on)
+ {
+ 	int num_sd;
++	int failed_sd;
+ 	int ret = 0;
+ 	int err = 0;
+ 	int max_deskew_attempts = 5;
+@@ -990,8 +1024,10 @@
  
  				trace_tegra_channel_set_stream(sd->name, on);
  				err = v4l2_subdev_call(sd, video, s_stream, on);
@@ -113,7 +124,7 @@ diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/pl
  			}
  			if (!chan->bypass && !chan->pg_mode &&
  					chan->deskew_ctx->deskew_lanes) {
-@@ -1029,8 +1064,27 @@
+@@ -1029,8 +1065,33 @@
  		tegra_camera_update_clknbw(chan, false);
  	}
  
@@ -129,10 +140,16 @@ diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/pl
 +	/* Unwind the invoked chain, including a partially started sensor:
 +	 * the normal stop guard still sees VI as not streaming.
 +	 */
-+	for (; num_sd >= 0; num_sd--) {
++	for (failed_sd = num_sd; num_sd >= 0; num_sd--) {
 +		sd = chan->subdev[num_sd];
 +		trace_tegra_channel_set_stream(sd->name, false);
-+		err = v4l2_subdev_call(sd, video, s_stream, false);
++		/* v4l2_subdev_call() warns and skips a subdev whose start failed;
++		 * call its stop directly to release what a partial start left.
++		 */
++		if (num_sd == failed_sd)
++			err = sd->ops->video->s_stream(sd, false);
++		else
++			err = v4l2_subdev_call(sd, video, s_stream, false);
 +		if (err < 0 && err != -ENOIOCTLCMD)
 +			dev_warn(chan->vi->dev, "%s stream rollback failed: %d\n",
 +				 sd->name, err);
@@ -142,7 +159,7 @@ diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/pl
  	return ret;
  }
  EXPORT_SYMBOL(tegra_channel_set_stream);
-@@ -1132,7 +1186,7 @@
+@@ -1132,7 +1193,7 @@
  	if (len < 0)
  		return -ENAMETOOLONG;
  
@@ -151,7 +168,7 @@ diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/pl
  	if (len < 0)
  		return -ENAMETOOLONG;
  
-@@ -1155,6 +1209,8 @@
+@@ -1155,6 +1216,8 @@
  	struct v4l2_subdev_state cfg = {.pads = &pad_cfg};
  	int ret = 0;
  
@@ -160,7 +177,7 @@ diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/pl
  	/* Convert v4l2 pixel format (fourcc) into media bus format code */
  	fse.code = tegra_core_get_code_by_fourcc(chan, sizes->pixel_format, 0);
  	if (fse.code < 0)
-@@ -1185,6 +1241,8 @@
+@@ -1185,6 +1248,8 @@
  	struct v4l2_subdev_state cfg = {.pads = &pad_cfg};
  	int ret = 0;
  
@@ -169,7 +186,7 @@ diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/pl
  	/* Convert v4l2 pixel format (fourcc) into media bus format code */
  	fie.code = tegra_core_get_code_by_fourcc(
  		chan, intervals->pixel_format, 0);
-@@ -1214,6 +1272,8 @@
+@@ -1214,6 +1279,8 @@
  	unsigned int index = 0, i;
  	unsigned long *fmts_bitmap = chan->fmts_bitmap;
  
@@ -178,7 +195,7 @@ diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/pl
  	if (f->index >= bitmap_weight(fmts_bitmap, MAX_FORMAT_NUM))
  		return -EINVAL;
  
-@@ -1263,6 +1323,9 @@
+@@ -1263,6 +1330,9 @@
  {
  	struct tegra_channel *chan = video_drvdata(file);
  
@@ -188,7 +205,7 @@ diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/pl
  #if defined(NV_V4L2_SUBDEV_PAD_OPS_STRUCT_HAS_DV_TIMINGS) /* Linux v6.10 */
  	if (!v4l2_subdev_has_op(chan->subdev_on_csi, pad, g_dv_timings))
  		return -ENOTTY;
-@@ -1287,6 +1350,9 @@
+@@ -1287,6 +1357,9 @@
  	struct v4l2_dv_timings curr_timings;
  	int ret;
  
@@ -198,7 +215,7 @@ diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/pl
  #if defined(NV_V4L2_SUBDEV_PAD_OPS_STRUCT_HAS_DV_TIMINGS) /* Linux v6.10 */
  	if (!v4l2_subdev_has_op(chan->subdev_on_csi, pad, s_dv_timings))
  #else
-@@ -1328,6 +1394,9 @@
+@@ -1328,6 +1401,9 @@
  {
  	struct tegra_channel *chan = video_drvdata(file);
  
@@ -208,7 +225,7 @@ diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/pl
  #if defined(NV_V4L2_SUBDEV_PAD_OPS_STRUCT_HAS_DV_TIMINGS) /* Linux v6.10 */
  	if (!v4l2_subdev_has_op(chan->subdev_on_csi, pad, query_dv_timings))
  		return -ENOTTY;
-@@ -1350,6 +1419,9 @@
+@@ -1350,6 +1426,9 @@
  	struct tegra_channel *chan = video_drvdata(file);
  	struct v4l2_subdev *sd = chan->subdev_on_csi;
  
@@ -218,7 +235,7 @@ diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/pl
  	if (!v4l2_subdev_has_op(sd, pad, enum_dv_timings))
  		return -ENOTTY;
  
-@@ -1363,6 +1435,9 @@
+@@ -1363,6 +1442,9 @@
  	struct tegra_channel *chan = video_drvdata(file);
  	struct v4l2_subdev *sd = chan->subdev_on_csi;
  
@@ -228,7 +245,7 @@ diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/pl
  	if (!v4l2_subdev_has_op(sd, pad, dv_timings_cap))
  		return -ENOTTY;
  
-@@ -2026,11 +2101,14 @@
+@@ -2026,11 +2108,14 @@
  
  void tegra_channel_remove_subdevices(struct tegra_channel *chan)
  {
@@ -243,7 +260,7 @@ diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/pl
  }
  EXPORT_SYMBOL(tegra_channel_remove_subdevices);
  
-@@ -2187,6 +2265,8 @@
+@@ -2187,6 +2272,8 @@
  	struct tegra_channel *chan = video_drvdata(file);
  	struct v4l2_pix_format *pix = &format->fmt.pix;
  
@@ -252,7 +269,7 @@ diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/pl
  	*pix = chan->format;
  
  	return 0;
-@@ -2247,6 +2327,8 @@
+@@ -2247,6 +2334,8 @@
  {
  	struct tegra_channel *chan = video_drvdata(file);
  
@@ -261,7 +278,7 @@ diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/pl
  	return  __tegra_channel_try_format(chan, &format->fmt.pix);
  }
  
-@@ -2301,6 +2383,8 @@
+@@ -2301,6 +2390,8 @@
  	struct tegra_channel *chan = video_drvdata(file);
  	int ret = 0;
  
@@ -270,7 +287,7 @@ diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/pl
  	/* get the suppod format by try_fmt */
  	ret = __tegra_channel_try_format(chan, &format->fmt.pix);
  	if (ret)
-@@ -2329,6 +2413,9 @@
+@@ -2329,6 +2420,9 @@
  	struct v4l2_subdev *sd_on_csi = chan->subdev_on_csi;
  	int ret, len;
  
@@ -280,7 +297,7 @@ diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/pl
  	if (inp->index)
  		return -EINVAL;
  
-@@ -2378,6 +2465,9 @@
+@@ -2378,6 +2472,9 @@
  {
  	struct tegra_channel *chan = video_drvdata(file);
  
@@ -290,7 +307,7 @@ diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/pl
  	v4l2_device_call_all(chan->video->v4l2_dev,
  		chan->grp_id, core, log_status);
  	return 0;
-@@ -2543,16 +2633,20 @@
+@@ -2543,16 +2640,20 @@
  
  	chan->fh = (struct v4l2_fh *)fp->private_data;
  
@@ -315,7 +332,7 @@ diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/pl
  	}
  
  
-@@ -2583,7 +2677,7 @@
+@@ -2583,7 +2684,7 @@
  		return ret;
  	}
  
@@ -324,6 +341,30 @@ diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/pl
  		ret = tegra_channel_set_power(chan, false);
  		if (ret < 0)
  			dev_err(vi->dev, "Failed to power off subdevices\n");
+diff --git a/drivers/media/platform/tegra/camera/tegracam_v4l2.c b/drivers/media/platform/tegra/camera/tegracam_v4l2.c
+--- a/drivers/media/platform/tegra/camera/tegracam_v4l2.c
++++ b/drivers/media/platform/tegra/camera/tegracam_v4l2.c
+@@ -80,7 +80,12 @@ static int v4l2sd_stream(struct v4l2_sub
+ 		prepare_done_cmd(ctrl_blob);
+ 		tc_dev->is_streaming = true;
+ 	} else {
++		/* A failed start or stop already dropped the module reference. */
++		if (!tc_dev->is_streaming)
++			return 0;
++
+ 		err = sensor_ops->stop_streaming(tc_dev);
++		tc_dev->is_streaming = false;
+ 		if (err) {
+ 			dev_err(&client->dev, "Error turning off streaming\n");
+ 			goto error;
+@@ -88,7 +93,6 @@ static int v4l2sd_stream(struct v4l2_sub
+ 
+ 		/* add done command for blob */
+ 		prepare_done_cmd(ctrl_blob);
+-		tc_dev->is_streaming = false;
+ 
+ 		module_put(s_data->owner);
+ 	}
 diff --git a/include/media/mc_common.h b/include/media/mc_common.h
 --- a/include/media/mc_common.h
 +++ b/include/media/mc_common.h
