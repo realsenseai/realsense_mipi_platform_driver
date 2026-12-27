@@ -660,6 +660,11 @@ static const struct ser_interface max96717_interface = {
  * comparisons, so a build that leaves a driver out needs no #ifdef at the
  * dozen call sites - an absent part simply never matches.
  */
+static inline bool ds5_dser_is_max9296(const struct ds5 *state)
+{
+	return state->dser_ops == &max9296_interface;
+}
+
 static inline bool ds5_dser_is_max96712(const struct ds5 *state)
 {
 #ifdef D4XX_HAVE_MAX96712
@@ -2736,8 +2741,7 @@ static int ds5_sensor_set_fmt(struct v4l2_subdev *sd,
 /*
  * Resolve the serializer pipe id for the current SerDes topology:
  *   - MAX96717 serializer: ser_pipe_id = 2 (fixed)
- *   - MAX9295 serializer:  ser_pipe_id = ser_vc_id, one fixed pipe per camera
- *     stream; a MAX9296 points its stream ID at the deserializer pipe at bind
+ *   - MAX9295 serializer:  ser_pipe_id = the VC the camera sends the stream on
  */
 static int serdes_get_ser_pipe_id(struct ds5 *state, int ser_vc_id)
 {
@@ -2745,6 +2749,12 @@ static int serdes_get_ser_pipe_id(struct ds5 *state, int ser_vc_id)
 		return MAX96717_PIPE_ID;
 
 	return ser_vc_id;
+}
+
+/* The VC the camera sends a stream on: a MAX9296 pipe takes only the VC of its number */
+static int ds5_pipe_vc_id(struct ds5 *state, int pipe_id, int ser_vc_id)
+{
+	return ds5_dser_is_max9296(state) ? pipe_id : ser_vc_id;
 }
 
 /* Takes serdes_lock__ itself: the serializer write may wait out a sibling's link
@@ -2756,7 +2766,8 @@ static int ds5_setup_pipeline(struct ds5 *state, u8 data_type1, u8 data_type2,
 	int ret = 0;
 	/* ser_pipe_id depends on both the serializer and the deserializer
 	 * (see serdes_get_ser_pipe_id()). */
-	int ser_pipe_id = serdes_get_ser_pipe_id(state, ser_vc_id);
+	int pipe_vc_id = ds5_pipe_vc_id(state, pipe_id, ser_vc_id);
+	int ser_pipe_id = serdes_get_ser_pipe_id(state, pipe_vc_id);
 
 	mutex_lock(&serdes_lock__);
 	ret |= state->dser_ops->bind_ser_to_dser_pipe(state->dser_dev, pipe_id, ser_pipe_id,
@@ -2774,7 +2785,7 @@ static int ds5_setup_pipeline(struct ds5 *state, u8 data_type1, u8 data_type2,
 	/* The serializer is reached over the link, which a one-shot drops (RSDSO-21053). */
 	ds5_dfu_read_lock(&ds5_io_sem);
 	ret |= state->ser_ops->set_pipe(state->ser_dev, ser_pipe_id,
-				data_type1, data_type2, ser_vc_id);
+				data_type1, data_type2, pipe_vc_id);
 	ds5_dfu_read_unlock(&ds5_io_sem);
 	if (ret)
 		dev_warn(&state->client->dev,
@@ -2841,9 +2852,11 @@ static int ds5_release_pipe_for_reconfigure(struct ds5 *state,
 {
 	int ret;
 
-	if (sensor->pipe_id < 0)
-		return 0;
 	mutex_lock(&serdes_lock__);
+	if (sensor->pipe_id < 0) {
+		mutex_unlock(&serdes_lock__);
+		return 0;
+	}
 	ret = state->dser_ops->release_pipe(state->dser_dev, sensor->pipe_id);
 	mutex_unlock(&serdes_lock__);
 	if (ret < 0)
@@ -2931,8 +2944,8 @@ static int ds5_configure(struct ds5 *state, enum ds5_mux_pad role,
 
 	vc_id = ds5_output_vc_id(state, role);
 	/* vc_id is the deserializer-side VC, from DT and used by the VI graph.
-	 * The serializer and the camera's own registers speak the serializer VC,
-	 * which only the deserializer's remap table can resolve. */
+	 * The serializer and the camera speak the serializer VC, which only the
+	 * remap table resolves; on a max9296 it is the pipe's number instead. */
 	ser_vc_id = state->dser_ops->get_ser_vc_id ?
 		state->dser_ops->get_ser_vc_id(state->dser_dev, state->gmsl_link, vc_id) :
 		(int)vc_id;
@@ -2948,7 +2961,10 @@ static int ds5_configure(struct ds5 *state, enum ds5_mux_pad role,
 			state->gmsl_link, vc_id, ser_vc_id, (int)(role - DS5_MUX_PAD_DEPTH));
 		return -EINVAL;
 	}
-	md_vc = ser_vc_id;
+	/* This start takes a held pipe over, so a camera reset must not free it. */
+	mutex_lock(&serdes_lock__);
+	sensor->pipe_held = false;
+	mutex_unlock(&serdes_lock__);
     if (PIPE_NOT_CONFIGURED == sensor->pipe_id ||
 			sensor->pipe_data_type1 != data_type1 ||
 			sensor->pipe_data_type2 != data_type2 ||
@@ -3006,6 +3022,7 @@ static int ds5_configure(struct ds5 *state, enum ds5_mux_pad role,
 				"pipe %d already configured (dt1=0x%x dt2=0x%x vc=%u)\n",
 				sensor->pipe_id, data_type1, data_type2, vc_id);
 	}
+	md_vc = ds5_pipe_vc_id(state, sensor->pipe_id, ser_vc_id);
 #else /* Non-SERDES configuration */
 	vc_id = (role == DS5_MUX_PAD_DEPTH) ? 0 : (role == DS5_MUX_PAD_RGB) ? 1 :
 		(role == DS5_MUX_PAD_IR) ? 2 : 3;
@@ -3133,8 +3150,7 @@ static int ds5_sensor_s_stream(struct v4l2_subdev *sd, int on)
 }
 
 static int ds5_stream_set(struct ds5 *state, struct ds5_sensor *sensor, int on);
-static int ds5_release_dser_pipe(struct ds5 *state, struct ds5_sensor *sensor,
-				 bool reset_oneshot);
+static int ds5_drop_active_pipe(struct ds5 *state, struct ds5_sensor *sensor);
 
 static int ds5_stream_set_guarded(struct ds5 *state, struct ds5_sensor *sensor,
 				  int on)
@@ -3150,12 +3166,12 @@ static int ds5_stream_set_guarded(struct ds5 *state, struct ds5_sensor *sensor,
 	} else if (!on) {
 		/* mux_init/SerDes setup initialize sensor and ops before registration. */
 		/* VI tears down capture even when s_stream(0) returns an error.
-		 * Release its host pipe and defer serializer stop until FW is idle.
+		 * Drop its host pipe and defer serializer stop until FW is idle.
 		 * Retain the camera streaming flag so the link is not flushed.
 		 */
 #ifdef CONFIG_VIDEO_D4XX_SERDES
 		if (sensor->pipe_id >= 0) {
-			(void)ds5_release_dser_pipe(state, sensor, false);
+			(void)ds5_drop_active_pipe(state, sensor);
 		}
 #endif
 		sensor->streaming = false;
@@ -4262,6 +4278,35 @@ static void ds5_reset_streaming_flags(struct ds5_dev *ds5_dev)
 	mutex_unlock(&ds5_dev->lock);
 }
 
+/* Free the pipes ds5_drop_active_pipe() held: the whole camera's once it has
+ * rebooted and so stopped sending, or only this instance's (own) on its removal. */
+static void ds5_free_held_pipes(struct ds5 *state, bool own)
+{
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+	enum ds5_mux_pad role;
+
+	mutex_lock(&serdes_lock__);
+	mutex_lock(&state->ds5_dev->lock);
+	for (role = DS5_MUX_PAD_DEPTH; role < DS5_MUX_PAD_COUNT; role++) {
+		struct ds5 *inst = state->ds5_dev->role_inst[role];
+		struct ds5_sensor *sensor = inst ? ds5_role_sensor(inst, role) : NULL;
+
+		if (!sensor || !sensor->pipe_held || (own && inst != state))
+			continue;
+		sensor->ser_stop_pending = inst->ser_ops->stream_stop != NULL;
+		if (inst->dser_ops->release_pipe(inst->dser_dev, sensor->pipe_id) >= 0) {
+			sensor->pipe_id = PIPE_NOT_CONFIGURED;
+			sensor->pipe_held = false;
+		}
+	}
+	mutex_unlock(&state->ds5_dev->lock);
+	mutex_unlock(&serdes_lock__);
+#else
+	(void)state;
+	(void)own;
+#endif
+}
+
 static int ds5_set_ser_esync_tunneling(struct ds5 *state, bool enable)
 {
 #ifdef CONFIG_VIDEO_D4XX_SERDES
@@ -4645,10 +4690,13 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 			}
 			dev_warn(&state->client->dev,
 				"%s(): Device in DFU/recovery mode after reset\n", __func__);
+			ds5_free_held_pipes(state, false);
 			state->dfu_dev.dfu_state_flag = DS5_DFU_RECOVERY;
 			return 0;
 		}
 	}
+
+	ds5_free_held_pipes(state, false);
 
 #ifdef CONFIG_VIDEO_D4XX_SERDES
 	/* The camera answers, but the serializer setup never completed. */
@@ -8265,6 +8313,8 @@ static int ds5_sensor_init(struct i2c_client *c, struct ds5 *state,
 	char suffix = dpdata->suffix;
 #endif
 	sensor->pipe_id = PIPE_NOT_CONFIGURED;
+	/* 0 is a real value: the IMU's MD word on VC 0 */
+	ds5_config_cache_clear(sensor);
 	v4l2_i2c_subdev_init(sd, c, ops);
 	// See tegracam_v4l2.c tegracam_v4l2subdev_register()
 	// Set owner to NULL so we can unload the driver module
@@ -8768,6 +8818,7 @@ static int ds5_release_dser_pipe(struct ds5 *state, struct ds5_sensor *sensor,
 				 sensor->pipe_id, ret);
 		} else {
 			sensor->pipe_id = PIPE_NOT_CONFIGURED;
+			sensor->pipe_held = false;
 		}
 	}
 	if (reset_oneshot && ds5_role(state, sensor) == DS5_MUX_PAD_IR &&
@@ -8783,6 +8834,25 @@ static int ds5_release_dser_pipe(struct ds5 *state, struct ds5_sensor *sensor,
 	return ret;
 }
 
+/* Drop the pipe of a stream the camera may still be sending. A MAX9296 pipe's
+ * number is the VC the camera sends on, so no other stream may take that pipe
+ * until the camera is idle (next start) or rebooted (ds5_free_held_pipes()). */
+static int ds5_drop_active_pipe(struct ds5 *state, struct ds5_sensor *sensor)
+{
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+	if (ds5_dser_is_max9296(state)) {
+		mutex_lock(&serdes_lock__);
+		sensor->pipe_held = sensor->pipe_id >= 0;
+		mutex_unlock(&serdes_lock__);
+		dev_warn(&state->client->dev,
+			 "stop not confirmed, pipe %d stays reserved until the next start or camera reset\n",
+			 sensor->pipe_id);
+		return 0;
+	}
+#endif
+	return ds5_release_dser_pipe(state, sensor, false);
+}
+
 /* Release host SerDes resources and retry any pending serializer stop. */
 static int ds5_stop_serdes(struct ds5 *state, struct ds5_sensor *sensor, u16 vc_id,
 			   bool reset_oneshot)
@@ -8793,6 +8863,10 @@ static int ds5_stop_serdes(struct ds5 *state, struct ds5_sensor *sensor, u16 vc_
 
 	if (sensor->pipe_id < 0 && !sensor->ser_stop_pending && !reset_oneshot)
 		return 0;
+	/* The camera reports idle before its last frame is out, and the other
+	 * camera may remap a freed MAX9296 pipe at once: let the frame out first. */
+	if (ds5_dser_is_max9296(state))
+		msleep_range(100);
 	ret = ds5_release_dser_pipe(state, sensor, reset_oneshot);
 
 	if (sensor->ser_stop_pending) {
@@ -8817,7 +8891,8 @@ static int ds5_stop_serdes(struct ds5 *state, struct ds5_sensor *sensor, u16 vc_
 		if (!ret)
 			ret = err;
 	}
-	msleep_range(100);
+	if (!ds5_dser_is_max9296(state))
+		msleep_range(100);
 #endif
 	return ret;
 }
@@ -8881,9 +8956,10 @@ static int ds5_stream_set(struct ds5 *state, struct ds5_sensor *sensor, int on)
 	}
 	/* Only a DFU-blocked or timed-out stop leaves host capture off but
 	 * firmware active. Reset invalidation keeps its original recovery
-	 * behaviour below.
+	 * behaviour below, except for a pipe still held: that reset failed.
 	 */
-	fw_stop_pending = !reset_invalidated && !sensor->streaming && *streaming_flag;
+	fw_stop_pending = !sensor->streaming &&
+			  ((!reset_invalidated && *streaming_flag) || sensor->pipe_held);
 
 #ifdef CONFIG_VIDEO_D4XX_SERDES
 	vc_id = ds5_output_vc_id(state, role);
@@ -9131,7 +9207,7 @@ restore_streaming:
 	if (!on) {
 		/* Serializer re-arm waits while the FW stop is still pending. */
 		int cleanup_ret = *streaming_flag ?
-				  ds5_release_dser_pipe(state, sensor, false) :
+				  ds5_drop_active_pipe(state, sensor) :
 				  ds5_stop_serdes(state, sensor, vc_id, true);
 
 		if (!ret)
@@ -10496,6 +10572,7 @@ static int ds5_dfu_redetect(struct ds5 *state)
 		/* Back in the bootloader: stream state and in-flight HWMC commands are stale. */
 		atomic_inc(ds5_get_reset_gen(state));
 		ds5_reset_streaming_flags(dev);
+		ds5_free_held_pipes(state, false);
 		state->dfu_dev.dfu_state_flag = DS5_DFU_RECOVERY;
 	} else if (!ret && magic != DS5_DFU_MAGIC_LSW &&
 		   state->dfu_dev.dfu_state_flag == DS5_DFU_RECOVERY) {
@@ -11301,6 +11378,7 @@ static void ds5_remove(struct i2c_client *c)
 	if (state->ds5_dev) {
 		enum ds5_mux_pad role;
 
+		ds5_free_held_pipes(state, true);
 		mutex_lock(&state->ds5_dev->lock);
 		for (role = DS5_MUX_PAD_DEPTH; role < DS5_MUX_PAD_COUNT; role++)
 			if (state->ds5_dev->role_inst[role] == state)

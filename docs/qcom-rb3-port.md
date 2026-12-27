@@ -97,30 +97,35 @@ Two cameras on one MAX9296A come from the shared carrier, so Jetson and
 Qualcomm build the same deserializer source: `nvidia-oot/6.0/0020`
 (`max9296-multicamera-support`, linked into every JP6 and JP7 set, as `0021` on
 JP7, with a JP5 twin). First, it lets the MAX9296A assign serializer addresses.
-Every MAX9295 powers up at `0x40`; with the deserializer's `link-mask`
-property set, `setup_link()` enables one link at a time and moves link n's
+Every MAX9295 powers up at `0x40`; for the links named in the deserializer's
+`link-mask` (link A alone when absent), `setup_link()` enables one link at a time and moves link n's
 serializer to `0x40 + n`, as the MAX96712 driver does (a serializer already
-there from an earlier boot is left alone). It also gives each serializer's
+there from an earlier boot is left alone, and one an older driver left at
+`0x42` or `0x60` is moved). It also gives each serializer's
 control channel its link as source ID: with both links on, the MAX9296A
 expects an I2C reply from both serializers on every transaction and tells
 them apart by that ID. A link whose serializer does not answer within 1 s
-stays off, so the other camera still comes up. Without `link-mask` the
-driver behaves as before.
+stays off, so the other camera still comes up. This is the driver's only mode,
+on Jetson too.
 
 Then it lets the two cameras stream together through the
 MAX9296A's four pipes: any stream takes any free pipe, so four streams across
 both cameras, and a fifth start is refused (`-ENOSR`). A deserializer pipe
-selects only a GMSL stream ID, so each camera stream keeps its own serializer
-pipe (its VC filter never moves) and binding it to a pipe points that
-serializer pipe's stream ID at the pipe. The four pipes of one serializer
-hold IDs 0..3 between them, reset at setup and swapped at bind: two pipes on
-one ID stall the stream (HW-seen). The VCs follow the MAX96712's per-link
-`maxim,linkN-vc-remap` tables, with the same rules and the same
-`get_ser_vc_id` lookup: the overlay sends link B's camera VCs 0..3 out as
+selects only a GMSL stream ID, and serializer pipe n always sends ID n and takes
+VC n, so d4xx has the camera send a stream on the VC of the pipe it was given
+(the high byte of `DS5_*_STREAM_MD`). The stream IDs never change at run time:
+swapping them to move a stream left pipes 0 and 3 without output on the second
+switch to another stream (HW-seen, RSDEV-18238). The output VCs come from the
+MAX96712's per-link `maxim,linkN-vc-remap` tables, parsed with the same rules,
+but the first number of an entry is the camera's stream (depth 0, colour 1, IR 2,
+IMU 3), not the VC on the serializer: the overlay sends link B's streams out as
 4..7, with the CSI-2 VC extension on, so that camera takes `vc-id = <4>`.
 A pipe outputs nothing until a stream is first set on it, and keeps its mapping
 when released: switching it off as the camera stops cut that camera's last frame
 on the shared CSI-2 output and stopped the other camera's stream (HW-seen).
+A pipe is released 100 ms after the camera reports the stream idle. If the camera
+never confirms a stop, the pipe stays reserved until that stream's next start or
+a camera reset, since the camera may still be sending on the pipe's VC.
 
 ## Why 24.04 is the right target
 
@@ -321,8 +326,8 @@ Two **initial** overlays on top of the vision-mezzanine device tree Ubuntu ships
 named as the Jetson fg12-16ch ones are: `qcom/dts/qcs6490-rb3gen2-vision-mezz-d4xx.dtso`
 for one camera on GMSL input 1, and `…-d4xx-cams-0-1.dtso` for a camera on each
 input. `build_all_qcom.sh` compiles both to `images/qcom-noble/dtbo/`. Install
-one of them: the single-camera tree has no `link-mask`, so the MAX9296 runs as it
-always has, and a camera on input 2 stays unused.
+one of them: the single-camera tree sets `link-mask = <0x1>`, so a camera on
+input 2 stays unused.
 
 **The tree Ubuntu boots is Qualcomm's `addons` variant** (`model` ends "addons
 vision mezz platform"). It describes the cameras for Qualcomm's own driver
@@ -499,10 +504,10 @@ The port changes `d4xx_main.c` in three parts (see *d4xx on this platform*):
   passed to the per-stream code, replacing the per-instance depth/RGB/IR/IMU
   flags and control base;
 - in every build, the VC work: `ds5_output_vc_id()`, the MAX9296's VC remap
-  wired as `get_ser_vc_id`/`get_dser_vc_id`, and `serdes_get_ser_pipe_id()`,
-  which now takes the stream's serializer VC as its serializer pipe on every
-  deserializer. On a MAX9296 without `link-mask` (every Jetson overlay) that is
-  the deserializer pipe the old rule returned, since there the pipe is the VC;
+  wired as `get_ser_vc_id`/`get_dser_vc_id`, the camera's VC taken from its
+  MAX9296 pipe (`ds5_pipe_vc_id()`), and
+  `serdes_get_ser_pipe_id()`, which now takes the VC the camera sends the stream
+  on as its serializer pipe on every deserializer;
 - only under `CONFIG_VIDEO_D4XX_STREAMS`, which only `qcom/modules/Kbuild` sets:
   one instance per camera, with `enable_streams`/`disable_streams` and the
   seven-entry frame descriptor.

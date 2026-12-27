@@ -217,6 +217,8 @@ sudo ln -s /boot/initrd.img-5.15.136-tegra /boot/initrd
     | `tegra234-camera-d4xx-overlay-seeed-cams-0-1-2.dtbo` | Seeed reComputer board with three cameras connected to slots 0,1,2 — top-right, top-left, bottom-left (slot 3 / bottom-right empty) |
     | `tegra234-camera-d4xx-overlay-seeed-cams-0-1-2-3.dtbo` | Seeed reComputer board with four cameras connected |
 
+    > **max9296 boards:** update the driver and the overlay together. The driver sets up only the camera links the overlay's `link-mask` names, and the second camera's streams use virtual channels 4-7. With an overlay from an older release, the second camera is not detected.
+
 6. Modify bootloader configuration:
  - open /boot/extlinux/extlinux.conf for editing using your preferred editor
  - Copy existing primary kernel and rename the copy to "dev"
