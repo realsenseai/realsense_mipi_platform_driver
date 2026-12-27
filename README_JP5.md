@@ -158,6 +158,8 @@ sudo depmod
     FDT /boot/d457/tegra194-p2888-0001-p2822-0000.dtb
     ```
 
+    > **max9296 boards:** update the driver and the dtb together. The driver sets up only the camera links the device tree's `link-mask` names, and the second camera's streams use virtual channels 4-7. With a dtb from an older release, the second camera is not detected.
+
 ```
 $ cat /boot/extlinux/extlinux.conf
 TIMEOUT 30

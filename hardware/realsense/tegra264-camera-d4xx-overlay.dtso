@@ -266,20 +266,15 @@
 								compatible = "maxim,max9296";
 								csi-mode = "2x4";
 								max-src = <1>;
+								link-mask = <0x1>;
 								// reset-gpios = <&gpio CAM0_RST_L GPIO_ACTIVE_HIGH>;
 							};
 
-							ser_prim: max9295_prim@40 {
-								status = "okay";
-								reg = <0x40>;
-								compatible = "maxim,max9295";
-								is-prim-ser;
-							};
 
-							ser_a: max9295_a@42 {
+							ser_a: max9295_a@40 {
 								status = "okay";
 								compatible = "maxim,max9295";
-								reg = <0x42>;
+								reg = <0x40>;
 								maxim,gmsl-dser-device = <&dser>;
 							};
 

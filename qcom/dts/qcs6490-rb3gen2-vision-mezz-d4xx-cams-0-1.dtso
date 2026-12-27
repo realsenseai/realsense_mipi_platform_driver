@@ -80,7 +80,7 @@
 		max-src = <2>;
 		/* It moves link n's serializer from 0x40 to 0x40 + n */
 		link-mask = <0x3>;
-		/* As on a MAX96712: each link's camera VCs 0..3 leave as its own four */
+		/* <stream output-vc>: depth 0, colour 1, IR 2, IMU 3 of each link's camera */
 		maxim,link0-vc-remap = <0 0>, <1 1>, <2 2>, <3 3>;
 		maxim,link1-vc-remap = <0 4>, <1 5>, <2 6>, <3 7>;
 		reset-gpios = <&tlmm 93 0>;

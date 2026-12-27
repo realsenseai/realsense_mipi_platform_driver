@@ -78,6 +78,7 @@
 		reg = <0x48>;
 		csi-mode = "2x4";
 		max-src = <1>;
+		link-mask = <0x1>;
 		reset-gpios = <&tlmm 93 0>;
 	};
 

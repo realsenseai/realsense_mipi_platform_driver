@@ -3,44 +3,48 @@ From: ejgoldik <ehud.joseph.goldik@realsenseai.com>
 Date: Sun, 20 Dec 2026 14:36:35 +0200
 Subject: [PATCH] max9296: multicamera support
 
-Two cameras on one MAX9296A, one per GMSL link, enabled by the new DT
-property link-mask. Without it nothing changes.
+Two cameras on one MAX9296A, one per GMSL link, set up as on the
+MAX96712: the DT property link-mask names the links (link A alone when
+absent), and it is the only mode. It replaces the stock driver's, where a
+pipe was fixed to the VC of its number, two cameras' streams of one VC
+could not run together, and the serializers moved their own addresses.
 
 Addresses: every MAX9295 powers up at 0x40, so setup_link() enables one
-link at a time and moves link n's serializer to 0x40 + n (left alone if
-already there), as the MAX96712 driver does. Each serializer's
-control-channel TX_SRC_ID is set to its link: in splitter mode the
-MAX9296A expects an I2C reply from both serializers on every transaction
-(I2C_AUTO_CFG) and keeps them apart by source ID, as the upstream ADI
-driver does. A link whose serializer does not answer within 1 s stays
-off, so the other camera still comes up.
+link at a time and moves link n's serializer to 0x40 + n, from 0x40 or
+from the 0x42/0x60 the old mode left across a warm reboot. Each
+serializer's control-channel TX_SRC_ID is set to its link: in splitter
+mode the MAX9296A expects an I2C reply from both serializers on every
+transaction (I2C_AUTO_CFG) and keeps them apart by source ID, as the
+upstream ADI driver does. A link whose serializer does not answer within
+1 s stays off, so the other camera still comes up. A camera on a link
+that link-mask does not enable is refused.
 
-Pipes: the two cameras share the four pipes, any stream any free pipe, so
-at most four streams across both cameras and a fifth start finds none. A
-pipe selects only a stream ID, so binding a camera stream to a pipe
-points that stream's serializer pipe (fixed per camera stream, its VC
-filter untouched) at the pipe's stream ID. Two pipes of one serializer on
-one ID stall the stream (HW-seen), so the four keep IDs 0..3 between
-them: reset at setup, and a bind swaps IDs with the idle pipe holding the
-one it takes. A pipe outputs nothing until a stream is first set on it.
-Release leaves its mapping: switching it off cut the stopped camera's
-last frame on the shared CSI-2 output, and the other camera's stream
-stopped with it (HW-seen).
+Pipes: the cameras share the four pipes, any stream any free pipe, so at
+most four streams across both and a fifth start finds none. A pipe
+selects only a stream ID, and serializer pipe n always sends ID n and
+takes VC n (set at setup), so the camera sends a stream on the VC of its
+pipe's number and set_pipe() maps it to the stream's output VC. Moving
+the stream IDs instead left pipes 0 and 3 without output on the second
+switch to another stream (HW-seen). A pipe outputs nothing until a stream
+is first set on it. Release leaves its mapping: switching it off cut the
+stopped camera's last frame on the shared CSI-2 output, and the other
+camera's stream stopped with it (HW-seen).
 
-VCs follow the MAX96712's per-link "maxim,linkN-vc-remap" tables, parsed
-with the same rules (unity map without a table, unique output VCs), with
-max9296_get_ser_vc_id() as the MAX96712's get_ser_vc_id: link 1's camera
-VCs 0..3 can leave as 4..7, the CSI-2 VC extension on when an output VC
-is past 3. max9296_get_dser_vc_id() is the forward lookup (serializer VC
-to output VC), for a camera driver that numbers its streams by the
-serializer VC.
+Output VCs come from per-link "maxim,linkN-vc-remap" tables, parsed with
+the MAX96712's rules (unity map without a table, unique output VCs). The
+first number of an entry is the camera's stream here, the second its
+output VC. Link 1's streams 0..3 can leave as 4..7, the CSI-2 VC
+extension on when a mapped VC is past 3, so also without a table, whose
+unity map reaches 7. max9296_get_ser_vc_id() is the
+reverse lookup, as on the MAX96712, and max9296_get_dser_vc_id() the
+forward one, for a camera driver that numbers its streams.
 ---
- drivers/media/i2c/max9296.c | 368 ++++++++++++++++++++++++++++++++++--
+ drivers/media/i2c/max9296.c | 393 ++++++++++++++++++++++++++++++++++---------
  include/media/max9296.h     |   5 +
- 2 files changed, 359 insertions(+), 14 deletions(-)
+ 2 files changed, 321 insertions(+), 77 deletions(-)
 
 diff --git a/drivers/media/i2c/max9296.c b/drivers/media/i2c/max9296.c
-index b311bf8..970931f 100644
+index b311bf8..83af780 100644
 --- a/drivers/media/i2c/max9296.c
 +++ b/drivers/media/i2c/max9296.c
 @@ -46,6 +46,7 @@
@@ -70,7 +74,7 @@ index b311bf8..970931f 100644
 +#define MAX9296_MAX_VCS 32
 +#define MAX9296_EXT_VC_DST_SHIFT 2
 +#define MAX9296_EXT_VC_SRC_SHIFT 5
-+/* Serializer VCs a link may present, i.e. the streams one camera can carry. */
++/* Streams a link's VC map may hold, i.e. the ones one camera can carry. */
 +#define MAX9296_MAX_SER_VCS 8
 +#define MAX9296_VC_UNMAPPED 0xFF
 +#define MAX9296_VC_REMAP_CELLS 2
@@ -78,18 +82,28 @@ index b311bf8..970931f 100644
  #define MAX9296_MAX_PIPES 4
  
  #define MAX9296_PIPE_X 0
-@@ -124,8 +145,24 @@ struct max9296 {
+@@ -109,9 +130,6 @@ struct max9296 {
+ 	struct regmap *regmap;
+ 	u32 num_src;
+ 	u32 max_src;
+-	u32 num_src_found;
+-	u32 src_link;
+-	bool splitter_enabled;
+ 	struct max9296_source_ctx sources[MAX9296_MAX_SOURCES];
+ 	struct mutex lock;
+ 	u32 sdev_ref;
+@@ -124,8 +142,24 @@ struct max9296 {
  	int reset_gpio;
  	int pw_ref;
  	struct regulator *vdd_cam_1v2;
 +	u32 link_mask;
 +	u32 link_active;
 +	/*
-+	 * Per-link serializer VC -> deserializer VC, from "maxim,linkN-vc-remap"
-+	 * as on the MAX96712: no table is the unity map.
++	 * Per-link camera stream -> output VC, from "maxim,linkN-vc-remap": no
++	 * table is the unity map. A stream's serializer VC is its pipe's number.
 +	 */
 +	u8 vc_remap[MAX9296_MAX_SOURCES][MAX9296_MAX_SER_VCS];
-+	/* Some output VC is past 3: the CSI-2 VC extension is on */
++	/* CSI-2 VC extension: on when a mapped VC is past 3, as in the unity map */
 +	bool vc_ext;
  };
  
@@ -103,21 +117,34 @@ index b311bf8..970931f 100644
  static int max9296_write_reg(struct device *dev,
  	u16 addr, u8 val)
  {
-@@ -206,6 +243,7 @@ static void max9296_reset_ctx(struct max9296 *priv)
- 	priv->num_src_found = 0;
- 	priv->src_link = 0;
- 	priv->splitter_enabled = false;
+@@ -203,9 +237,7 @@ static void max9296_reset_ctx(struct max9296 *priv)
+ 
+ 	priv->link_setup = false;
+ 	priv->lane_setup = false;
+-	priv->num_src_found = 0;
+-	priv->src_link = 0;
+-	priv->splitter_enabled = false;
 +	priv->link_active = 0;
  	max9296_pipes_reset(priv);
  	for (i = 0; i < priv->num_src; i++)
  		priv->sources[i].st_enabled = false;
-@@ -299,6 +337,109 @@ static int max9296_write_link(struct device *dev, u32 link)
- 	return 0;
+@@ -280,22 +312,108 @@ void max9296_power_off(struct device *dev)
  }
+ EXPORT_SYMBOL(max9296_power_off);
  
+-static int max9296_write_link(struct device *dev, u32 link)
 +static int max9296_ser_xfer(struct max9296 *priv, u8 addr, u16 reg,
 +			    u8 *val, bool read)
-+{
+ {
+-	if (link == GMSL_SERDES_CSI_LINK_A) {
+-		max9296_write_reg(dev, MAX9296_CTRL0_ADDR, 0x01);
+-		max9296_write_reg(dev, MAX9296_CTRL0_ADDR, 0x21);
+-	} else if (link == GMSL_SERDES_CSI_LINK_B) {
+-		max9296_write_reg(dev, MAX9296_CTRL0_ADDR, 0x02);
+-		max9296_write_reg(dev, MAX9296_CTRL0_ADDR, 0x22);
+-	} else {
+-		dev_err(dev, "%s: invalid gmsl link\n", __func__);
+-		return -EINVAL;
 +	u8 buf[3] = { reg >> 8, reg & 0xff, *val };
 +	struct i2c_msg msg[2] = {
 +		{ .addr = addr, .len = read ? 2 : 3, .buf = buf },
@@ -129,24 +156,25 @@ index b311bf8..970931f 100644
 +	return ret == n ? 0 : ret < 0 ? ret : -EIO;
 +}
 +
-+/* The serializer on the one selected link, at its assigned or power-up address. */
++/*
++ * The serializer on the one selected link: at its assigned address, the power-up
++ * one, or one an older driver gave it, which it keeps across a warm reboot.
++ */
 +static int max9296_ser_find(struct max9296 *priv, u8 dst, u8 *found)
 +{
++	const u8 addrs[] = { dst, MAX9296_SER_DEFAULT_ADDR, 0x42, 0x60 };
 +	unsigned long timeout = jiffies + msecs_to_jiffies(MAX9296_SER_WAIT_MS);
++	unsigned int i;
 +	u8 val = 0;
 +
 +	do {
-+		if (!max9296_ser_xfer(priv, dst, MAX9296_SER_DEV_ADDR, &val, true) &&
-+		    val == dst << 1) {
-+			*found = dst;
-+			return 0;
-+		}
-+		if (dst != MAX9296_SER_DEFAULT_ADDR &&
-+		    !max9296_ser_xfer(priv, MAX9296_SER_DEFAULT_ADDR,
-+				      MAX9296_SER_DEV_ADDR, &val, true) &&
-+		    val == MAX9296_SER_DEFAULT_ADDR << 1) {
-+			*found = MAX9296_SER_DEFAULT_ADDR;
-+			return 0;
++		for (i = 0; i < ARRAY_SIZE(addrs); i++) {
++			if (!max9296_ser_xfer(priv, addrs[i], MAX9296_SER_DEV_ADDR,
++					      &val, true) &&
++			    val == addrs[i] << 1) {
++				*found = addrs[i];
++				return 0;
++			}
 +		}
 +		msleep(20);
 +	} while (time_before(jiffies, timeout));
@@ -175,6 +203,8 @@ index b311bf8..970931f 100644
 +		dst = MAX9296_SER_DEFAULT_ADDR + link;
 +		max9296_write_reg(dev, MAX9296_CTRL0_ADDR,
 +				  MAX9296_CTRL0_RESET_ONESHOT | BIT(link));
++		/* Until the switch settles the other link's serializer may still answer */
++		msleep(100);
 +		err = max9296_ser_find(priv, dst, &at);
 +		if (!err && at != dst) {
 +			val = dst << 1;
@@ -189,7 +219,7 @@ index b311bf8..970931f 100644
 +				err = max9296_ser_xfer(priv, dst, tx_src_id_regs[i],
 +						       &val, false);
 +		}
-+		/* Stream IDs 0..3 on pipes 0..3: binding a stream swaps them */
++		/* Stream ID n on pipe n: deserializer pipe n takes ID n */
 +		for (i = 0; !err && i < MAX9296_MAX_PIPES; i++) {
 +			err = max9296_ser_xfer(priv, dst, MAX9296_SER_TX3_ADDR(i), &val, true);
 +			val = (val & ~MAX9296_SER_TX_STR_SEL_MASK) | i;
@@ -205,77 +235,145 @@ index b311bf8..970931f 100644
 +		}
 +		dev_info(dev, "link %c: serializer at 0x%02x\n", 'A' + link, dst);
 +		active |= BIT(link);
-+	}
-+
+ 	}
+ 
+-	/* delay to settle link */
+-	msleep(100);
 +	if (!active)
 +		return -ENODEV;
-+
+ 
 +	max9296_write_reg(dev, MAX9296_CTRL0_ADDR,
 +			  MAX9296_CTRL0_RESET_ONESHOT | active);
 +	msleep(100);
 +	priv->link_active = active;
-+	priv->splitter_enabled = hweight32(active) > 1;
-+	return 0;
-+}
-+
- int max9296_setup_link(struct device *dev, struct device *s_dev)
+ 	return 0;
+ }
+ 
+@@ -303,24 +421,15 @@ int max9296_setup_link(struct device *dev, struct device *s_dev)
  {
  	struct max9296 *priv = dev_get_drvdata(dev);
-@@ -311,7 +452,11 @@ int max9296_setup_link(struct device *dev, struct device *s_dev)
+ 	int err = 0;
+-	unsigned int i = 0;
+ 
+-	err = max9296_get_sdev_idx(dev, s_dev, &i);
++	err = max9296_get_sdev_idx(dev, s_dev, NULL);
+ 	if (err)
+ 		return err;
  
  	mutex_lock(&priv->lock);
- 
+-
 -	if (!priv->splitter_enabled) {
-+	if (priv->link_mask) {
-+		err = max9296_assign_ser_addrs(dev);
-+		if (!err)
-+			priv->link_setup = true;
-+	} else if (!priv->splitter_enabled) {
- 		err = max9296_write_link(dev,
- 				priv->sources[i].g_ctx->serdes_csi_link);
- 		if (err)
-@@ -351,7 +496,7 @@ int max9296_setup_control(struct device *dev, struct device *s_dev)
+-		err = max9296_write_link(dev,
+-				priv->sources[i].g_ctx->serdes_csi_link);
+-		if (err)
+-			goto ret;
+-
++	err = max9296_assign_ser_addrs(dev);
++	if (!err)
+ 		priv->link_setup = true;
+-	}
+-
+-ret:
+ 	mutex_unlock(&priv->lock);
+ 
+ 	return err;
+@@ -331,9 +440,8 @@ int max9296_setup_control(struct device *dev, struct device *s_dev)
+ {
+ 	struct max9296 *priv = dev_get_drvdata(dev);
+ 	int err = 0;
+-	unsigned int i = 0;
+ 
+-	err = max9296_get_sdev_idx(dev, s_dev, &i);
++	err = max9296_get_sdev_idx(dev, s_dev, NULL);
+ 	if (err)
+ 		return err;
+ 
+@@ -345,24 +453,6 @@ int max9296_setup_control(struct device *dev, struct device *s_dev)
+ 		goto error;
  	}
  
- 	/* Enable splitter mode */
+-	if (priv->sources[i].g_ctx->serdev_found) {
+-		priv->num_src_found++;
+-		priv->src_link = priv->sources[i].g_ctx->serdes_csi_link;
+-	}
+-
+-	/* Enable splitter mode */
 -	if ((priv->max_src > 1U) &&
-+	if (!priv->link_mask && (priv->max_src > 1U) &&
- 		(priv->num_src_found > 0U) &&
- 		(priv->splitter_enabled == false)) {
- 		max9296_write_reg(dev, MAX9296_CTRL0_ADDR, 0x03);
-@@ -372,7 +517,7 @@ int max9296_setup_control(struct device *dev, struct device *s_dev)
+-		(priv->num_src_found > 0U) &&
+-		(priv->splitter_enabled == false)) {
+-		max9296_write_reg(dev, MAX9296_CTRL0_ADDR, 0x03);
+-		max9296_write_reg(dev, MAX9296_CTRL0_ADDR, 0x23);
+-
+-		priv->splitter_enabled = true;
+-
+-		/* delay to settle link */
+-		msleep(100);
+-	}
+-
+ 	max9296_write_reg(dev,
+ 			MAX9296_PWDN_PHYS_ADDR, MAX9296_ALLPHYS_NOSTDBY);
+ 	max9296_write_reg(dev, MAX9296_2C5_ADDR, MAX9296_2C5_ESYNC);
+@@ -371,18 +461,6 @@ int max9296_setup_control(struct device *dev, struct device *s_dev)
+ 
  	priv->sdev_ref++;
  
- 	/* Reset splitter mode if all devices are not found */
+-	/* Reset splitter mode if all devices are not found */
 -	if ((priv->sdev_ref == priv->max_src) &&
-+	if (!priv->link_mask && (priv->sdev_ref == priv->max_src) &&
- 		(priv->splitter_enabled == true) &&
- 		(priv->num_src_found > 0U) &&
- 		(priv->num_src_found < priv->max_src)) {
-@@ -811,8 +956,9 @@ int max9296_get_available_pipe_id(struct device *dev, int vc_id)
+-		(priv->splitter_enabled == true) &&
+-		(priv->num_src_found > 0U) &&
+-		(priv->num_src_found < priv->max_src)) {
+-		err = max9296_write_link(dev, priv->src_link);
+-		if (err)
+-			goto error;
+-
+-		priv->splitter_enabled = false;
+-	}
+-
+ error:
+ 	mutex_unlock(&priv->lock);
+ 	return err;
+@@ -437,6 +515,14 @@ int max9296_sdev_register(struct device *dev, struct gmsl_link_ctx *g_ctx)
+ 		goto error;
+ 	}
+ 
++	if (!(priv->link_mask & g_ctx->serdes_csi_link)) {
++		dev_err(dev, "%s: camera on GMSL link %c, not enabled by link-mask 0x%x\n",
++			__func__, g_ctx->serdes_csi_link == GMSL_SERDES_CSI_LINK_A ? 'A' : 'B',
++			priv->link_mask);
++		err = -EINVAL;
++		goto error;
++	}
++
+ 	/* Check csi mode compatibility */
+ 	if (!((priv->csi_mode == MAX9296_CSI_MODE_2X4) ?
+ 			((g_ctx->csi_mode == GMSL_CSI_1X4_MODE) ||
+@@ -811,8 +897,9 @@ int max9296_get_available_pipe_id(struct device *dev, int vc_id)
  	struct max9296 *priv = dev_get_drvdata(dev);
  
  	mutex_lock(&priv->lock);
-+	/* With link-mask the cameras share the pipes, any stream any free one */
++	/* The cameras share the pipes, any stream any free one */
  	for (i = 0; i < MAX9296_MAX_PIPES; i++) {
 -		if (i == vc_id && !priv->pipe[i].st_count) {
-+		if ((priv->link_mask || i == vc_id) && !priv->pipe[i].st_count) {
++		if (!priv->pipe[i].st_count) {
  			priv->pipe[i].st_count++;
  			pipe_id = i;
  			break;
-@@ -844,7 +990,10 @@ void max9296_reset_oneshot(struct device *dev)
+@@ -844,12 +931,8 @@ void max9296_reset_oneshot(struct device *dev)
  	struct max9296 *priv = dev_get_drvdata(dev);
  
  	mutex_lock(&priv->lock);
 -	if (priv->splitter_enabled) {
-+	if (priv->link_active) {
-+		max9296_write_reg(dev, MAX9296_CTRL0_ADDR,
-+				  MAX9296_CTRL0_RESET_ONESHOT | priv->link_active);
-+	} else if (priv->splitter_enabled) {
- 		max9296_write_reg(dev, MAX9296_CTRL0_ADDR, 0x03);
- 		max9296_write_reg(dev, MAX9296_CTRL0_ADDR, 0x23);
- 	} else {
-@@ -857,8 +1006,9 @@ void max9296_reset_oneshot(struct device *dev)
+-		max9296_write_reg(dev, MAX9296_CTRL0_ADDR, 0x03);
+-		max9296_write_reg(dev, MAX9296_CTRL0_ADDR, 0x23);
+-	} else {
+-		max9296_write_reg(dev, MAX9296_CTRL0_ADDR, 0x31);
+-	}
++	max9296_write_reg(dev, MAX9296_CTRL0_ADDR,
++			  MAX9296_CTRL0_RESET_ONESHOT | priv->link_active);
+ 	/* delay to settle link */
+ 	msleep(100);
+ 	mutex_unlock(&priv->lock);
+@@ -857,8 +940,9 @@ void max9296_reset_oneshot(struct device *dev)
  EXPORT_SYMBOL(max9296_reset_oneshot);
  
  static int __max9296_set_pipe(struct device *dev, int pipe_id, u8 data_type1,
@@ -286,7 +384,7 @@ index b311bf8..970931f 100644
  	int err = 0;
  	int i = 0;
  	u8 en_mapping_num = 0x0F;
-@@ -911,13 +1061,15 @@ static int __max9296_set_pipe(struct device *dev, int pipe_id, u8 data_type1,
+@@ -911,13 +995,15 @@ static int __max9296_set_pipe(struct device *dev, int pipe_id, u8 data_type1,
  	}
  	map_pipe_control[0].val = en_mapping_num;
  	map_pipe_control[1].val = (vc_id << 6) | data_type1;
@@ -306,7 +404,7 @@ index b311bf8..970931f 100644
  	map_pipe_control[9].val = all_mapping_phy;
  	map_pipe_control[10].val = 0x23;
  
-@@ -927,6 +1079,11 @@ static int __max9296_set_pipe(struct device *dev, int pipe_id, u8 data_type1,
+@@ -927,6 +1013,11 @@ static int __max9296_set_pipe(struct device *dev, int pipe_id, u8 data_type1,
  	err |= max9296_set_registers(dev, map_pipe_opt,
  				     ARRAY_SIZE(map_pipe_opt));
  
@@ -318,69 +416,25 @@ index b311bf8..970931f 100644
  	return err;
  }
  
-@@ -940,7 +1097,11 @@ int max9296_init_settings(struct device *dev)
+@@ -940,7 +1031,11 @@ int max9296_init_settings(struct device *dev)
  
  	for (i = 0; i < MAX9296_MAX_PIPES; i++)
  		err |= __max9296_set_pipe(dev, i, GMSL_CSI_DT_YUV422_8,
 -					  GMSL_CSI_DT_EMBED, i);
 +					  GMSL_CSI_DT_EMBED, i, i);
 +
-+	/* With link-mask a pipe outputs only once a stream is set on it */
-+	for (i = 0; priv->link_mask && i < MAX9296_MAX_PIPES; i++)
++	/* A pipe outputs only once a stream is set on it */
++	for (i = 0; i < MAX9296_MAX_PIPES; i++)
 +		err |= max9296_write_reg(dev, MAX9296_TX11_PIPE_X_EN_ADDR + 0x40 * i, 0);
  
  	mutex_unlock(&priv->lock);
  
-@@ -950,18 +1111,95 @@ EXPORT_SYMBOL(max9296_init_settings);
- 
- int max9296_bind_ser_to_dser_pipe(struct device *dev, int dser_pipe_id, int ser_pipe_id, u32 link)
- {
-+	struct max9296 *priv = dev_get_drvdata(dev);
-+	u8 tx3[MAX9296_MAX_PIPES] = { 0 };
-+	u8 addr, val;
-+	int i, err = 0;
-+
- 	/* pipe id's are 1:1 in this deserializer */
--	return 0;
-+	if (!priv->link_mask)
-+		return 0;
-+
-+	if (dser_pipe_id < 0 || dser_pipe_id >= MAX9296_MAX_PIPES ||
-+	    ser_pipe_id < 0 || ser_pipe_id >= MAX9296_MAX_PIPES ||
-+	    link >= MAX9296_MAX_SOURCES)
-+		return -EINVAL;
-+
-+	/*
-+	 * A pipe selects only a stream ID, and two pipes of one serializer on one
-+	 * ID stall it: the stream's pipe swaps IDs with the (idle) one holding it.
-+	 */
-+	addr = MAX9296_SER_DEFAULT_ADDR + link;
-+	mutex_lock(&priv->lock);
-+	for (i = 0; !err && i < MAX9296_MAX_PIPES; i++)
-+		err = max9296_ser_xfer(priv, addr, MAX9296_SER_TX3_ADDR(i), &tx3[i], true);
-+	for (i = 0; i < MAX9296_MAX_PIPES; i++)
-+		if (i != ser_pipe_id &&
-+		    (tx3[i] & MAX9296_SER_TX_STR_SEL_MASK) == dser_pipe_id)
-+			break;
-+	/* The idle holder first: a failure between the writes leaves idle pipes only */
-+	if (!err && i < MAX9296_MAX_PIPES) {
-+		val = (tx3[i] & ~MAX9296_SER_TX_STR_SEL_MASK) |
-+		      (tx3[ser_pipe_id] & MAX9296_SER_TX_STR_SEL_MASK);
-+		err = max9296_ser_xfer(priv, addr, MAX9296_SER_TX3_ADDR(i), &val, false);
-+	}
-+	if (!err) {
-+		val = (tx3[ser_pipe_id] & ~MAX9296_SER_TX_STR_SEL_MASK) | dser_pipe_id;
-+		err = max9296_ser_xfer(priv, addr, MAX9296_SER_TX3_ADDR(ser_pipe_id),
-+				       &val, false);
-+	}
-+	mutex_unlock(&priv->lock);
-+
-+	return err;
+@@ -955,13 +1050,53 @@ int max9296_bind_ser_to_dser_pipe(struct device *dev, int dser_pipe_id, int ser_
  }
  EXPORT_SYMBOL(max9296_bind_ser_to_dser_pipe);
  
 +/*
-+ * Reverse the link's VC map: which serializer VC arrives as dser_vc.
++ * Reverse the link's VC map: which camera stream leaves as dser_vc.
 + * vc_remap is written once at probe, so this needs no lock.
 + */
 +int max9296_get_ser_vc_id(struct device *dev, u32 link, u32 dser_vc)
@@ -398,26 +452,27 @@ index b311bf8..970931f 100644
 +		    priv->vc_remap[link][i] == dser_vc)
 +			return i;
 +
-+	dev_err(dev, "link %u has no serializer VC mapped to dser VC %u\n", link, dser_vc);
++	dev_err(dev, "link %u has no stream mapped to dser VC %u\n", link, dser_vc);
 +	return -EINVAL;
 +}
 +EXPORT_SYMBOL(max9296_get_ser_vc_id);
 +
-+/* The deserializer-side VC a link's serializer VC leaves on: its VC remap table entry */
-+int max9296_get_dser_vc_id(struct device *dev, u32 link, u32 ser_vc)
++/* The deserializer-side VC a camera stream leaves on: its VC remap table entry */
++int max9296_get_dser_vc_id(struct device *dev, u32 link, u32 stream)
 +{
 +	struct max9296 *priv = dev_get_drvdata(dev);
 +
 +	if (!priv)
 +		return -ENODEV;
-+	if (link >= MAX9296_MAX_SOURCES || ser_vc >= MAX9296_MAX_SER_VCS ||
-+	    priv->vc_remap[link][ser_vc] == MAX9296_VC_UNMAPPED)
++	if (link >= MAX9296_MAX_SOURCES || stream >= MAX9296_MAX_SER_VCS ||
++	    priv->vc_remap[link][stream] == MAX9296_VC_UNMAPPED)
 +		return -EINVAL;
 +
-+	return priv->vc_remap[link][ser_vc];
++	return priv->vc_remap[link][stream];
 +}
 +EXPORT_SYMBOL(max9296_get_dser_vc_id);
 +
++/* Pipe n carries what serializer pipe n takes, VC n; @vc_id is the camera's stream */
  int max9296_set_pipe(struct device *dev, int pipe_id,
  		     u8 data_type1, u8 data_type2, u32 link, u32 vc_id)
  {
@@ -429,7 +484,7 @@ index b311bf8..970931f 100644
  		dev_info(dev, "%s, input pipe_id: %d exceed max9296 max pipes\n",
  			 __func__, pipe_id);
  		return -EINVAL;
-@@ -970,9 +1208,14 @@ int max9296_set_pipe(struct device *dev, int pipe_id,
+@@ -970,9 +1105,14 @@ int max9296_set_pipe(struct device *dev, int pipe_id,
  	dev_dbg(dev, "%s pipe_id %d, data_type1 %u, data_type2 %u, vc_id %u\n",
  		__func__, pipe_id, data_type1, data_type2, vc_id);
  
@@ -440,18 +495,18 @@ index b311bf8..970931f 100644
  	mutex_lock(&priv->lock);
  
 -	err = __max9296_set_pipe(dev, pipe_id, data_type1, data_type2, vc_id);
-+	err = __max9296_set_pipe(dev, pipe_id, data_type1, data_type2, vc_id,
++	err = __max9296_set_pipe(dev, pipe_id, data_type1, data_type2, pipe_id,
 +				 priv->vc_remap[link][vc_id]);
  
  	mutex_unlock(&priv->lock);
  
-@@ -986,6 +1229,92 @@ static const struct of_device_id max9296_of_match[] = {
+@@ -986,6 +1126,92 @@ static const struct of_device_id max9296_of_match[] = {
  };
  MODULE_DEVICE_TABLE(of, max9296_of_match);
  
 +/*
 + * Parse the optional per-link "maxim,linkN-vc-remap" tables, each a list of
-+ * <serializer-vc deserializer-vc> pairs, as the MAX96712 driver does. A link
++ * <stream deserializer-vc> pairs, parsed as the MAX96712 driver does. A link
 + * with no table keeps the unity map; a link with one maps exactly the VCs it
 + * lists, so two links on one output must both declare a table.
 + */
@@ -487,7 +542,7 @@ index b311bf8..970931f 100644
 +		}
 +		if (map_elems % MAX9296_VC_REMAP_CELLS ||
 +		    map_elems > MAX9296_MAX_SER_VCS * MAX9296_VC_REMAP_CELLS) {
-+			dev_err(dev, "%s: %d cells, expected up to %d <ser dser> pairs\n",
++			dev_err(dev, "%s: %d cells, expected up to %d <stream dser> pairs\n",
 +				link_map_prop, map_elems, MAX9296_MAX_SER_VCS);
 +			return -EINVAL;
 +		}
@@ -538,13 +593,15 @@ index b311bf8..970931f 100644
  static int max9296_parse_dt(struct max9296 *priv,
  				struct i2c_client *client)
  {
-@@ -1030,6 +1359,17 @@ static int max9296_parse_dt(struct max9296 *priv,
+@@ -1030,6 +1256,19 @@ static int max9296_parse_dt(struct max9296 *priv,
  	}
  	priv->max_src = value;
  
-+	/* Set: this driver assigns the serializer addresses, one link at a time */
-+	of_property_read_u32(node, "link-mask", &priv->link_mask);
-+	if (priv->link_mask & ~GENMASK(MAX9296_MAX_SOURCES - 1, 0)) {
++	if (of_property_read_u32(node, "link-mask", &priv->link_mask)) {
++		dev_warn(&client->dev, "No link-mask specified, using default 0x1\n");
++		priv->link_mask = 0x1;
++	}
++	if (!priv->link_mask || priv->link_mask & ~GENMASK(MAX9296_MAX_SOURCES - 1, 0)) {
 +		dev_err(&client->dev, "invalid link-mask 0x%x\n", priv->link_mask);
 +		return -EINVAL;
 +	}
@@ -564,10 +621,10 @@ index 802f64a..f049fe1 100644
   */
  int max9296_bind_ser_to_dser_pipe(struct device *dev, int dser_pipe_id, int ser_pipe_id, u32 link);
  
-+/* Which serializer VC of a link arrives as dser_vc, from the link's VC map */
++/* Which camera stream of a link leaves as dser_vc, from the link's VC map */
 +int max9296_get_ser_vc_id(struct device *dev, u32 link, u32 dser_vc);
 +
-+int max9296_get_dser_vc_id(struct device *dev, u32 link, u32 ser_vc);
++int max9296_get_dser_vc_id(struct device *dev, u32 link, u32 stream);
 +
  /** @} */
  

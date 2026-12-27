@@ -214,6 +214,8 @@ struct ds5_sensor {
 	const struct ds5_desc_ctrl *desc_ctrls;
 	unsigned int n_desc_ctrls;
 	int pipe_id;
+	/* The camera may still send on pipe_id though capture has stopped */
+	bool pipe_held;
 	/* Serializer re-arm can remain pending after the DES pipe is released. */
 	bool ser_stop_pending;
 	u16 pipe_data_type1;

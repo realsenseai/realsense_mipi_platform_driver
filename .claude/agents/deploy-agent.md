@@ -209,7 +209,7 @@ echo "=== LSMOD ===" && lsmod | grep d4xx
 echo "=== DMESG ===" && sudo dmesg | grep -i "d4xx\|max929\|tca954\|gmsl\|nvcsi\|tegra-vi"
 echo "=== I2C ===" && sudo i2cdetect -y -r 0
 DIAG
-# Expected I2C: 0x10 (camera), 0x40 (prim ser), 0x42 (ser_a), 0x48 (deser), 0x72 (mux)
+# Expected I2C (max9296 board): 0x40 (ser_a), 0x41 (ser_b, dual camera), 0x48 (deser), 0x72 (mux); the cameras at their translated addresses
 ```
 
 ### Module version mismatch

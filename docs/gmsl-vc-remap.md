@@ -1,4 +1,4 @@
-# GMSL virtual-channel remapping (MAX96712, MAX96724 pixel mode, MAX9296 with `link-mask`)
+# GMSL virtual-channel remapping (MAX96712, MAX96724 pixel mode, MAX9296)
 
 Lets a device tree state, per GMSL link, which deserializer CSI virtual channel
 each serializer virtual channel comes out on. Before this, the mapping was
@@ -6,10 +6,16 @@ hardcoded as `dser_vc = link * 4 + ser_vc`, and the link itself was derived from
 the camera's `vc-id` — so VC assignment and link topology could not be chosen
 independently.
 
-Applies to **max96712**, to **max96724 in pixel mode** (`adi,pixel-mode`) and to **max9296 with a
-`link-mask`** (two cameras, links 0 and 1), which parse the same property with the same rules. A
-max9296 without a `link-mask` has the unity map, so its VCs pass through as they always did.
+Applies to **max96712**, to **max96724 in pixel mode** (`adi,pixel-mode`) and to **max9296**
+(links 0 and 1), which parse the same property with the same rules.
 max96724 in tunnel mode keeps using the value d4xx passes it unchanged.
+
+**On a max9296, the first number of an entry is the camera's stream** (depth 0, RGB 1, IR 2,
+IMU 3), not the VC on the serializer. Its cameras share four pipes, and pipe n only carries
+serializer VC n, so d4xx tells the camera to send each stream on the VC of the pipe it was given
+(`ds5_pipe_vc_id()`) and the max9296 maps that VC to the stream's output VC. The values
+in the table are the same as on a max96712; elsewhere in this file, read "serializer VC" as the
+stream for this case.
 
 ## Device tree
 
@@ -50,6 +56,8 @@ same cell array. The driver enforces the stride of 2.
   so the unity default cannot work there. Probe fails with
   `dser VC <n> mapped more than once`.
 - Deserializer VCs are 5-bit (0-31); serializer VCs are 0-7. On max96724 they are 0-15 and 0-3.
+- **`link-mask` names the links in use.** Without it the deserializer enables link A only (`0x1`)
+  and warns; a max9296 refuses a camera on a link the mask leaves out.
 - `maxim,gmsl-link-id` is optional. Without it d4xx falls back to
   `vc-id / 4` and logs `no maxim,gmsl-link-id, using link N from vc-id M`,
   which keeps pre-existing overlays working.
@@ -66,9 +74,9 @@ useful — the Tegra side still demultiplexes on the old VC.
 | `ds5_N/gmsl-link/vc-id` | d4xx `g_ctx.dst_vc` |
 | `tegra-capture-vi/ports/port@N/endpoint` `vc-id` | VI channel demux |
 
-The serializer VC never appears in DT. It is the stream index the camera itself
+The `vc-id`s never state the serializer VC. It is the stream index the camera itself
 uses — depth 0, RGB 1, IR 2, IMU 3 — and the driver recovers it by inverting the
-table.
+table. On a max9296 that gives the stream, and the pipe gives the VC.
 
 ## Driver
 
@@ -85,8 +93,8 @@ table.
 | `get_dser_vc_id` (max9296 only) | `link`, `ser_vc` → deserializer VC |
 
 `get_ser_vc_id` is the reverse lookup. Every deserializer provides it, and where
-nothing is remapped it returns the VC it was given (a max9296 without a
-`link-mask`, a max96724 in tunnel mode). d4xx uses it in `ds5_configure()` to
+nothing is remapped it returns the VC it was given (a link without a table, a
+max96724 in tunnel mode). d4xx uses it in `ds5_configure()` to
 resolve the serializer VC once per configure. `get_dser_vc_id` is the forward
 lookup, for a node that serves every stream of its camera (the RB3 model): it has
 one `vc-id` for all of them, so each stream's output VC comes from the table.
@@ -97,7 +105,8 @@ register carries the incoming serializer VC, `DST_n_MAP` the outgoing one, and
 at bits 7:5. They coincide only under the old `link * 4 + ser_vc` layout.
 
 **Camera-side registers use the serializer VC.** `DS5_*_STREAM_MD` is written to
-the camera, so its VC field is the serializer VC, not `dst_vc`. Getting this
+the camera, so its VC field is the serializer VC (the pipe's, on a max9296),
+not `dst_vc`. Getting this
 wrong is invisible under an identity map and breaks only the streams that carry
 embedded metadata (depth/RGB/IR, not IMU), because the metadata lands on a VC the
 deserializer has no matching source entry for and the VI channel waits for a line

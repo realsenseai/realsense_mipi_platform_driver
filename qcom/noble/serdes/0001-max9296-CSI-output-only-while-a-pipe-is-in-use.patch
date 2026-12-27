@@ -25,7 +25,7 @@ not been tried with a gated output, so this is not in the shared carrier.
  
  /* data defines */
  #define MAX9296_2C5_ESYNC 0xAA
-@@ -145,6 +147,7 @@ struct max9296 {
+@@ -142,6 +144,7 @@ struct max9296 {
  	int reset_gpio;
  	int pw_ref;
  	struct regulator *vdd_cam_1v2;
@@ -33,7 +33,7 @@ not been tried with a gated output, so this is not in the shared carrier.
  	u32 link_mask;
  	u32 link_active;
  	/*
-@@ -949,6 +952,23 @@ static int max9296_set_registers(struct
+@@ -890,6 +893,23 @@ static int max9296_set_registers(struct
  	return err;
  }
  
@@ -57,7 +57,7 @@ not been tried with a gated output, so this is not in the shared carrier.
  int max9296_get_available_pipe_id(struct device *dev, int vc_id)
  {
  	int i;
-@@ -973,12 +993,18 @@ EXPORT_SYMBOL(max9296_get_available_pipe
+@@ -914,12 +934,18 @@ EXPORT_SYMBOL(max9296_get_available_pipe
  int max9296_release_pipe(struct device *dev, int pipe_id)
  {
  	struct max9296 *priv = dev_get_drvdata(dev);
@@ -76,8 +76,8 @@ not been tried with a gated output, so this is not in the shared carrier.
  	mutex_unlock(&priv->lock);
  
  	return 0;
-@@ -1103,6 +1129,10 @@ int max9296_init_settings(struct device
- 	for (i = 0; priv->link_mask && i < MAX9296_MAX_PIPES; i++)
+@@ -1037,6 +1063,10 @@ int max9296_init_settings(struct device
+ 	for (i = 0; i < MAX9296_MAX_PIPES; i++)
  		err |= max9296_write_reg(dev, MAX9296_TX11_PIPE_X_EN_ADDR + 0x40 * i, 0);
  
 +	/* The chip powers up with the output on */
@@ -87,9 +87,9 @@ not been tried with a gated output, so this is not in the shared carrier.
  	mutex_unlock(&priv->lock);
  
  	return err;
-@@ -1216,6 +1246,8 @@ int max9296_set_pipe(struct device *dev,
+@@ -1113,6 +1143,8 @@ int max9296_set_pipe(struct device *dev,
  
- 	err = __max9296_set_pipe(dev, pipe_id, data_type1, data_type2, vc_id,
+ 	err = __max9296_set_pipe(dev, pipe_id, data_type1, data_type2, pipe_id,
  				 priv->vc_remap[link][vc_id]);
 +	if (!err)
 +		max9296_csi_out(dev, true);
