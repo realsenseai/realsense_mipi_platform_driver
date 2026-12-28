@@ -11291,8 +11291,8 @@ static int ds5_probe(struct i2c_client *c
 	if (!ret && rec_state == DS5_DFU_MAGIC_LSW) {
 		dev_info(&c->dev, "%s(): D4XX recovery state\n", __func__);
 		state->dfu_dev.dfu_state_flag = DS5_DFU_RECOVERY;
-		/* Override I2C drvdata with state for use in remove function */
-		i2c_set_clientdata(c, state);
+		/* ds5_remove() finds the state from the mux subdev */
+		i2c_set_clientdata(c, &state->mux.sd.subdev);
 #ifdef CONFIG_VIDEO_D4XX_SERDES
 		if (state->ser_primary) {
 			mutex_lock(&state->ds5_dev->lock);
@@ -11407,9 +11407,6 @@ static void ds5_remove(struct i2c_client *c)
 #endif
 {
 	struct ds5 *state = container_of(i2c_get_clientdata(c), struct ds5, mux.sd.subdev);
-	if (state && !state->mux.sd.subdev.v4l2_dev) {
-		state = i2c_get_clientdata(c);
-	}
 
 	mutex_lock(&state->lock);
 	ds5_dfu_session_end(state);
@@ -11448,7 +11445,10 @@ static void ds5_remove(struct i2c_client *c)
 	if (state->vcc)
 		regulator_disable(state->vcc);
 
-	if (state->mux.sd.subdev.v4l2_dev) {
+	/* Set with the mux; a camera found in DFU at probe has none. A mux outside
+	 * a complete graph has no v4l2_dev but is still on the async list.
+	 */
+	if (state->mux.sd.subdev.ops) {
 #ifdef CONFIG_SYSFS
 		sysfs_remove_group(&c->dev.kobj, &ds5_attr_group);
 #endif
