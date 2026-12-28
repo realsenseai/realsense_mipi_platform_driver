@@ -99,6 +99,6 @@ jobs:
     - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 #v3
     - name: build the SSDTs
       run: |
-        for t in intel/acpi/*/*_rs_d457.asl; do
+        for t in intel/acpi/*/*_rs_d457*.asl; do
           intel/acpi/build-ssdt.sh "$t" "$RUNNER_TEMP/$(basename "$(dirname "$t")")"
         done
