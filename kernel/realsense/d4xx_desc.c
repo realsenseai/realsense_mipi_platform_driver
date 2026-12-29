@@ -79,7 +79,8 @@ enum rs_desc_table {
 	RS_DESC_T_CTRL_BOUNDS,
 	RS_DESC_T_CTRL_STRING,          /* flat NUL-separated pool: names and menu labels */
 	RS_DESC_T_CTRL_MENU_WIRE_MAP,   /* flat u16 pool: menu index -> firmware value */
-	RS_DESC_T_MAX = RS_DESC_T_CTRL_MENU_WIRE_MAP,
+	RS_DESC_T_DFU_BLOCK,            /* one byte, checked block revision */
+	RS_DESC_T_MAX = RS_DESC_T_DFU_BLOCK,
 };
 
 /* 6 B in v1.0, 14 B with controls; ds5_desc_rec() zero-fills what an older
@@ -200,6 +201,7 @@ struct ds5_desc {
 	u32 crc;
 	u8 ver_major;
 	u8 ver_minor;
+	bool dfu_blocks;
 };
 
 /* A sibling subdev can outlive the primary that owns the slot (sysfs unbind),
@@ -1246,6 +1248,12 @@ static struct ds5_desc *ds5_desc_build(struct ds5 *state, const u8 *blob)
 	desc->crc = header->crc32;
 	desc->ver_major = header->ver_major;
 	desc->ver_minor = header->ver_minor;
+	if (tabs[RS_DESC_T_DFU_BLOCK]) {
+		const struct rs_desc_toc *dfu = tabs[RS_DESC_T_DFU_BLOCK];
+
+		desc->dfu_blocks = dfu->n_entries == 1 && dfu->entry_size == 1 &&
+				   blob[dfu->offset] == 1;
+	}
 
 	ret = ds5_desc_parse_framerates(state, desc, blob,
 					tabs[RS_DESC_T_FRAMERATE],
@@ -1538,6 +1546,14 @@ void ds5_desc_reload_after_reset(struct ds5 *state, u16 dev_type)
 			 "built-in tables re-applied after HW reset (fw %x); nodes refreshed%s\n",
 			 state->fw_version,
 			 changed ? ", built-in controls at next control ioctl" : "");
+}
+
+bool ds5_desc_has_dfu_blocks(struct ds5 *state)
+{
+	struct ds5_dev *dd = state->ds5_dev;
+	const struct ds5_desc *desc = READ_ONCE(dd->desc);
+
+	return READ_ONCE(dd->desc_state) == DS5_DESC_READY && desc && desc->dfu_blocks;
 }
 
 /* Module exit: the parsed tables outlive every instance, so they are freed

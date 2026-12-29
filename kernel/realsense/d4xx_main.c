@@ -19,6 +19,7 @@
  */
 
 #include <linux/bitops.h>
+#include <linux/crc32.h>
 #include <linux/delay.h>
 #include <linux/gpio.h>
 #include <linux/i2c.h>
@@ -26,8 +27,10 @@
 #include <linux/media.h>
 #include <linux/module.h>
 #include <linux/of_gpio.h>
+#include <linux/random.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/videodev2.h>
@@ -9807,9 +9810,11 @@ static int ds5_dfu_wait_for_get_dfu_status(struct ds5 *state,
 						"%s(): Write status error I2C_STATUS_ERROR(1)\n",
 						__func__);
 				return -EINVAL;
-			} else
-				if (status == 0x0002 && dfu_wr_wait_msec)
-					msleep_range(dfu_wr_wait_msec);
+			}
+			if (status && time_after_eq(jiffies, manifest_deadline))
+				return -ETIMEDOUT;
+			if (status == 0x0002 && dfu_wr_wait_msec)
+				msleep_range(dfu_wr_wait_msec);
 
 		} while (status);
 
@@ -9844,7 +9849,7 @@ static int ds5_dfu_wait_for_get_dfu_status(struct ds5 *state,
 	 * manifest_deadline so a stuck device errors out instead of hanging.
 	 */
 	} while ((dfu_asw_buf[4] == dfuDNBUSY &&
-		  exp_state == dfuDNLOAD_IDLE) ||
+		  exp_state == dfuDNLOAD_IDLE && time_before(jiffies, manifest_deadline)) ||
 		 ((dfu_asw_buf[4] == dfuMANIFEST_SYNC ||
 		   dfu_asw_buf[4] == dfuMANIFEST) &&
 		  exp_state == dfuMANIFEST_WAIT_RESET &&
@@ -9956,6 +9961,84 @@ e_dfu_read_failed:
 	return ret;
 };
 
+/* Checked DATA carries a transfer ID, byte offset, payload and CRC32.
+ * ACK echoes the ID, next offset and block CRC with its own CRC32.
+ * Retry a block only when a valid ACK confirms no progress.
+ */
+#define DS5_DFU_CHECKED_DATA	0x4a08
+#define DS5_DFU_BLOCK_ACK	0x5024
+#define DS5_DFU_OVERHEAD	12
+
+static int ds5_dfu_checked_block(struct ds5 *state, size_t size)
+{
+	struct ds5_dfu_dev *dfu = &state->dfu_dev;
+	u8 *frame = dfu->dfu_msg;
+	__le32 header[2], block_crc;
+	u32 next;
+	int attempt, ret;
+
+	if (size > U32_MAX - dfu->committed)
+		return -EFBIG;
+	header[0] = cpu_to_le32(dfu->transfer_id);
+	header[1] = cpu_to_le32(dfu->committed);
+	memcpy(frame, header, sizeof(header));
+	block_crc = cpu_to_le32(crc32_le(~0U, frame, size + sizeof(header)) ^ ~0U);
+	memcpy(frame + sizeof(header) + size, &block_crc, sizeof(block_crc));
+	for (attempt = 0; attempt < DS5_I2C_RETRY_COUNT; attempt++) {
+		__le32 ack[4];
+
+		if (attempt)
+			usleep_range(DS5_I2C_RETRY_DELAY_US, DS5_I2C_RETRY_DELAY_US + 500);
+		ds5_dfu_read_lock(&ds5_io_sem);
+		ret = ds5_check_i2c_access(state, true);
+		if (ret) {
+			ds5_dfu_read_unlock(&ds5_io_sem);
+			return ret;
+		}
+		/* An I2C error can follow acceptance. Read the cursor either way. */
+		ret = regmap_raw_write(state->regmap, DS5_DFU_CHECKED_DATA,
+				       frame, size + DS5_DFU_OVERHEAD);
+		if (ret && ret != -EREMOTEIO && ret != -EIO && ret != -ETIMEDOUT) {
+			ds5_dfu_read_unlock(&ds5_io_sem);
+			return ret;
+		}
+		ret = regmap_raw_read(state->regmap, DS5_DFU_BLOCK_ACK, ack, sizeof(ack));
+		ds5_dfu_read_unlock(&ds5_io_sem);
+		if (ret)
+			return ret;
+		if (le32_to_cpu(ack[3]) != (crc32_le(~0U, (u8 *)ack, 12) ^ ~0U))
+			return -EBADMSG;
+		next = le32_to_cpu(ack[1]);
+		if (!dfu->committed && !next && !ack[0])
+			continue;
+		if (le32_to_cpu(ack[0]) != dfu->transfer_id)
+			return -EPROTO;
+		if (next == dfu->committed)
+			continue;
+		if (next != dfu->committed + size || ack[2] != block_crc)
+			return -EBADMSG;
+		dfu->image_crc = crc32_le(dfu->image_crc, frame + 8, size);
+		dfu->committed = next;
+		return 0;
+	}
+	return -EIO;
+}
+
+static int ds5_dfu_download_done(struct ds5 *state)
+{
+	struct ds5_dfu_dev *dfu = &state->dfu_dev;
+	__le32 done[3];
+
+	if (!dfu->transfer_id)
+		return ds5_write(state, 0x4a04, 0);
+	if (!dfu->committed || (current->flags & PF_EXITING) || fatal_signal_pending(current))
+		return -ECANCELED;
+	done[0] = cpu_to_le32(dfu->transfer_id);
+	done[1] = cpu_to_le32(dfu->committed);
+	done[2] = cpu_to_le32(~dfu->image_crc);
+	return ds5_raw_write(state, 0x4a04, done, sizeof(done));
+}
+
 static void ds5_dfu_arm_exit_wait(struct ds5 *state)
 {
 	state->dfu_dev.dfu_exit_deadline = jiffies + msecs_to_jiffies(DS5_DFU_EXIT_WAIT_MS);
@@ -9967,7 +10050,9 @@ static void ds5_dfu_clear_status(struct ds5 *state)
 {
 	ds5_dfu_arm_exit_wait(state);
 	state->dfu_dev.dfu_state_flag = DS5_DFU_ERROR;
-	if (!ds5_dfu_is_d4xx(state) && !ds5_write(state, 0x5010, 0x0))
+	/* A checked DONE may already have reached the Flash worker. */
+	if (!state->dfu_dev.transfer_id && !ds5_dfu_is_d4xx(state) &&
+	    !ds5_write(state, 0x5010, 0x0))
 		state->dfu_dev.dfu_state_flag = DS5_DFU_IDLE;
 }
 
@@ -9979,7 +10064,7 @@ static int ds5_dfu_finalize_download(struct ds5 *state)
 	enum dfu_fw_state manifest_state = state->dfu_dev.manifest_state;
 	int ret, restore;
 
-	ret = ds5_write(state, 0x4a04, 0x00); /* Download complete */
+	ret = ds5_dfu_download_done(state);
 	if (!ret)
 		ret = ds5_dfu_wait_for_get_dfu_status(state, manifest_state);
 	if (!ret)
@@ -10022,6 +10107,13 @@ static ssize_t ds5_dfu_device_write(struct file *flip,
 			return ret;
 		}
 		WRITE_ONCE(state->dfu_dev.manifest_complete, false);
+		state->dfu_dev.transfer_id = 0;
+		if (state->dfu_dev.dfu_state_flag == DS5_DFU_OPEN &&
+		    ds5_desc_has_dfu_blocks(state)) {
+			state->dfu_dev.transfer_id = get_random_u32() ?: 1;
+			state->dfu_dev.committed = 0;
+			state->dfu_dev.image_crc = ~0U;
+		}
 	}
 	switch (state->dfu_dev.dfu_state_flag) {
 
@@ -10047,37 +10139,36 @@ static ssize_t ds5_dfu_device_write(struct file *flip,
 	/* fallthrough - procceed to download */
 	__attribute__((__fallthrough__));
 	case DS5_DFU_IN_PROGRESS: {
-		unsigned int dfu_full_blocks = len / DFU_BLOCK_SIZE;
-		unsigned int dfu_part_blocks = len % DFU_BLOCK_SIZE;
+		bool checked = state->dfu_dev.transfer_id != 0;
+		size_t limit = checked ? DFU_BLOCK_SIZE - DS5_DFU_OVERHEAD : DFU_BLOCK_SIZE;
+		size_t left = len;
 
 		if (ds5_dfu_is_d4xx(state))
 			WRITE_ONCE(state->dfu_dev.download_task, current);
-		while (dfu_full_blocks--) {
-			if (copy_from_user(state->dfu_dev.dfu_msg, buffer, DFU_BLOCK_SIZE)) {
+		while (left) {
+			size_t n = min(left, limit);
+			unsigned char *msg = state->dfu_dev.dfu_msg;
+
+			if (copy_from_user(checked ? msg + 8 : msg, buffer, n)) {
 				ret = -EFAULT;
 				goto dfu_write_error;
 			}
-			ret = ds5_raw_write(state, 0x4a00,
-					state->dfu_dev.dfu_msg, DFU_BLOCK_SIZE);
-			if (ret < 0)
+			if (checked) {
+				ret = ds5_dfu_checked_block(state, n);
+			} else {
+				ret = ds5_raw_write(state, 0x4a00, msg, n);
+				if (!ret)
+					ret = ds5_dfu_wait_for_get_dfu_status(state, dfuDNLOAD_IDLE);
+			}
+			if (ret)
 				goto dfu_write_error;
-			ret = ds5_dfu_wait_for_get_dfu_status(state, dfuDNLOAD_IDLE);
-			if (ret < 0)
-				goto dfu_write_error;
-			buffer += DFU_BLOCK_SIZE;
+			buffer += n;
+			left -= n;
 		}
-		if (copy_from_user(state->dfu_dev.dfu_msg, buffer, dfu_part_blocks)) {
-				ret = -EFAULT;
-				goto dfu_write_error;
-		}
-		if (dfu_part_blocks) {
-			ret = ds5_raw_write(state, 0x4a00,
-					state->dfu_dev.dfu_msg, dfu_part_blocks);
-			if (!ret)
-				ret = ds5_dfu_wait_for_get_dfu_status(state, dfuDNLOAD_IDLE);
-			if (!ret)
-				ret = ds5_dfu_finalize_download(state);
-			if (ret < 0)
+		/* Checked transfers use close, even for split unaligned writes. */
+		if (!checked && len % DFU_BLOCK_SIZE) {
+			ret = ds5_dfu_finalize_download(state);
+			if (ret)
 				goto dfu_write_error;
 		}
 		if (len)
@@ -10216,9 +10307,7 @@ static int ds5_dfu_device_flush(struct file *file, fl_owner_t id)
 
 	(void)id;
 	mutex_lock(&state->lock);
-	/* A partial block finalizes in write(). Use close as the end signal for an
-	 * aligned image because userspace may split it across multiple writes.
-	 */
+	/* Checked transfers and block-aligned legacy images finish on close. */
 	if (state->dfu_dev.dfu_state_flag == DS5_DFU_IN_PROGRESS) {
 		if (ds5_dfu_is_d4xx(state))
 			WRITE_ONCE(state->dfu_dev.download_task, current);
