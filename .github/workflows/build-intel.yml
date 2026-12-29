@@ -55,6 +55,8 @@ jobs:
         fi
         kver=$(ls /lib/modules)
         test "$(echo "$kver" | wc -l)" = 1
+        # Headers come without modules.dep, and DKMS 3.2 skips depmod when it is missing
+        depmod "$kver"
         echo "KVER=$kver" >> "$GITHUB_ENV"
     - name: build the packages
       # Compiles against the installed headers too, d4xx with -Werror
