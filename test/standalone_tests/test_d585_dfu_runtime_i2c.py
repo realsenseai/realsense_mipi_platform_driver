@@ -134,16 +134,19 @@ static int release_pipe(struct device *d,int pipe) { (void)d;assert(pipe>=0);if(
 static struct dser_interface dser_ops={set_dser,release_pipe};
 '''
 # Exercise the production stream gate and control entry with the real policy.
+prep = source.index("static int ds5_prepare_access(")
+prepare_access = source[prep:source.index("\n}", prep) + 2] + "\n"
 stream_gate = source[source.index('static int ds5_mux_s_stream_guarded('):
                      source.index('static const struct v4l2_subdev_video_ops ds5_sensor_video_ops')]
 ctrl = source[source.index('static int ds5_s_ctrl('):source.index('static int ds5_gvd(')]
 ctrl_entry = ctrl[ctrl.index('\tmutex_lock(&state->lock);'):ctrl.index('\t/* A control the camera published')]
 gates = r'''
+static int ds5_d585f_reconnect(struct ds5 *s) { (void)s; return 0; }
 static int normal_calls;
 static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on) {
  (void)sd; (void)on; normal_calls++; return 0;
 }
-''' + stream_gate + 'static int test_control_entry(struct ds5 *state) { int ret;\n' + ctrl_entry + r'''
+''' + prepare_access + stream_gate + 'static int test_control_entry(struct ds5 *state) { int ret;\n' + ctrl_entry + r'''
  normal_calls++;
  up_read(&ds5_maintenance_sem);
  mutex_unlock(&state->lock);
@@ -507,13 +510,22 @@ open_shim = r"""
 struct inode { void *i_cdev; };
 struct file { void *private_data; };
 struct client { int dev; };
-struct ds5 { int lock; struct client *client;
+struct ds5_dev { int d585f_reconnect; };
+struct ds5 { int lock; struct client *client; struct ds5_dev *ds5_dev;
  struct { int ds5_cdev, device_open_count, dfu_state_flag, manifest_state;
           void *dfu_msg; } dfu_dev; };
+static int ds5_maintenance_sem;
+static void ds5_dfu_read_lock(int *sem) { assert(!*sem); *sem=1; }
+static void ds5_dfu_read_unlock(int *sem) { assert(*sem); *sem=0; }
+static int ds5_prepare_access(struct ds5 *s) {
+ assert(s->lock && ds5_maintenance_sem); return -ENOLINK;
+}
 static int lock_calls, competing_open, allocation_failure, allocations;
 static int fast_capable=1, begin_calls, begin_error;
 static int d5xx_i2c_fast_plus_capable(struct ds5 *s) { (void)s; return fast_capable; }
 static int ds5_dfu_session_begin(struct ds5 *s) { assert(s->lock); begin_calls++; return begin_error; }
+static int ds5_dfu_redetect(struct ds5 *s) { assert(s->lock); return 0; }
+static void ds5_dfu_session_end(struct ds5 *s) { assert(s->lock); }
 static void devm_kfree(void *d,void *p) { (void)d; free(p); }
 static struct ds5 *target;
 static void mutex_lock(int *lock) {
@@ -530,6 +542,7 @@ static void *devm_kzalloc(void *dev,size_t n,int flags) {
 open_test = r"""
 int main(void) {
  struct client client={0}; struct ds5 state={.client=&client};
+ struct ds5_dev dev={0}; state.ds5_dev=&dev;
  struct inode inode={.i_cdev=&state.dfu_dev.ds5_cdev}; struct file file={0};
  target=&state;
  state.lock=1; state.dfu_dev.device_open_count=1;
@@ -538,7 +551,11 @@ int main(void) {
  state.lock=0; state.dfu_dev.device_open_count=0; competing_open=1;
  assert(ds5_dfu_device_open(&inode,&file)==-EBUSY && lock_calls==1 && !allocations);
  assert(!state.lock && !file.private_data);
- competing_open=0; state.dfu_dev.device_open_count=0; allocation_failure=1;
+ competing_open=0; state.dfu_dev.device_open_count=0;
+ dev.d585f_reconnect=1;
+ assert(ds5_dfu_device_open(&inode,&file)==-ENOLINK);
+ assert(!ds5_maintenance_sem && !state.lock && !allocations && !state.dfu_dev.device_open_count);
+ dev.d585f_reconnect=0; allocation_failure=1;
  assert(ds5_dfu_device_open(&inode,&file)==-ENOMEM && !state.lock);
  assert(!state.dfu_dev.device_open_count && !file.private_data);
  allocation_failure=0;
@@ -716,7 +733,7 @@ int main(void) {
 '''
 with tempfile.TemporaryDirectory(prefix='dfu-control-cleanup-') as temp:
     c=Path(temp)/'test.c'; binary=Path(temp)/'test'
-    c.write_text(control_shim + 'static int test_ctrl(struct ds5 *state, struct v4l2_ctrl *ctrl) {\nint ret=0;\n' +
+    c.write_text(control_shim + prepare_access + 'static int test_ctrl(struct ds5 *state, struct v4l2_ctrl *ctrl) {\nint ret=0;\n' +
                  entry + 'switch(ctrl->id) {\n' + cases + '}\n' + cleanup + control_test)
     subprocess.run([os.environ.get('CC','cc'), '-std=gnu11', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-g', str(c), '-o', str(binary)], check=True)

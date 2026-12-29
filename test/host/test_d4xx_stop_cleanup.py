@@ -44,6 +44,10 @@ f = (
     )
     + f
 )
+if "static int ds5_prepare_access(" in s:
+    prep = s.index("static int ds5_prepare_access(")
+    f += "\nstatic int ds5_d585f_reconnect(struct ds5 *s) { (void)s; return 0; }\n"
+    f += s[prep:s.index("\n}", prep) + 2] + "\n"
 if "static int ds5_mux_s_stream_guarded(" in s:
     f += s[s.index("static int ds5_mux_s_stream_guarded("):s.index("static const struct v4l2_subdev_video_ops ds5_sensor_video_ops")]
 macros = [
