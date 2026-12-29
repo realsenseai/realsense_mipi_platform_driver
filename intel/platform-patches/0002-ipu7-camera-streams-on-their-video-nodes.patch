@@ -8,6 +8,9 @@ An application needs only the video node, as on Jetson:
   camera unbinds (0003 tells it)
 - its formats are a table of their own, so Intel's D4XX rows, which also changed
   YUYV for every other camera, are not applied (dkms.conf)
+- an image whose camera sends metadata has a metadata node: the line is a second
+  output pin of the image's firmware stream, copied to the node with the image's
+  timestamp and sequence
 ---
 --- a/dkms.conf
 +++ b/dkms.conf
@@ -26,12 +29,13 @@ An application needs only the video node, as on Jetson:
  
 --- /dev/null
 +++ b/include/media/rs-ipu.h
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,23 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/* What the RealSense patches share between the IPU and GMSL drivers. */
 +#ifndef MEDIA_RS_IPU_H
 +#define MEDIA_RS_IPU_H
 +
++#include <linux/bits.h>
 +#include <linux/ioctl.h>
 +
 +/*
@@ -41,17 +45,26 @@ An application needs only the video node, as on Jetson:
 + */
 +#define V4L2_DEVICE_NOTIFY_CAMERA_LEAVING	_IO('v', 0x80)
 +
++/*
++ * Flag of a frame descriptor entry: the camera sends embedded data (DT 0x12) on
++ * the virtual channel of this image, and the link carries it along. Every
++ * subdev on the way passes the flag on with the entry.
++ */
++#define V4L2_MBUS_FRAME_DESC_FL_EMBEDDED	BIT(8)
++
 +#endif /* MEDIA_RS_IPU_H */
 --- a/ipu7-drivers/drivers/media/pci/intel/ipu7/Makefile
 +++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/Makefile
-@@ -20,6 +20,7 @@ intel-ipu7-objs				+= ipu7.o \
+@@ -20,7 +20,9 @@ intel-ipu7-objs				+= ipu7.o \
  obj-$(CONFIG_VIDEO_INTEL_IPU7)		+= intel-ipu7.o
  
  intel-ipu7-isys-objs			+= ipu7-isys.o \
 +					   ipu7-isys-camera.o \
  					   ipu7-isys-csi2.o \
++					   ipu7-isys-meta.o \
  					   ipu7-isys-csi-phy.o \
  					   ipu7-fw-isys.o \
+ 					   ipu7-isys-video.o \
 --- a/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys.c
 +++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys.c
 @@ -32,6 +32,7 @@
@@ -112,6 +125,26 @@ An application needs only the video node, as on Jetson:
  	ret = v4l2_device_register(dev, &isys->v4l2_dev);
  	if (ret < 0)
  		goto out_media_device_unregister;
+@@ -1303,7 +1320,8 @@ int isys_isr_one(struct ipu7_bus_device
+ 		 * firmware only release the capture msg until software
+ 		 * get pin_data_ready event
+ 		 */
+-		ipu7_put_fw_msg_buf(ipu7_bus_get_drvdata(adev), resp->buf_id);
++		if (!stream->meta)
++			ipu7_put_fw_msg_buf(isys, resp->buf_id);
+ 		if (resp->pin_id < IPU_INSYS_OUTPUT_PINS &&
+ 		    stream->output_pins[resp->pin_id].pin_ready)
+ 			stream->output_pins[resp->pin_id].pin_ready(stream,
+@@ -1319,6 +1337,9 @@ int isys_isr_one(struct ipu7_bus_device
+ 		break;
+ 	case IPU_INSYS_RESP_TYPE_STREAM_START_AND_CAPTURE_DONE:
+ 	case IPU_INSYS_RESP_TYPE_STREAM_CAPTURE_DONE:
++		/* With a second pin the message is in use until both are done */
++		if (stream->meta)
++			ipu7_put_fw_msg_buf(isys, resp->buf_id);
+ 		break;
+ 	case IPU_INSYS_RESP_TYPE_FRAME_SOF:
+ 		if (csi2)
 --- a/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys.h
 +++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys.h
 @@ -45,7 +45,7 @@ struct dentry;
@@ -141,7 +174,7 @@ An application needs only the video node, as on Jetson:
  	struct list_head requests;
 --- /dev/null
 +++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-camera.c
-@@ -0,0 +1,807 @@
+@@ -0,0 +1,846 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Video nodes of a camera that sends several streams over GMSL (RealSense
@@ -159,6 +192,7 @@ An application needs only the video node, as on Jetson:
 +#include <media/media-entity.h>
 +#include <media/mipi-csi2.h>
 +#include <media/rs-formats.h>
++#include <media/rs-ipu.h>
 +#include <media/v4l2-ctrls.h>
 +#include <media/v4l2-dev.h>
 +#include <media/v4l2-device.h>
@@ -174,6 +208,7 @@ An application needs only the video node, as on Jetson:
 +#include "ipu7-isys.h"
 +#include "ipu7-isys-camera.h"
 +#include "ipu7-isys-csi2.h"
++#include "ipu7-isys-meta.h"
 +#include "ipu7-isys-subdev.h"
 +#include "ipu7-isys-video.h"
 +
@@ -936,6 +971,40 @@ An application needs only the video node, as on Jetson:
 +		 csi2->asd.sd.name, n);
 +}
 +
++/* A metadata node for each camera node whose stream brings embedded data. It
++ * registers a media entity, so this is not under the graph mutex.
++ */
++static void camera_add_meta(struct ipu7_isys *isys, unsigned int port)
++{
++	struct ipu7_isys_csi2 *csi2 = &isys->csi2[port];
++	unsigned int i;
++
++	for (i = 0; i < CAMERA_MAX_STREAMS; i++) {
++		struct ipu7_isys_video *av = &csi2->av[i];
++		struct v4l2_mbus_frame_desc_entry entry = { };
++		struct media_pad *src =
++			media_pad_remote_pad_first(&csi2->asd.pad[IPU7_CSI2_PAD_SINK]);
++		char name[32];
++		int num = 0, ret;
++
++		if (!av->camera || !src)
++			continue;
++		/* camera_setup_port() put node i on stream i */
++		ret = ipu7_isys_csi2_get_remote_desc(i, csi2, src->entity,
++						     &entry, &num);
++		if (ret || !(entry.flags & V4L2_MBUS_FRAME_DESC_FL_EMBEDDED))
++			continue;
++
++		snprintf(name, sizeof(name), IPU_ISYS_ENTITY_PREFIX
++			 " ISYS Meta %u", port * IPU7_NR_OF_CSI2_SRC_PADS + i);
++		ret = ipu7_isys_meta_register(av, name);
++		if (ret)
++			dev_warn(&isys->adev->auxdev.dev,
++				 "%s: no metadata node: %d\n", av->vdev.name,
++				 ret);
++	}
++}
++
 +void ipu7_isys_camera_setup(struct ipu7_isys *isys)
 +{
 +	const struct ipu7_isys_internal_csi2_pdata *csi2_pdata =
@@ -948,6 +1017,9 @@ An application needs only the video node, as on Jetson:
 +	for (i = 0; i < csi2_pdata->nports; i++)
 +		camera_setup_port(isys, &isys->csi2[i]);
 +	mutex_unlock(&mdev->graph_mutex);
++
++	for (i = 0; i < csi2_pdata->nports; i++)
++		camera_add_meta(isys, i);
 +}
 --- /dev/null
 +++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-camera.h
@@ -1017,9 +1089,461 @@ An application needs only the video node, as on Jetson:
  	0,
  };
  
+--- /dev/null
++++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-meta.c
+@@ -0,0 +1,382 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Metadata nodes: the embedded data a camera sends with an image */
++
++#include <linux/align.h>
++#include <linux/list.h>
++#include <linux/mutex.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++
++#include <asm/cacheflush.h>
++
++#include <media/media-entity.h>
++#include <media/mipi-csi2.h>
++#include <media/v4l2-dev.h>
++#include <media/v4l2-fh.h>
++#include <media/v4l2-ioctl.h>
++#include <media/videobuf2-v4l2.h>
++#include <media/videobuf2-vmalloc.h>
++
++#include "abi/ipu7_fw_isys_abi.h"
++
++#include "ipu7.h"
++#include "ipu7-bus.h"
++#include "ipu7-dma.h"
++#include "ipu7-fw-isys.h"
++#include "ipu7-isys.h"
++#include "ipu7-isys-meta.h"
++#include "ipu7-isys-queue.h"
++#include "ipu7-isys-video.h"
++
++/* What a D4xx metadata buffer holds on every platform: librealsense keeps the
++ * size in a u8
++ */
++#define META_BYTES		255U
++/* The line a D4xx sends. The IPU overwrites a line with 0xff unless the
++ * stride is the length of the line that arrived, rounded up to 64.
++ */
++#define META_LINE		68U
++#define META_STRIDE		ALIGN(META_LINE, 64U)
++/* More than the captures the firmware can hold: vb2 allows 32 image buffers */
++#define META_SLOTS		64U
++
++struct ipu7_isys_meta {
++	struct video_device vdev;
++	struct vb2_queue vbq;
++	struct mutex mutex;	/* The node's ioctls and queue */
++	struct ipu7_isys *isys;
++	struct ipu7_isys_video *av;
++	spinlock_t lock;	/* buffers */
++	struct list_head buffers;
++
++	/* Where the firmware writes: a slot for each capture in turn */
++	void *ring;
++	dma_addr_t ring_dma;
++	size_t slot_size;
++	unsigned int pin;
++};
++
++struct meta_buffer {
++	struct vb2_v4l2_buffer vb;
++	struct list_head list;
++};
++
++#define to_meta_buffer(__vb) \
++	container_of(to_vb2_v4l2_buffer(__vb), struct meta_buffer, vb)
++
++/* -----------------------------------------------------------------------------
++ * The firmware stream's side
++ */
++
++static void meta_ready(struct ipu7_isys_stream *stream,
++		       struct ipu7_insys_resp *info)
++{
++	struct ipu7_isys_meta *meta = stream->meta;
++	struct meta_buffer *buf;
++	unsigned long flags;
++	void *slot, *data;
++	u32 offset, sequence;
++	u64 ns;
++
++	/* A late answer to a stream that has since been given to another node */
++	if (!meta)
++		return;
++
++	offset = info->pin.addr - lower_32_bits(meta->ring_dma);
++	if (offset >= META_SLOTS * meta->slot_size)
++		return;
++
++	slot = meta->ring + offset;
++	/* The IPU does not snoop the CPU's caches */
++	clflush_cache_range(slot, META_STRIDE);
++
++	spin_lock_irqsave(&meta->lock, flags);
++	buf = list_first_entry_or_null(&meta->buffers, struct meta_buffer,
++				       list);
++	if (buf)
++		list_del(&buf->list);
++	spin_unlock_irqrestore(&meta->lock, flags);
++
++	if (buf) {
++		/* The image of this frame gets the same two */
++		ipu7_isys_sof_stamp(meta->av, stream,
++				    (u64)info->timestamp[1] << 32 |
++				    info->timestamp[0], &ns, &sequence);
++		data = vb2_plane_vaddr(&buf->vb.vb2_buf, 0);
++		memcpy(data, slot, META_LINE);
++		memset(data + META_LINE, 0, META_BYTES - META_LINE);
++		vb2_set_plane_payload(&buf->vb.vb2_buf, 0, META_BYTES);
++		buf->vb.vb2_buf.timestamp = ns;
++		buf->vb.sequence = sequence;
++		buf->vb.field = V4L2_FIELD_NONE;
++		vb2_buffer_done(&buf->vb.vb2_buf,
++				IA_GOFO_MSG_ERR_IS_OK(info->error_info) ?
++				VB2_BUF_STATE_DONE : VB2_BUF_STATE_ERROR);
++	}
++
++	/* A frame that brings no metadata must not repeat this one's */
++	memset(slot, 0, META_STRIDE);
++	clflush_cache_range(slot, META_STRIDE);
++}
++
++/* Add the metadata pin to the stream of @av, whose own pin is already there */
++void ipu7_isys_meta_fw_pin_cfg(struct ipu7_isys_video *av,
++			       struct ipu7_insys_stream_cfg *cfg)
++{
++	struct ipu7_isys_stream *stream = av->stream;
++	struct ipu7_isys_meta *meta = av->meta;
++	struct ipu7_insys_input_pin *in;
++	struct ipu7_insys_output_pin *out;
++
++	if (!meta || !av->embedded ||
++	    cfg->nof_input_pins >= ARRAY_SIZE(cfg->input_pins) ||
++	    cfg->nof_output_pins >= ARRAY_SIZE(cfg->output_pins))
++		return;
++
++	/* As the image's pin, but for what it carries */
++	in = &cfg->input_pins[cfg->nof_input_pins];
++	*in = cfg->input_pins[cfg->nof_input_pins - 1];
++	in->input_res.width = META_LINE;
++	in->input_res.height = 1;
++	in->dt = MIPI_CSI2_DT_EMBEDDED_8B;
++	in->disable_mipi_unpacking = 0;
++	in->sync_msg_map = 0;
++
++	meta->pin = cfg->nof_output_pins;
++	out = &cfg->output_pins[meta->pin];
++	*out = cfg->output_pins[meta->pin - 1];
++	out->ft = IPU_INSYS_FRAME_FORMAT_RAW8;
++	out->stride = META_STRIDE;
++	out->input_pin_id = cfg->nof_input_pins;
++
++	cfg->nof_input_pins++;
++	cfg->nof_output_pins++;
++
++	stream->meta = meta;
++	stream->output_pins[meta->pin].aq = NULL;
++	stream->output_pins[meta->pin].pin_ready = meta_ready;
++}
++
++void ipu7_isys_meta_fw_frame_pin(struct ipu7_isys_stream *stream,
++				 struct ipu7_insys_buffset *set, u32 buf_id)
++{
++	struct ipu7_isys_meta *meta = stream->meta;
++
++	if (!meta)
++		return;
++
++	set->output_pins[meta->pin].pin_payload.addr =
++		meta->ring_dma + (buf_id % META_SLOTS) * meta->slot_size;
++	set->output_pins[meta->pin].pin_payload.user_token = (uintptr_t)set;
++	set->output_pins[meta->pin].upipe_capture_cfg = 0;
++}
++
++/* -----------------------------------------------------------------------------
++ * The application's side
++ */
++
++static int meta_queue_setup(struct vb2_queue *q, unsigned int *num_buffers,
++			    unsigned int *num_planes, unsigned int sizes[],
++			    struct device *alloc_devs[])
++{
++	if (*num_planes)
++		return sizes[0] < META_BYTES ? -EINVAL : 0;
++
++	*num_planes = 1;
++	sizes[0] = META_BYTES;
++
++	return 0;
++}
++
++static int meta_buf_prepare(struct vb2_buffer *vb)
++{
++	return vb2_plane_size(vb, 0) < META_BYTES ? -EINVAL : 0;
++}
++
++static void meta_buf_queue(struct vb2_buffer *vb)
++{
++	struct ipu7_isys_meta *meta = vb2_get_drv_priv(vb->vb2_queue);
++	unsigned long flags;
++
++	spin_lock_irqsave(&meta->lock, flags);
++	list_add_tail(&to_meta_buffer(vb)->list, &meta->buffers);
++	spin_unlock_irqrestore(&meta->lock, flags);
++}
++
++static void meta_stop_streaming(struct vb2_queue *q)
++{
++	struct ipu7_isys_meta *meta = vb2_get_drv_priv(q);
++	struct meta_buffer *buf, *next;
++	unsigned long flags;
++	LIST_HEAD(buffers);
++
++	spin_lock_irqsave(&meta->lock, flags);
++	list_splice_init(&meta->buffers, &buffers);
++	spin_unlock_irqrestore(&meta->lock, flags);
++
++	list_for_each_entry_safe(buf, next, &buffers, list)
++		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
++
++	/* One that meta_ready() took before is on its way back */
++	vb2_wait_for_all_buffers(q);
++}
++
++static const struct vb2_ops meta_queue_ops = {
++	.queue_setup = meta_queue_setup,
++	.buf_prepare = meta_buf_prepare,
++	.buf_queue = meta_buf_queue,
++	.stop_streaming = meta_stop_streaming,
++};
++
++static int meta_querycap(struct file *file, void *fh,
++			 struct v4l2_capability *cap)
++{
++	struct ipu7_isys_meta *meta = video_drvdata(file);
++
++	strscpy(cap->driver, IPU_ISYS_NAME, sizeof(cap->driver));
++	strscpy(cap->card, meta->isys->media_dev.model, sizeof(cap->card));
++
++	return 0;
++}
++
++static int meta_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
++{
++	if (f->index)
++		return -EINVAL;
++
++	f->pixelformat = V4L2_META_FMT_D4XX;
++
++	return 0;
++}
++
++/* The one format there is, also when asked for another */
++static int meta_fmt(struct file *file, void *fh, struct v4l2_format *f)
++{
++	memset(&f->fmt.meta, 0, sizeof(f->fmt.meta));
++	f->fmt.meta.dataformat = V4L2_META_FMT_D4XX;
++	f->fmt.meta.buffersize = META_BYTES;
++
++	return 0;
++}
++
++static const struct v4l2_ioctl_ops meta_ioctl_ops = {
++	.vidioc_querycap = meta_querycap,
++	.vidioc_enum_fmt_meta_cap = meta_enum_fmt,
++	.vidioc_g_fmt_meta_cap = meta_fmt,
++	.vidioc_s_fmt_meta_cap = meta_fmt,
++	.vidioc_try_fmt_meta_cap = meta_fmt,
++	.vidioc_reqbufs = vb2_ioctl_reqbufs,
++	.vidioc_create_bufs = vb2_ioctl_create_bufs,
++	.vidioc_prepare_buf = vb2_ioctl_prepare_buf,
++	.vidioc_querybuf = vb2_ioctl_querybuf,
++	.vidioc_qbuf = vb2_ioctl_qbuf,
++	.vidioc_dqbuf = vb2_ioctl_dqbuf,
++	.vidioc_streamon = vb2_ioctl_streamon,
++	.vidioc_streamoff = vb2_ioctl_streamoff,
++	.vidioc_expbuf = vb2_ioctl_expbuf,
++};
++
++static const struct v4l2_file_operations meta_fops = {
++	.owner = THIS_MODULE,
++	.open = v4l2_fh_open,
++	.release = vb2_fop_release,
++	.poll = vb2_fop_poll,
++	.mmap = vb2_fop_mmap,
++	.unlocked_ioctl = video_ioctl2,
++};
++
++static void meta_release(struct video_device *vdev)
++{
++	kfree(container_of(vdev, struct ipu7_isys_meta, vdev));
++}
++
++int ipu7_isys_meta_register(struct ipu7_isys_video *av, const char *name)
++{
++	struct ipu7_isys *isys = av->isys;
++	struct ipu7_isys_meta *meta;
++	int ret;
++
++	/* It stays when its camera leaves, as the video nodes do */
++	if (av->meta)
++		return 0;
++
++	meta = kzalloc(sizeof(*meta), GFP_KERNEL);
++	if (!meta)
++		return -ENOMEM;
++
++	/* The IPU may write past a line as it does past an image */
++	meta->slot_size = META_STRIDE + max(META_STRIDE,
++					    isys->pdata->ipdata->isys_dma_overshoot);
++	meta->slot_size = ALIGN(meta->slot_size, 64);
++	meta->ring = ipu7_dma_alloc(isys->adev, META_SLOTS * meta->slot_size,
++				    &meta->ring_dma, GFP_KERNEL, 0);
++	if (!meta->ring) {
++		ret = -ENOMEM;
++		goto err_free;
++	}
++	memset(meta->ring, 0, META_SLOTS * meta->slot_size);
++	clflush_cache_range(meta->ring, META_SLOTS * meta->slot_size);
++
++	meta->isys = isys;
++	meta->av = av;
++	mutex_init(&meta->mutex);
++	spin_lock_init(&meta->lock);
++	INIT_LIST_HEAD(&meta->buffers);
++
++	meta->vbq.type = V4L2_BUF_TYPE_META_CAPTURE;
++	meta->vbq.io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF;
++	meta->vbq.drv_priv = meta;
++	meta->vbq.ops = &meta_queue_ops;
++	meta->vbq.mem_ops = &vb2_vmalloc_memops;
++	meta->vbq.buf_struct_size = sizeof(struct meta_buffer);
++	meta->vbq.timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
++	meta->vbq.lock = &meta->mutex;
++	ret = vb2_queue_init(&meta->vbq);
++	if (ret)
++		goto err_ring;
++
++	strscpy(meta->vdev.name, name, sizeof(meta->vdev.name));
++	meta->vdev.device_caps = V4L2_CAP_META_CAPTURE | V4L2_CAP_STREAMING;
++	meta->vdev.vfl_dir = VFL_DIR_RX;
++	meta->vdev.fops = &meta_fops;
++	meta->vdev.ioctl_ops = &meta_ioctl_ops;
++	meta->vdev.release = meta_release;
++	meta->vdev.v4l2_dev = &isys->v4l2_dev;
++	meta->vdev.dev_parent = &isys->adev->isp->pdev->dev;
++	meta->vdev.queue = &meta->vbq;
++	meta->vdev.lock = &meta->mutex;
++	video_set_drvdata(&meta->vdev, meta);
++
++	ret = video_register_device(&meta->vdev, VFL_TYPE_VIDEO, -1);
++	if (ret)
++		goto err_ring;
++
++	/* A stream that starts from here on has the pin */
++	av->meta = meta;
++
++	return 0;
++
++err_ring:
++	ipu7_dma_free(isys->adev, META_SLOTS * meta->slot_size, meta->ring,
++		      meta->ring_dma, 0);
++err_free:
++	kfree(meta);
++
++	return ret;
++}
++
++/* Called once the image's own node, and so its stream, is gone */
++void ipu7_isys_meta_unregister(struct ipu7_isys_video *av)
++{
++	struct ipu7_isys_meta *meta = av->meta;
++
++	if (!meta)
++		return;
++
++	av->meta = NULL;
++	ipu7_dma_free(av->isys->adev, META_SLOTS * meta->slot_size, meta->ring,
++		      meta->ring_dma, 0);
++	/* An open handle keeps it allocated: see meta_release() */
++	vb2_video_unregister_device(&meta->vdev);
++}
+--- /dev/null
++++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-meta.h
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef IPU7_ISYS_META_H
++#define IPU7_ISYS_META_H
++
++#include <linux/types.h>
++
++struct ipu7_insys_buffset;
++struct ipu7_insys_stream_cfg;
++struct ipu7_isys_stream;
++struct ipu7_isys_video;
++
++/*
++ * A metadata node carries the embedded data a camera sends with the image of
++ * another node. It hangs off that image's firmware stream as one more pin, whose
++ * data goes to a ring of the driver's own and is copied to the application. So
++ * the image never waits for the metadata node, and nothing the application does
++ * with it reaches the stream.
++ */
++int ipu7_isys_meta_register(struct ipu7_isys_video *av, const char *name);
++void ipu7_isys_meta_unregister(struct ipu7_isys_video *av);
++
++void ipu7_isys_meta_fw_pin_cfg(struct ipu7_isys_video *av,
++			       struct ipu7_insys_stream_cfg *cfg);
++void ipu7_isys_meta_fw_frame_pin(struct ipu7_isys_stream *stream,
++				 struct ipu7_insys_buffset *set, u32 buf_id);
++
++#endif /* IPU7_ISYS_META_H */
+--- a/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-queue.h
++++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-queue.h
+@@ -18,6 +18,8 @@ struct ipu7_isys_stream;
+ struct ipu7_insys_resp;
+ struct ipu7_insys_buffset;
+ 
++struct ipu7_isys_video;
++
+ struct ipu7_isys_queue {
+ 	struct vb2_queue vbq;
+ 	struct list_head node;
+@@ -69,6 +71,9 @@ void ipu7_isys_buffer_list_queue(struct
+ void ipu7_isys_buffer_to_fw_frame_buff(struct ipu7_insys_buffset *set,
+ 				       struct ipu7_isys_stream *stream,
+ 				       struct ipu7_isys_buffer_list *bl);
++void ipu7_isys_sof_stamp(struct ipu7_isys_video *av,
++			 struct ipu7_isys_stream *stream, u64 time, u64 *ns,
++			 u32 *sequence);
+ void ipu7_isys_queue_buf_ready(struct ipu7_isys_stream *stream,
+ 			       struct ipu7_insys_resp *info);
+ int ipu7_isys_queue_init(struct ipu7_isys_queue *aq);
 --- a/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-queue.c
 +++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-queue.c
-@@ -503,7 +503,7 @@ static int ipu7_isys_link_fmt_validate(s
+@@ -28,6 +28,7 @@
+ #include "ipu7-fw-isys.h"
+ #include "ipu7-isys.h"
+ #include "ipu7-isys-csi2-regs.h"
++#include "ipu7-isys-meta.h"
+ #include "ipu7-isys-video.h"
+ #include "ipu7-platform-regs.h"
+ #ifdef CONFIG_VIDEO_INTEL_IPU7_ISYS_RESET
+@@ -301,6 +302,7 @@ void ipu7_isys_buffer_to_fw_frame_buff(s
+ 
+ 		ipu7_isys_buf_to_fw_frame_buf_pin(vb, set);
+ 	}
++	ipu7_isys_meta_fw_frame_pin(stream, set, buf_id);
+ }
+ 
+ /* Start streaming for real. The buffer list must be available. */
+@@ -503,7 +505,7 @@ static int ipu7_isys_link_fmt_validate(s
  		return -EINVAL;
  	}
  
@@ -1028,7 +1552,7 @@ An application needs only the video node, as on Jetson:
  	if (format.code != code) {
  		dev_dbg(dev, "wrong mbus code 0x%8.8x (0x%8.8x expected)\n",
  			code, format.code);
-@@ -567,7 +567,7 @@ static int start_streaming(struct vb2_qu
+@@ -567,7 +569,7 @@ static int start_streaming(struct vb2_qu
  	struct ipu7_isys_video *av = ipu7_isys_queue_to_video(aq);
  	struct device *dev = &av->isys->adev->auxdev.dev;
  	const struct ipu7_isys_pixelformat *pfmt =
@@ -1037,6 +1561,36 @@ An application needs only the video node, as on Jetson:
  	struct ipu7_isys_buffer_list __bl, *bl = NULL;
  	struct ipu7_isys_stream *stream;
  	struct media_entity *source_entity = NULL;
+@@ -1038,6 +1040,15 @@ static u64 get_sof_ns_delta(struct ipu7_
+ 	return ipu_buttress_tsc_ticks_to_ns(delta, isp);
+ }
+ 
++/* When the frame that started at @time did, and its number in the stream */
++void ipu7_isys_sof_stamp(struct ipu7_isys_video *av,
++			 struct ipu7_isys_stream *stream, u64 time, u64 *ns,
++			 u32 *sequence)
++{
++	*ns = ktime_get_ns() - get_sof_ns_delta(av, time);
++	*sequence = get_sof_sequence_by_timestamp(stream, time);
++}
++
+ static void ipu7_isys_buf_calc_sequence_time(struct ipu7_isys_buffer *ib,
+ 					     u64 time)
+ {
+@@ -1046,12 +1057,10 @@ static void ipu7_isys_buf_calc_sequence_
+ 	struct ipu7_isys_queue *aq = vb2_queue_to_isys_queue(vb->vb2_queue);
+ 	struct ipu7_isys_video *av = ipu7_isys_queue_to_video(aq);
+ 	struct device *dev = &av->isys->adev->auxdev.dev;
+-	struct ipu7_isys_stream *stream = av->stream;
+ 	u64 ns;
+ 	u32 sequence;
+ 
+-	ns = ktime_get_ns() - get_sof_ns_delta(av, time);
+-	sequence = get_sof_sequence_by_timestamp(stream, time);
++	ipu7_isys_sof_stamp(av, av->stream, time, &ns, &sequence);
+ 
+ 	vbuf->vb2_buf.timestamp = ns;
+ 	vbuf->sequence = sequence;
 --- a/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-subdev.c
 +++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-subdev.c
 @@ -10,6 +10,7 @@
@@ -1066,25 +1620,27 @@ An application needs only the video node, as on Jetson:
  		WARN_ON(1);
 --- a/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-video.c
 +++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-video.c
-@@ -23,7 +23,9 @@
+@@ -23,7 +23,10 @@
  #endif
  
  #include <media/media-entity.h>
++#include <media/rs-ipu.h>
 +#include <media/v4l2-ctrls.h>
  #include <media/v4l2-dev.h>
 +#include <media/v4l2-event.h>
  #include <media/v4l2-fh.h>
  #include <media/v4l2-ioctl.h>
  #include <media/v4l2-mc.h>
-@@ -37,6 +39,7 @@
+@@ -37,6 +40,8 @@
  #include "ipu7-buttress-regs.h"
  #include "ipu7-fw-isys.h"
  #include "ipu7-isys.h"
 +#include "ipu7-isys-camera.h"
++#include "ipu7-isys-meta.h"
  #include "ipu7-isys-video.h"
  #include "ipu7-platform-regs.h"
  
-@@ -56,7 +59,12 @@ static int video_release(struct file *fi
+@@ -56,7 +61,12 @@ static int video_release(struct file *fi
  		mutex_lock(&av->isys->reset_mutex);
  	}
  	mutex_unlock(&av->isys->reset_mutex);
@@ -1098,7 +1654,7 @@ An application needs only the video node, as on Jetson:
  }
  #endif
  
-@@ -111,10 +119,16 @@ const struct ipu7_isys_pixelformat ipu7_
+@@ -111,10 +121,16 @@ const struct ipu7_isys_pixelformat ipu7_
  	 IPU_INSYS_FRAME_FORMAT_RGBA888},
  };
  
@@ -1116,7 +1672,7 @@ An application needs only the video node, as on Jetson:
  	for (i = 0; i < ARRAY_SIZE(ipu7_isys_pfmts); i++) {
  		const struct ipu7_isys_pixelformat *pfmt = &ipu7_isys_pfmts[i];
  
-@@ -139,8 +153,12 @@ static int ipu7_isys_vidioc_querycap(str
+@@ -139,8 +155,12 @@ static int ipu7_isys_vidioc_querycap(str
  static int ipu7_isys_vidioc_enum_fmt(struct file *file, void *fh,
  				     struct v4l2_fmtdesc *f)
  {
@@ -1129,7 +1685,7 @@ An application needs only the video node, as on Jetson:
  	for (i = 0, num_found = 0; i < ARRAY_SIZE(ipu7_isys_pfmts); i++) {
  		if (f->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
  			continue;
-@@ -165,8 +183,12 @@ static int ipu7_isys_vidioc_enum_fmt(str
+@@ -165,8 +185,12 @@ static int ipu7_isys_vidioc_enum_fmt(str
  static int ipu7_isys_vidioc_enum_framesizes(struct file *file, void *fh,
  					    struct v4l2_frmsizeenum *fsize)
  {
@@ -1142,7 +1698,7 @@ An application needs only the video node, as on Jetson:
  	if (fsize->index > 0)
  		return -EINVAL;
  
-@@ -203,7 +225,7 @@ static void ipu7_isys_try_fmt_cap(struct
+@@ -203,7 +227,7 @@ static void ipu7_isys_try_fmt_cap(struct
  				  u32 *bytesperline, u32 *sizeimage)
  {
  	const struct ipu7_isys_pixelformat *pfmt =
@@ -1151,7 +1707,7 @@ An application needs only the video node, as on Jetson:
  
  	*format = pfmt->pixelformat;
  	*width = clamp(*width, IPU_ISYS_MIN_WIDTH, IPU_ISYS_MAX_WIDTH);
-@@ -230,28 +252,34 @@ static void ipu7_isys_try_fmt_cap(struct
+@@ -230,28 +254,34 @@ static void ipu7_isys_try_fmt_cap(struct
  		    av->isys->pdata->ipdata->isys_dma_overshoot);
  }
  
@@ -1198,7 +1754,7 @@ An application needs only the video node, as on Jetson:
  
  	return 0;
  }
-@@ -262,9 +290,15 @@ static int ipu7_isys_vidioc_s_fmt_vid_ca
+@@ -262,9 +292,15 @@ static int ipu7_isys_vidioc_s_fmt_vid_ca
  	struct ipu7_isys_video *av = video_drvdata(file);
  	int ret;
  
@@ -1217,7 +1773,7 @@ An application needs only the video node, as on Jetson:
  
  	av->pix_fmt = f->fmt.pix;
  
-@@ -337,7 +371,7 @@ static int link_validate(struct media_li
+@@ -337,7 +373,7 @@ static int link_validate(struct media_li
  		goto unlock;
  	}
  
@@ -1226,7 +1782,7 @@ An application needs only the video node, as on Jetson:
  
  	if (s_fmt->width != av->pix_fmt.width ||
  	    s_fmt->height != av->pix_fmt.height || s_fmt->code != code) {
-@@ -381,7 +415,7 @@ static int ipu7_isys_fw_pin_cfg(struct i
+@@ -381,7 +417,7 @@ static int ipu7_isys_fw_pin_cfg(struct i
  	struct v4l2_subdev *sd = media_entity_to_v4l2_subdev(src_pad->entity);
  	struct ipu7_isys_stream *stream = av->stream;
  	const struct ipu7_isys_pixelformat *pfmt =
@@ -1235,7 +1791,7 @@ An application needs only the video node, as on Jetson:
  	struct ipu7_insys_output_pin *output_pin;
  	struct ipu7_insys_input_pin *input_pin;
  	int input_pins = cfg->nof_input_pins++;
-@@ -405,7 +439,7 @@ static int ipu7_isys_fw_pin_cfg(struct i
+@@ -405,7 +441,7 @@ static int ipu7_isys_fw_pin_cfg(struct i
  	input_pin->input_res.height = fmt.height;
  	input_pin->dt = av->dt;
  	input_pin->disable_mipi_unpacking = 0;
@@ -1244,7 +1800,7 @@ An application needs only the video node, as on Jetson:
  	if (pfmt->bpp == pfmt->bpp_packed && pfmt->bpp % BITS_PER_BYTE)
  		input_pin->disable_mipi_unpacking = 1;
  	input_pin->mapped_dt = N_IPU_INSYS_MIPI_DATA_TYPE;
-@@ -457,7 +491,7 @@ static int ipu7_isys_fw_pin_cfg(struct i
+@@ -457,7 +493,7 @@ static int ipu7_isys_fw_pin_cfg(struct i
  	output_pin->cfa_dim = IPU_INSYS_CFA_DIM_2x2;
  
  	/* frame format type */
@@ -1253,7 +1809,23 @@ An application needs only the video node, as on Jetson:
  	output_pin->ft = (u16)pfmt->css_pixelformat;
  
  	/* stride in bytes */
-@@ -911,6 +945,9 @@ static const struct v4l2_ioctl_ops ipu7_
+@@ -498,6 +534,7 @@ static int start_stream_firmware(struct
+ 	stream_cfg->stream_msg_map = IPU_INSYS_STREAM_ENABLE_MSG_SEND_RESP |
+ 				     IPU_INSYS_STREAM_ENABLE_MSG_SEND_IRQ;
+ 
++	stream->meta = NULL;
+ 	list_for_each_entry(aq, &stream->queues, node) {
+ 		struct ipu7_isys_video *__av = ipu7_isys_queue_to_video(aq);
+ 
+@@ -506,6 +543,7 @@ static int start_stream_firmware(struct
+ 			ipu7_put_fw_msg_buf(av->isys, (uintptr_t)stream_cfg);
+ 			return ret;
+ 		}
++		ipu7_isys_meta_fw_pin_cfg(__av, stream_cfg);
+ 	}
+ 
+ 	ipu7_fw_isys_dump_stream_cfg(dev, stream_cfg);
+@@ -911,6 +949,9 @@ static const struct v4l2_ioctl_ops ipu7_
  	.vidioc_g_fmt_vid_cap = ipu7_isys_vidioc_g_fmt_vid_cap,
  	.vidioc_s_fmt_vid_cap = ipu7_isys_vidioc_s_fmt_vid_cap,
  	.vidioc_try_fmt_vid_cap = ipu7_isys_vidioc_try_fmt_vid_cap,
@@ -1263,7 +1835,7 @@ An application needs only the video node, as on Jetson:
  	.vidioc_reqbufs = ipu7_isys_vidioc_reqbufs,
  	.vidioc_create_bufs = ipu7_isys_vidioc_create_bufs,
  	.vidioc_prepare_buf = vb2_ioctl_prepare_buf,
-@@ -920,6 +957,8 @@ static const struct v4l2_ioctl_ops ipu7_
+@@ -920,6 +961,8 @@ static const struct v4l2_ioctl_ops ipu7_
  	.vidioc_streamon = vb2_ioctl_streamon,
  	.vidioc_streamoff = vb2_ioctl_streamoff,
  	.vidioc_expbuf = vb2_ioctl_expbuf,
@@ -1272,7 +1844,7 @@ An application needs only the video node, as on Jetson:
  };
  
  static const struct media_entity_operations entity_ops = {
-@@ -931,12 +970,8 @@ static const struct v4l2_file_operations
+@@ -931,12 +974,8 @@ static const struct v4l2_file_operations
  	.poll = vb2_fop_poll,
  	.unlocked_ioctl = video_ioctl2,
  	.mmap = vb2_fop_mmap,
@@ -1286,7 +1858,7 @@ An application needs only the video node, as on Jetson:
  };
  
  int ipu7_isys_fw_open(struct ipu7_isys *isys)
-@@ -1015,7 +1050,7 @@ int ipu7_isys_setup_video(struct ipu7_is
+@@ -1015,7 +1054,7 @@ int ipu7_isys_setup_video(struct ipu7_is
  			  struct media_entity **source_entity, int *nr_queues)
  {
  	const struct ipu7_isys_pixelformat *pfmt =
@@ -1295,7 +1867,23 @@ An application needs only the video node, as on Jetson:
  	struct device *dev = &av->isys->adev->auxdev.dev;
  	struct media_pad *source_pad, *remote_pad;
  	struct v4l2_mbus_frame_desc_entry entry;
-@@ -1120,6 +1155,9 @@ int ipu7_isys_video_init(struct ipu7_isy
+@@ -1064,6 +1103,7 @@ int ipu7_isys_setup_video(struct ipu7_is
+ 					     to_ipu7_isys_csi2(asd),
+ 					     *source_entity, &entry,
+ 					     nr_queues);
++	av->embedded = false;
+ 	if (ret == -ENOIOCTLCMD) {
+ 		av->vc = 0;
+ 		av->dt = ipu7_isys_mbus_code_to_mipi(pfmt->code);
+@@ -1077,6 +1117,7 @@ int ipu7_isys_setup_video(struct ipu7_is
+ 
+ 		av->vc = entry.bus.csi2.vc;
+ 		av->dt = entry.bus.csi2.dt;
++		av->embedded = entry.flags & V4L2_MBUS_FRAME_DESC_FL_EMBEDDED;
+ 	} else {
+ 		dev_err(dev, "failed to get remote frame desc\n");
+ 		return ret;
+@@ -1120,6 +1161,9 @@ int ipu7_isys_video_init(struct ipu7_isy
  	int ret;
  
  	mutex_init(&av->mutex);
@@ -1305,7 +1893,7 @@ An application needs only the video node, as on Jetson:
  	av->vdev.device_caps = V4L2_CAP_STREAMING | V4L2_CAP_IO_MC |
  		V4L2_CAP_VIDEO_CAPTURE;
  	av->vdev.vfl_dir = VFL_DIR_RX;
-@@ -1142,7 +1180,7 @@ int ipu7_isys_video_init(struct ipu7_isy
+@@ -1142,7 +1186,7 @@ int ipu7_isys_video_init(struct ipu7_isy
  	av->vdev.queue = &av->aq.vbq;
  	av->vdev.lock = &av->mutex;
  
@@ -1314,7 +1902,7 @@ An application needs only the video node, as on Jetson:
  	av->pix_fmt = format.fmt.pix;
  
  #ifdef CONFIG_VIDEO_INTEL_IPU7_ISYS_RESET
-@@ -1167,6 +1205,8 @@ out_vb2_queue_cleanup:
+@@ -1167,6 +1211,8 @@ out_vb2_queue_cleanup:
  	vb2_queue_release(&av->aq.vbq);
  
  out_mutex_destroy:
@@ -1323,9 +1911,11 @@ An application needs only the video node, as on Jetson:
  	mutex_destroy(&av->mutex);
  
  	return ret;
-@@ -1176,5 +1216,7 @@ void ipu7_isys_video_cleanup(struct ipu7
+@@ -1175,6 +1221,9 @@ out_mutex_destroy:
+ void ipu7_isys_video_cleanup(struct ipu7_isys_video *av)
  {
  	vb2_video_unregister_device(&av->vdev);
++	ipu7_isys_meta_unregister(av);
  	media_entity_cleanup(&av->vdev.entity);
 +	v4l2_ctrl_handler_free(&av->ctrl_handler);
 +	mutex_destroy(&av->ctrl_lock);
@@ -1341,7 +1931,23 @@ An application needs only the video node, as on Jetson:
  #include <media/v4l2-dev.h>
  
  #include "ipu7-isys-queue.h"
-@@ -89,6 +90,10 @@ struct ipu7_isys_video {
+@@ -23,6 +24,7 @@
+ struct file;
+ struct ipu7_isys;
+ struct ipu7_isys_csi2;
++struct ipu7_isys_meta;
+ struct ipu7_insys_stream_cfg;
+ struct ipu7_isys_subdev;
+ 
+@@ -75,6 +77,7 @@ struct ipu7_isys_stream {
+ 	struct ipu7_isys *isys;
+ 
+ 	struct output_pin_data output_pins[IPU_INSYS_OUTPUT_PINS];
++	struct ipu7_isys_meta *meta;	/* NULL when it has no metadata pin */
+ 	int error;
+ 	u8 vc;
+ };
+@@ -89,6 +92,12 @@ struct ipu7_isys_video {
  	struct ipu7_isys *isys;
  	struct ipu7_isys_csi2 *csi2;
  	struct ipu7_isys_stream *stream;
@@ -1349,10 +1955,12 @@ An application needs only the video node, as on Jetson:
 +	struct v4l2_subdev *camera;
 +	struct v4l2_ctrl_handler ctrl_handler;
 +	struct mutex ctrl_lock;	/* The camera's controls in ctrl_handler */
++	struct ipu7_isys_meta *meta;	/* The image's metadata node */
++	bool embedded;	/* The stream brings embedded data */
  	unsigned int streaming;
  	u8 vc;
  	u8 dt;
-@@ -104,7 +109,10 @@ struct ipu7_isys_video {
+@@ -104,7 +113,10 @@ struct ipu7_isys_video {
  
  extern const struct ipu7_isys_pixelformat ipu7_isys_pfmts[];
  

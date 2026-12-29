@@ -168,6 +168,18 @@ v4l2-ctl -d /dev/video0 --stream-mmap --stream-count=150
 ```
 A stream can be changed while the others run. Depth and IR come from the same sensors, so when both stream they must have the same size and frame rate.
 
+## Metadata
+Depth, colour and IR each have a metadata node beside the image node, named `Intel IPU7 ISYS Meta <n>`, where *n* is the image node's number:
+```
+grep -H "ISYS Meta" /sys/class/video4linux/video*/name
+```
+The format is `D4XX` in buffers of 255 bytes, as on Jetson. A metadata buffer has the same `sequence` and timestamp as the image it belongs to. The camera sends metadata only while it sends the image, so capture both:
+```
+v4l2-ctl -d /dev/video0 --stream-mmap --stream-count=300 &
+v4l2-ctl -d /dev/video24 --stream-mmap --stream-count=100 --stream-to=depth-md.bin
+```
+The IMU and the IR calibration format `Y12I` have no metadata.
+
 ## Controls
 The camera's controls are on the video node of the stream they belong to:
 ```
@@ -178,8 +190,7 @@ v4l2-ctl -d /dev/video0 --set-ctrl=manual_laser_power=150
 ### Known issues
 - Each deserializer carries at most **4 streams** in pixel mode (the D457's mode).
 - When a stream starts or stops, a stream of the same camera that is already running can lose a few frames.
-- Stopping a stream at 5 fps logs `stream stop time out`: Intel's driver waits 200 ms, one frame. The stream still stops and starts again normally.
-- No frame metadata: the camera sends it, but there are no metadata nodes yet.
+- Stopping a stream can log `stream stop time out` and `stream close time out`: Intel's driver waits 200 ms for the queued image buffers to be filled, too short at low frame rates or with many buffers (8 at 30 fps). The stream still stops and starts again normally.
 - librealsense is not supported yet.
 - One camera per deserializer: the streams of a second one get no video nodes.
 - The serializers and cameras get their I2C addresses from the alias pools in the table (`i2c-atr`), not from fixed addresses as on Jetson. See *I2C addressing* on the design page *GMSL on Intel IPU Platforms*.
