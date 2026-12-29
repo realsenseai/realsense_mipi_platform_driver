@@ -556,7 +556,6 @@ static int ds5_desc_build_stream(struct ds5 *state, struct ds5_desc *desc,
 				 const struct rs_desc_stream *st)
 {
 	const struct rs_desc_toc *ftoc = tabs[RS_DESC_T_FORMAT];
-	struct rs_desc_format z16 = { 0 };
 	struct ds5_desc_stream *out;
 	unsigned int first = st->fmt_first;
 	unsigned int count = st->fmt_count;
@@ -576,8 +575,7 @@ static int ds5_desc_build_stream(struct ds5 *state, struct ds5_desc *desc,
 			 out->formats ? " (duplicate stream)" : "");
 		return -EINVAL;
 	}
-	out->formats = kcalloc(count + DS5_DEPTH_FIXED, sizeof(*out->formats),
-			       GFP_KERNEL);
+	out->formats = kcalloc(count, sizeof(*out->formats), GFP_KERNEL);
 	if (!out->formats)
 		return -ENOMEM;
 
@@ -621,29 +619,6 @@ static int ds5_desc_build_stream(struct ds5 *state, struct ds5_desc *desc,
 		fmt->override_data_type = ds5_desc_pixfmt_map[slot].wire_dt;
 		fmt->resolutions = res;
 		fmt->n_resolutions = rec.res_count;
-		out->n_formats++;
-		if (st->stream_id == DS5_STREAM_DEPTH && !z16.res_count &&
-		    fmt->mbus_code == MEDIA_BUS_FMT_UYVY8_1X16)
-			z16 = rec;
-	}
-	/* The published Z16 once more under MEDIA_BUS_FMT_FIXED, listed first;
-	 * each entry owns its resolution array.
-	 */
-	if (DS5_DEPTH_FIXED && z16.res_count) {
-		struct ds5_resolution *res =
-			ds5_desc_build_resolutions(state, desc, n_fps, blob,
-						   tabs[RS_DESC_T_RESOLUTION],
-						   z16.res_first, z16.res_count);
-
-		if (IS_ERR(res))
-			return PTR_ERR(res);
-		memmove(out->formats + 1, out->formats,
-			out->n_formats * sizeof(*out->formats));
-		out->formats[0].mbus_code = MEDIA_BUS_FMT_FIXED;
-		out->formats[0].data_type = z16.src_data_type;
-		out->formats[0].override_data_type = GMSL_CSI_DT_YUV422_8;
-		out->formats[0].resolutions = res;
-		out->formats[0].n_resolutions = z16.res_count;
 		out->n_formats++;
 	}
 	return out->n_formats ? 0 : -EINVAL;
@@ -1462,16 +1437,14 @@ static void ds5_mark_channel_ctrls_dirty(struct ds5 *inst)
 #else
 static inline void ds5_mark_channel_fmts_dirty(struct ds5 *inst) { }
 
-static inline void ds5_mark_channel_ctrls_dirty(struct ds5 *inst)
+/* Only the Tegra VI calls back on a control ioctl. The reload holds the handler
+ * lock the re-sync needs, so elsewhere a work item runs it.
+ */
+static void ds5_mark_channel_ctrls_dirty(struct ds5 *inst)
 {
-#ifdef CONFIG_VIDEO_D4XX_IPU
-	/* No video-node ioctl to hang the re-sync on, and the reload holds the
-	 * handler lock it needs: run it from a work item.
-	 */
 	inst->ctrl_refresh_tries = 0;
 	schedule_delayed_work(&inst->ctrl_refresh,
 			      msecs_to_jiffies(DS5_CTRL_REFRESH_DELAY_MS));
-#endif
 }
 #endif
 
@@ -1568,12 +1541,12 @@ void ds5_desc_reload_after_reset(struct ds5 *state, u16 dev_type)
 	if (have_desc)
 		dev_info(&state->client->dev,
 			 "descriptor tables re-applied after HW reset (crc 0x%08x); nodes refreshed%s\n",
-			 crc, changed ? ", controls re-sync at next control ioctl" : "");
+			 crc, changed ? ", controls re-sync pending" : "");
 	else
 		dev_info(&state->client->dev,
 			 "built-in tables re-applied after HW reset (fw %x); nodes refreshed%s\n",
 			 state->fw_version,
-			 changed ? ", built-in controls at next control ioctl" : "");
+			 changed ? ", built-in controls pending" : "");
 }
 
 /* Module exit: the parsed tables outlive every instance, so they are freed

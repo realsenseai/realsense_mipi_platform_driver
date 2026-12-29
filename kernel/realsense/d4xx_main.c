@@ -1903,21 +1903,7 @@ static const struct ds5_resolution ds5_size_imu_extended_d58x_pixel_mode[] = {
 	},
 };
 
-/* The Z16 entry once more under MEDIA_BUS_FMT_FIXED, first so it is the default. */
-#if DS5_DEPTH_FIXED
-#define DS5_DEPTH_FIXED_FORMAT(sizes) {				\
-	.data_type = DS5_FW_DT_Z16,				\
-	.override_data_type = GMSL_CSI_DT_YUV422_8,		\
-	.mbus_code = MEDIA_BUS_FMT_FIXED,			\
-	.n_resolutions = ARRAY_SIZE(sizes),			\
-	.resolutions = sizes,					\
-},
-#else
-#define DS5_DEPTH_FIXED_FORMAT(sizes)
-#endif
-
 static const struct ds5_format ds5_depth_formats_d40x[] = {
-	DS5_DEPTH_FIXED_FORMAT(d40x_depth_sizes)
 	{
 		.data_type = DS5_FW_DT_Z16,		/* Z16 */
 		.override_data_type = GMSL_CSI_DT_YUV422_8,
@@ -1938,7 +1924,6 @@ static const struct ds5_format ds5_depth_formats_d40x[] = {
 };
 
 static const struct ds5_format ds5_depth_formats_d41x[] = {
-	DS5_DEPTH_FIXED_FORMAT(d41x_depth_sizes)
 	{
 		.data_type = DS5_FW_DT_Z16,		/* Z16 */
 		.override_data_type = GMSL_CSI_DT_YUV422_8,
@@ -1959,7 +1944,6 @@ static const struct ds5_format ds5_depth_formats_d41x[] = {
 };
 
 static const struct ds5_format ds5_depth_formats_d43x[] = {
-	DS5_DEPTH_FIXED_FORMAT(d43x_depth_sizes)
 	{
 		.data_type = DS5_FW_DT_Z16,		/* Z16 */
 		.override_data_type = GMSL_CSI_DT_YUV422_8,
@@ -2144,7 +2128,6 @@ static const struct ds5_resolution d58x_rgb_sizes[] = {
 };
 
 static const struct ds5_format ds5_depth_formats_d58x[] = {
-	DS5_DEPTH_FIXED_FORMAT(d58x_depth_sizes)
 	{
 		.data_type = DS5_FW_DT_Z16,		/* Z16 */
 		.override_data_type = GMSL_CSI_DT_YUV422_8,
@@ -2306,7 +2289,7 @@ void ds5_apply_builtin_tables(struct ds5 *state, u16 dev_type)
 			 __func__, dev_type);
 		sensor->formats = ds5_depth_formats_d43x;
 	}
-	sensor->n_formats = 1 + DS5_DEPTH_FIXED;
+	sensor->n_formats = 1;
 	sensor->mux_pad = DS5_MUX_PAD_DEPTH;
 
 	sensor = &state->ir.sensor;
@@ -9384,7 +9367,6 @@ static const struct v4l2_subdev_pad_ops ds5_mux_pad_ops = {
 #endif
 };
 
-#if defined(CONFIG_TEGRA_CAMERA_PLATFORM) || defined(CONFIG_VIDEO_D4XX_IPU)
 /* Scalars __v4l2_ctrl_modify_range() handles safely: it compares and resets
  * through p_s32, 4 bytes, so a U8 scalar keeps its range like an array does.
  */
@@ -9500,6 +9482,13 @@ static void ds5_ctrl_warn_shape(struct ds5 *state, const struct v4l2_ctrl *ctrl)
 		 ctrl->name, ctrl->id);
 }
 
+/* The flags a re-sync owns; the rest are the control core's. */
+#define DS5_CTRL_RECORD_FLAGS	(V4L2_CTRL_FLAG_DISABLED | \
+				 V4L2_CTRL_FLAG_READ_ONLY | \
+				 V4L2_CTRL_FLAG_WRITE_ONLY | \
+				 V4L2_CTRL_FLAG_VOLATILE | \
+				 V4L2_CTRL_FLAG_EXECUTE_ON_WRITE)
+
 /* Records installed: re-range the controls they describe, disable the rest,
  * register a record that has no control yet.
  */
@@ -9533,9 +9522,10 @@ static void ds5_ctrl_sync_to_desc(struct ds5 *state,
 		if (!ctrl->is_ptr)
 			ctrl->type = c->type;	/* INTEGER <-> relabelled U32 */
 		/* as registering the record would set them: its flags, plus
-		 * what the core adds to a button
+		 * what the core adds to a button; the core's other bits stay
 		 */
-		ctrl->flags = c->v4l2_flags;
+		ctrl->flags = (ctrl->flags & ~DS5_CTRL_RECORD_FLAGS) |
+			      c->v4l2_flags;
 		if (ctrl->type == V4L2_CTRL_TYPE_BUTTON)
 			ctrl->flags |= V4L2_CTRL_FLAG_WRITE_ONLY |
 				       V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
@@ -9663,7 +9653,7 @@ static void ds5_ctrl_sync_to_builtin(struct ds5 *state,
 static DEFINE_MUTEX(ds5_ctrl_refresh_lock);
 
 /* Re-sync controls after descriptor/SKU reload: under the VI's video_lock,
- * which excludes unregister, or on Intel from a work item that ds5_remove()
+ * which excludes unregister, or off Tegra from a work item that ds5_remove()
  * cancels. Handler locks are acquired inside the refresh;
  * the reload marks the channel after publishing its module-lifetime records.
  */
@@ -9682,7 +9672,7 @@ static void ds5_ctrl_refresh(struct ds5 *state)
 	/* The built-in set depends on the SKU; mid-reset it is not known yet */
 	if (READ_ONCE(state->ds5_dev->cached_device_type) ==
 	    DS5_DEVICE_TYPE_UNKNOWN) {
-#ifdef CONFIG_VIDEO_D4XX_IPU
+#ifndef CONFIG_TEGRA_CAMERA_PLATFORM
 		if (++state->ctrl_refresh_tries > DS5_CTRL_REFRESH_MAX_TRIES)
 			dev_warn(&state->client->dev,
 				 "camera not back from reset, controls not re-synced\n");
@@ -9735,7 +9725,7 @@ static void ds5_ctrl_refresh(struct ds5 *state)
 	mutex_unlock(&ds5_ctrl_refresh_lock);
 }
 
-#ifdef CONFIG_VIDEO_D4XX_IPU
+#ifndef CONFIG_TEGRA_CAMERA_PLATFORM
 static void ds5_ctrl_refresh_work(struct work_struct *work)
 {
 	ds5_ctrl_refresh(container_of(to_delayed_work(work), struct ds5,
@@ -9752,8 +9742,7 @@ static long ds5_mux_command(struct v4l2_subdev *sd, unsigned int cmd,
 	ds5_ctrl_refresh(state);
 	return 0;
 }
-#endif /* CONFIG_VIDEO_D4XX_IPU */
-#endif /* CONFIG_TEGRA_CAMERA_PLATFORM || CONFIG_VIDEO_D4XX_IPU */
+#endif
 
 static const struct v4l2_subdev_core_ops ds5_mux_core_ops = {
 	//.s_power = ds5_mux_set_power,
@@ -11235,7 +11224,7 @@ static int ds5_probe(struct i2c_client *c
 		goto e_regulator;
 	}
 
-#ifdef CONFIG_VIDEO_D4XX_IPU
+#ifndef CONFIG_TEGRA_CAMERA_PLATFORM
 	INIT_DELAYED_WORK(&state->ctrl_refresh, ds5_ctrl_refresh_work);
 #endif
 	state->role = DS5_ROLE_ANY;
@@ -11423,7 +11412,7 @@ static void ds5_remove(struct i2c_client *c)
 				state->ds5_dev->role_inst[role] = NULL;
 		mutex_unlock(&state->ds5_dev->lock);
 	}
-#ifdef CONFIG_VIDEO_D4XX_IPU
+#ifndef CONFIG_TEGRA_CAMERA_PLATFORM
 	/* The reload can no longer reach this instance to queue it again. */
 	cancel_delayed_work_sync(&state->ctrl_refresh);
 #endif

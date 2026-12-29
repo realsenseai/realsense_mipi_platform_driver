@@ -249,17 +249,8 @@ struct ds5_mux_subdev {
 
 struct ds5_dfu_status;
 
-/* Intel's userspace (mc-setup.sh, librealsense) tells depth from colour by a
- * MEDIA_BUS_FMT_FIXED entry listed first, the same Z16 as the UYVY8_1X16 one.
- */
-#ifdef CONFIG_VIDEO_D4XX_IPU
-#define DS5_DEPTH_FIXED		1
-#else
-#define DS5_DEPTH_FIXED		0
-#endif
-
-/* Intel's control re-sync polls a camera that is mid-reset this often, and
- * gives up on one that never comes back.
+/* Off Tegra the control re-sync polls a camera that is mid-reset this often,
+ * and gives up on one that never comes back.
  */
 #define DS5_CTRL_REFRESH_DELAY_MS	100
 #define DS5_CTRL_REFRESH_MAX_TRIES	300
@@ -281,7 +272,7 @@ struct ds5_dfu_dev {
 };
 
 struct ds5 {
-#ifdef CONFIG_VIDEO_D4XX_IPU
+#ifndef CONFIG_TEGRA_CAMERA_PLATFORM
 	struct delayed_work ctrl_refresh;
 	unsigned int ctrl_refresh_tries;
 #endif

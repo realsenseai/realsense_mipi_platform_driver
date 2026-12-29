@@ -531,10 +531,6 @@ helper, now defined whenever that header is absent rather than only in the
    the camera sends a record per accelerometer sample and one per gyro sample.
    Two records less than 1 ms apart get the same V4L2 `sequence`; librealsense
    does not use it for the IMU.
-4. The build emits one `-Wunused-function` for `ds5_ctrl_driver_owned()`: the
-   descriptor control-sync block is under `CONFIG_TEGRA_CAMERA_PLATFORM`, so
-   off-Tegra its only caller vanishes. Controls re-syncing after a DFU is
-   therefore Jetson-only for now.
 
 ## Layout
 
