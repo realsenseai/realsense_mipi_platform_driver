@@ -1,0 +1,52 @@
+Subject: [PATCH] maxim-serdes: allow the format of an idle stream to change
+
+- set_fmt was refused while any stream ran; refuse only a stream that runs
+- tell the capture driver when a serializer's camera unbinds, so its video nodes
+  drop the camera's controls before they are freed
+---
+--- a/drivers/media/i2c/maxim-serdes/max_des.c
++++ b/drivers/media/i2c/maxim-serdes/max_des.c
+@@ -2106,7 +2106,9 @@ static int max_des_set_fmt(struct v4l2_s
+ 	struct v4l2_mbus_framefmt *fmt;
+ 	int ret;
+ 
+-	if (format->which == V4L2_SUBDEV_FORMAT_ACTIVE && des->active)
++	/* Each stream has its own format: another one may be running */
++	if (format->which == V4L2_SUBDEV_FORMAT_ACTIVE && des->active &&
++	    (priv->streams_masks[format->pad] & BIT_ULL(format->stream)))
+ 		return -EBUSY;
+ 
+ 	/* No transcoding, source and sink formats must match. */
+--- a/drivers/media/i2c/maxim-serdes/max_ser.c
++++ b/drivers/media/i2c/maxim-serdes/max_ser.c
+@@ -13,6 +13,7 @@
+ #include <linux/module.h>
+ 
+ #include <media/mipi-csi2.h>
++#include <media/rs-ipu.h>
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-fwnode.h>
+@@ -524,7 +525,9 @@ static int max_ser_set_fmt(struct v4l2_s
+ 	struct v4l2_mbus_framefmt *fmt;
+ 	int ret;
+ 
+-	if (format->which == V4L2_SUBDEV_FORMAT_ACTIVE && ser->active)
++	/* Each stream has its own format: another one may be running */
++	if (format->which == V4L2_SUBDEV_FORMAT_ACTIVE && ser->active &&
++	    (priv->streams_masks[format->pad] & BIT_ULL(format->stream)))
+ 		return -EBUSY;
+ 
+ 	/* No transcoding, source and sink formats must match. */
+@@ -1898,9 +1901,11 @@ static void max_ser_notify_unbind(struct
+ 				  struct v4l2_subdev *subdev,
+ 				  struct v4l2_async_connection *base_asc)
+ {
++	struct max_ser_priv *priv = nf_to_priv(nf);
+ 	struct max_serdes_asc *asc = asc_to_max(base_asc);
+ 	struct max_serdes_source *source = asc->source;
+ 
++	v4l2_subdev_notify(&priv->sd, V4L2_DEVICE_NOTIFY_CAMERA_LEAVING, subdev);
+ 	source->sd = NULL;
+ }
+ 

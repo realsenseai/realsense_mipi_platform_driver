@@ -20,6 +20,8 @@ git -C "$TMP/src" submodule update -q --init --recursive
 for p in "$REPO"/intel/platform-patches/*.patch; do
 	patch -s -d "$TMP/src" -p1 -F0 --forward --no-backup-if-mismatch -i "$p" < /dev/null
 done
+# The RealSense media-bus codes: one header for this package and realsense-d4xx
+cp "$REPO/qcom/compat-include/media/rs-formats.h" "$TMP/src/include/media/"
 
 VERSION="$(sed -n 's/^PACKAGE_VERSION="\(.*\)"$/\1/p' "$TMP/src/dkms.conf")"
 DEST="${1:-/usr/src/ipu-camera-sensor-$VERSION}"

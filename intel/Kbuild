@@ -18,9 +18,5 @@ d4xx-y := d4xx_main.o d4xx_desc.o
 ccflags-y += -DCONFIG_VIDEO_D4XX_STREAMS
 
 # The RealSense private media-bus codes, force-included rather than patched
-# into the kernel's UAPI: the board keeps its stock kernel. Colour and IR stereo
-# take Intel's standard codes, which the IPU D4XX patches, mc-setup.sh and
-# librealsense key on; the wire data type is YUV422-8 either way.
-ccflags-y += -DMEDIA_BUS_FMT_RS_YUYV8_1X16=MEDIA_BUS_FMT_YUYV8_1X16
-ccflags-y += -DMEDIA_BUS_FMT_RS_Y8I_1X16=MEDIA_BUS_FMT_VYUY8_1X16
+# into the kernel's UAPI: the board keeps its stock kernel.
 ccflags-y += -include $(src)/compat-include/media/rs-formats.h
