@@ -154,6 +154,8 @@ v4l2-ctl -d /dev/video0 --list-formats-ext
 v4l2-ctl -d /dev/video0 --set-fmt-video=width=848,height=480,pixelformat='Z16 ' --set-parm=60
 v4l2-ctl -d /dev/video0 --stream-mmap --stream-count=150
 ```
+Sensors of other vendors are not affected: they are set up through the media controller (`media-ctl`, libcamera), as with Intel's own driver.
+
 A stream can be changed while the others run. Depth and IR come from the same sensors, so when both stream they must have the same size and frame rate.
 
 ## Metadata
@@ -179,7 +181,7 @@ v4l2-ctl -d /dev/video0 --set-ctrl=manual_laser_power=150
 - Each deserializer carries at most **4 streams** in pixel mode (the D457's mode).
 - When a stream starts or stops, a stream of the same camera that is already running can lose a few frames.
 - Stopping a stream can log `stream stop time out` and `stream close time out`: Intel's driver waits 200 ms for the queued image buffers to be filled, too short at low frame rates or with many buffers (8 at 30 fps). The stream still stops and starts again normally.
-- librealsense is not supported yet, and with it the `/dev/video-rs-*` names its udev rules give the nodes on Jetson and the RB3.
+- librealsense needs [PR #16361](https://github.com/realsenseai/librealsense/pull/16361), which is not merged yet. With it the nodes also get the `/dev/video-rs-*` names they have on Jetson and the RB3.
 - One camera per deserializer: the streams of a second one get no video nodes.
 - The serializers and cameras get their I2C addresses from the alias pools in the table (`i2c-atr`), not from fixed addresses as on Jetson. See *I2C addressing* on the design page *GMSL on Intel IPU Platforms*.
 

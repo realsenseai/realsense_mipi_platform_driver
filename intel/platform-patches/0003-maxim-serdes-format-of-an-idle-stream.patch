@@ -4,7 +4,7 @@ Subject: [PATCH] maxim-serdes: allow the format of an idle stream to change
 - tell the capture driver when a serializer's camera unbinds, so its video nodes
   drop the camera's controls before they are freed
 - carry the metadata line (DT 0x12) a camera sends on an image's virtual channel
-  along with that image, through the same pipe
+  along with that image, through the same pipe, unless it has a route of its own
 ---
 --- a/drivers/media/i2c/maxim-serdes/max_des.c
 +++ b/drivers/media/i2c/maxim-serdes/max_des.c
@@ -91,7 +91,27 @@ Subject: [PATCH] maxim-serdes: allow the format of an idle stream to change
  #include <media/v4l2-ctrls.h>
  #include <media/v4l2-device.h>
  #include <media/v4l2-fwnode.h>
-@@ -234,7 +235,7 @@ static int max_ser_route_to_hw(struct ma
+@@ -226,6 +227,19 @@ static int max_ser_tpg_route_to_hw(struc
+ 					      route->sink_pad);
+ }
+ 
++static bool max_ser_stream_is_routed(struct v4l2_subdev_state *state,
++				     u32 sink_pad, u32 sink_stream)
++{
++	struct v4l2_subdev_route *route;
++
++	for_each_active_route(&state->routing, route)
++		if (route->sink_pad == sink_pad &&
++		    route->sink_stream == sink_stream)
++			return true;
++
++	return false;
++}
++
+ static int max_ser_route_to_hw(struct max_ser_priv *priv,
+ 			       struct v4l2_subdev_state *state,
+ 			       struct v4l2_subdev_route *route,
+@@ -234,7 +248,7 @@ static int max_ser_route_to_hw(struct ma
  	struct max_ser *ser = priv->ser;
  	struct v4l2_mbus_frame_desc fd;
  	struct max_ser_phy *phy;
@@ -100,12 +120,12 @@ Subject: [PATCH] maxim-serdes: allow the format of an idle stream to change
  	int ret;
  
  	memset(hw, 0, sizeof(*hw));
-@@ -269,6 +270,18 @@ static int max_ser_route_to_hw(struct ma
+@@ -269,6 +283,20 @@ static int max_ser_route_to_hw(struct ma
  
  	hw->entry = fd.entry[i];
  
-+	/* Embedded data goes along with its image, but 8 bpp cannot share a pipe
-+	 * with more than 16
++	/* Embedded data that has no route of its own goes along with its image,
++	 * but 8 bpp cannot share a pipe with more than 16
 +	 */
 +	ret = max_serdes_get_fd_bpp(&hw->entry, &bpp);
 +	if (ret || bpp > 16)
@@ -113,13 +133,15 @@ Subject: [PATCH] maxim-serdes: allow the format of an idle stream to change
 +
 +	for (i = 0; i < fd.num_entries; i++)
 +		if (fd.entry[i].bus.csi2.dt == MIPI_CSI2_DT_EMBEDDED_8B &&
-+		    fd.entry[i].bus.csi2.vc == hw->entry.bus.csi2.vc)
++		    fd.entry[i].bus.csi2.vc == hw->entry.bus.csi2.vc &&
++		    !max_ser_stream_is_routed(state, route->sink_pad,
++					      fd.entry[i].stream))
 +			hw->entry.flags |= V4L2_MBUS_FRAME_DESC_FL_EMBEDDED;
 +
  	return 0;
  }
  
-@@ -524,7 +537,9 @@ static int max_ser_set_fmt(struct v4l2_s
+@@ -524,7 +552,9 @@ static int max_ser_set_fmt(struct v4l2_s
  	struct v4l2_mbus_framefmt *fmt;
  	int ret;
  
@@ -130,7 +152,7 @@ Subject: [PATCH] maxim-serdes: allow the format of an idle stream to change
  		return -EBUSY;
  
  	/* No transcoding, source and sink formats must match. */
-@@ -889,6 +904,19 @@ static int max_ser_set_routing(struct v4
+@@ -889,6 +919,19 @@ static int max_ser_set_routing(struct v4
  	return __max_ser_set_routing(sd, state, routing);
  }
  
@@ -150,7 +172,7 @@ Subject: [PATCH] maxim-serdes: allow the format of an idle stream to change
  static int max_ser_get_pipe_vcs_dts(struct max_ser_priv *priv,
  				    struct v4l2_subdev_state *state,
  				    struct max_ser_pipe *pipe,
-@@ -929,16 +957,10 @@ static int max_ser_get_pipe_vcs_dts(stru
+@@ -929,16 +972,10 @@ static int max_ser_get_pipe_vcs_dts(stru
  
  		*vcs |= BIT(vc);
  
@@ -171,7 +193,7 @@ Subject: [PATCH] maxim-serdes: allow the format of an idle stream to change
  	}
  
  	/*
-@@ -1022,6 +1044,8 @@ static int max_ser_get_pipe_mode(struct
+@@ -1022,6 +1059,8 @@ static int max_ser_get_pipe_mode(struct
  			return ret;
  
  		bpps |= BIT(bpp);
@@ -180,7 +202,7 @@ Subject: [PATCH] maxim-serdes: allow the format of an idle stream to change
  	}
  
  	ret = max_serdes_process_bpps(priv->dev, bpps, priv->double_bpps, &doubled_bpp);
-@@ -1898,9 +1922,11 @@ static void max_ser_notify_unbind(struct
+@@ -1898,9 +1937,11 @@ static void max_ser_notify_unbind(struct
  				  struct v4l2_subdev *subdev,
  				  struct v4l2_async_connection *base_asc)
  {
