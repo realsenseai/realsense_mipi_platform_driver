@@ -8310,9 +8310,6 @@ static int ds5_sensor_init(struct i2c_client *c, struct ds5 *state,
 		 name, i2c_adapter_id(c->adapter), c->addr);
 
 	sd->flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
-	/* The IPU video nodes carry no controls: these nodes do, with their events. */
-	if (IS_ENABLED(CONFIG_VIDEO_D4XX_IPU))
-		sd->flags |= V4L2_SUBDEV_FL_HAS_EVENTS;
 
 	pad->flags = MEDIA_PAD_FL_SOURCE;
 	entity->obj_type = MEDIA_ENTITY_TYPE_V4L2_SUBDEV;
@@ -9823,8 +9820,10 @@ static int ds5_mux_register(struct i2c_client *c, struct ds5 *state)
 	return v4l2_async_register_subdev(&state->mux.sd.subdev);
 }
 
-#ifdef CONFIG_VIDEO_D4XX_IPU
-/* The camera's MIPI TX lane count, from its endpoint (ACPI mipi-img-data-lanes). */
+#ifndef CONFIG_TEGRA_CAMERA_PLATFORM
+/* The camera's MIPI TX lane count, from its endpoint: DT data-lanes or ACPI
+ * mipi-img-data-lanes.
+ */
 static u16 ds5_endpoint_lanes(struct ds5 *state)
 {
 	struct v4l2_fwnode_endpoint ep = { .bus_type = V4L2_MBUS_CSI2_DPHY };
@@ -9896,10 +9895,8 @@ static int ds5_hw_init(struct i2c_client *c, struct ds5 *state)
 
 #ifdef CONFIG_TEGRA_CAMERA_PLATFORM
 	n_lanes = state->mux.sd.numlanes;
-#elif defined(CONFIG_VIDEO_D4XX_IPU)
-	n_lanes = ds5_endpoint_lanes(state);
 #else
-	n_lanes = 2;
+	n_lanes = ds5_endpoint_lanes(state);
 #endif
 
 	ret = ds5_write(state, DS5_MIPI_LANE_NUMS, n_lanes - 1);
@@ -9928,23 +9925,6 @@ static int ds5_hw_init(struct i2c_client *c, struct ds5 *state)
 	return ret;
 }
 
-/* A camera that kept power across a driver reload may still be streaming:
- * start from all four streams stopped, as Intel's driver does.
- */
-static void ds5_stop_all_streams(struct ds5 *state)
-{
-	static const u16 ids[] = {
-		DS5_STREAM_DEPTH, DS5_STREAM_IR, DS5_STREAM_RGB, DS5_STREAM_IMU,
-	};
-	unsigned int i;
-
-	for (i = 0; i < ARRAY_SIZE(ids); i++) {
-		if (ds5_write(state, DS5_START_STOP_STREAM, DS5_STREAM_STOP | ids[i]))
-			dev_warn(&state->client->dev, "stream %u stop failed\n", ids[i]);
-		msleep(50);
-	}
-}
-
 static int ds5_mux_init(struct i2c_client *c, struct ds5 *state)
 {
 	struct v4l2_subdev *sd = &state->mux.sd.subdev;
@@ -9963,11 +9943,6 @@ static int ds5_mux_init(struct i2c_client *c, struct ds5 *state)
 	sd->flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
 	entity->obj_type = MEDIA_ENTITY_TYPE_V4L2_SUBDEV;
 	entity->function = MEDIA_ENT_F_CAM_SENSOR;
-	/* The bridge the camera's four sensors feed, as in Intel's driver */
-	if (IS_ENABLED(CONFIG_VIDEO_D4XX_IPU)) {
-		sd->flags |= V4L2_SUBDEV_FL_HAS_EVENTS;
-		entity->function = MEDIA_ENT_F_VID_IF_BRIDGE;
-	}
 
 	pads[0].flags = MEDIA_PAD_FL_SOURCE;
 	for (i = 1, pad = pads + 1; i < ARRAY_SIZE(state->mux.pads); i++, pad++)
@@ -11330,8 +11305,6 @@ static int ds5_probe(struct i2c_client *c
 				(state->fw_version >> 8) & 0xff, state->fw_version & 0xff,
 				(state->fw_build >> 8) & 0xff, state->fw_build & 0xff);
 
-		if (IS_ENABLED(CONFIG_VIDEO_D4XX_IPU))
-			ds5_stop_all_streams(state);
 		ret = ds5_v4l_init(c, state);
 	}
 	if (ret < 0)
