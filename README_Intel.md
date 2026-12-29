@@ -166,7 +166,7 @@ The format is `D4XX` in buffers of 255 bytes, as on Jetson. A metadata buffer ha
 v4l2-ctl -d /dev/video0 --stream-mmap --stream-count=300 &
 v4l2-ctl -d /dev/video24 --stream-mmap --stream-count=100 --stream-to=depth-md.bin
 ```
-The IMU and the IR calibration format `Y12I` have no metadata.
+The IMU has no metadata node. With the IR calibration format `Y12I` the metadata buffers are empty (`bytesused` is 0).
 
 ## Controls
 The camera's controls are on the video node of the stream they belong to:

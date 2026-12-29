@@ -1091,7 +1091,7 @@ An application needs only the video node, as on Jetson:
  
 --- /dev/null
 +++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-meta.c
-@@ -0,0 +1,382 @@
+@@ -0,0 +1,414 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Metadata nodes: the embedded data a camera sends with an image */
 +
@@ -1163,12 +1163,37 @@ An application needs only the video node, as on Jetson:
 + * The firmware stream's side
 + */
 +
++static struct meta_buffer *meta_next_buffer(struct ipu7_isys_meta *meta)
++{
++	struct meta_buffer *buf;
++	unsigned long flags;
++
++	spin_lock_irqsave(&meta->lock, flags);
++	buf = list_first_entry_or_null(&meta->buffers, struct meta_buffer,
++				       list);
++	if (buf)
++		list_del(&buf->list);
++	spin_unlock_irqrestore(&meta->lock, flags);
++
++	return buf;
++}
++
++static void meta_buffer_done(struct meta_buffer *buf, unsigned int bytes,
++			     u64 ns, u32 sequence, bool ok)
++{
++	vb2_set_plane_payload(&buf->vb.vb2_buf, 0, bytes);
++	buf->vb.vb2_buf.timestamp = ns;
++	buf->vb.sequence = sequence;
++	buf->vb.field = V4L2_FIELD_NONE;
++	vb2_buffer_done(&buf->vb.vb2_buf,
++			ok ? VB2_BUF_STATE_DONE : VB2_BUF_STATE_ERROR);
++}
++
 +static void meta_ready(struct ipu7_isys_stream *stream,
 +		       struct ipu7_insys_resp *info)
 +{
 +	struct ipu7_isys_meta *meta = stream->meta;
 +	struct meta_buffer *buf;
-+	unsigned long flags;
 +	void *slot, *data;
 +	u32 offset, sequence;
 +	u64 ns;
@@ -1185,13 +1210,7 @@ An application needs only the video node, as on Jetson:
 +	/* The IPU does not snoop the CPU's caches */
 +	clflush_cache_range(slot, META_STRIDE);
 +
-+	spin_lock_irqsave(&meta->lock, flags);
-+	buf = list_first_entry_or_null(&meta->buffers, struct meta_buffer,
-+				       list);
-+	if (buf)
-+		list_del(&buf->list);
-+	spin_unlock_irqrestore(&meta->lock, flags);
-+
++	buf = meta_next_buffer(meta);
 +	if (buf) {
 +		/* The image of this frame gets the same two */
 +		ipu7_isys_sof_stamp(meta->av, stream,
@@ -1200,18 +1219,31 @@ An application needs only the video node, as on Jetson:
 +		data = vb2_plane_vaddr(&buf->vb.vb2_buf, 0);
 +		memcpy(data, slot, META_LINE);
 +		memset(data + META_LINE, 0, META_BYTES - META_LINE);
-+		vb2_set_plane_payload(&buf->vb.vb2_buf, 0, META_BYTES);
-+		buf->vb.vb2_buf.timestamp = ns;
-+		buf->vb.sequence = sequence;
-+		buf->vb.field = V4L2_FIELD_NONE;
-+		vb2_buffer_done(&buf->vb.vb2_buf,
-+				IA_GOFO_MSG_ERR_IS_OK(info->error_info) ?
-+				VB2_BUF_STATE_DONE : VB2_BUF_STATE_ERROR);
++		meta_buffer_done(buf, META_BYTES, ns, sequence,
++				 IA_GOFO_MSG_ERR_IS_OK(info->error_info));
 +	}
 +
 +	/* A frame that brings no metadata must not repeat this one's */
 +	memset(slot, 0, META_STRIDE);
 +	clflush_cache_range(slot, META_STRIDE);
++}
++
++/* An image of @av is done. If its format brings no metadata, the metadata node
++ * still gets an empty buffer for it, as on Jetson: librealsense waits for one.
++ */
++void ipu7_isys_meta_image_done(struct ipu7_isys_video *av,
++			       struct ipu7_isys_stream *stream, u64 ns,
++			       u32 sequence, bool ok)
++{
++	struct ipu7_isys_meta *meta = av->meta;
++	struct meta_buffer *buf;
++
++	if (!meta || stream->meta == meta)
++		return;
++
++	buf = meta_next_buffer(meta);
++	if (buf)
++		meta_buffer_done(buf, 0, ns, sequence, ok);
 +}
 +
 +/* Add the metadata pin to the stream of @av, whose own pin is already there */
@@ -1476,7 +1508,7 @@ An application needs only the video node, as on Jetson:
 +}
 --- /dev/null
 +++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-meta.h
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,30 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef IPU7_ISYS_META_H
 +#define IPU7_ISYS_META_H
@@ -1502,6 +1534,9 @@ An application needs only the video node, as on Jetson:
 +			       struct ipu7_insys_stream_cfg *cfg);
 +void ipu7_isys_meta_fw_frame_pin(struct ipu7_isys_stream *stream,
 +				 struct ipu7_insys_buffset *set, u32 buf_id);
++void ipu7_isys_meta_image_done(struct ipu7_isys_video *av,
++			       struct ipu7_isys_stream *stream, u64 ns,
++			       u32 sequence, bool ok);
 +
 +#endif /* IPU7_ISYS_META_H */
 --- a/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-queue.h
@@ -1591,6 +1626,16 @@ An application needs only the video node, as on Jetson:
  
  	vbuf->vb2_buf.timestamp = ns;
  	vbuf->sequence = sequence;
+@@ -1138,6 +1147,9 @@ void ipu7_isys_queue_buf_ready(struct ip
+ 		spin_unlock_irqrestore(&aq->lock, flags);
+ 
+ 		ipu7_isys_buf_calc_sequence_time(ib, time);
++		ipu7_isys_meta_image_done(ipu7_isys_queue_to_video(aq),
++					  stream, vb->timestamp, buf->sequence,
++					  IA_GOFO_MSG_ERR_IS_OK(info->error_info));
+ 
+ #ifdef CONFIG_VIDEO_INTEL_IPU7_ISYS_RESET
+ 		if (!IA_GOFO_MSG_ERR_IS_OK(info->error_info)){
 --- a/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-subdev.c
 +++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-subdev.c
 @@ -10,6 +10,7 @@
