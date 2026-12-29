@@ -2,9 +2,11 @@
 
 # D4XX MIPI on Intel® IPU platforms
 The RealSense™ MIPI platform driver enables the user to control and stream RealSense™ 3D MIPI cameras.
-On Intel® platforms it builds as a DKMS package (`realsense-d4xx`) on top of Intel's IPU platform package (`ipu-camera-sensor`, from the [Intel MIPI CSI Camera Reference Driver](https://github.com/intel/Intel-MIPI-CSI-Camera-Reference-Driver)).
+On Intel® platforms it comes as two DKMS packages, built on a build machine and installed on the board: `realsense-ipu`, Intel's IPU and GMSL drivers with our changes, and `realsense-d4xx`, the camera driver.
 
-> **Status:** run on one board so far, an AAEON CEXD-INTRBL (Panther Lake, IPU75XA, MAX96724) with Ubuntu 24.04, kernel 7.0 and one D457: depth, colour, IR and IMU stream together, each from its own video node. IPU8 uses the same capture driver and is untested. **IPU6EPMTL does not work yet**: it has a separate capture driver, which lacks these changes. Several cameras are untested. To fall back to Intel's own D457 driver, install Intel's package from its repository, unpatched, and do not install `realsense-d4xx`.
+> Note: the board keeps its own kernel. The packages build for it on the board, without downloading anything, and replace its V4L2 core, media controller and IPU modules.
+
+> **Status:** run on one board so far, an AAEON CEXD-INTRBL (Panther Lake, IPU75XA, MAX96724) with Ubuntu 24.04, kernel 7.0 and one D457: depth, colour, IR and IMU stream together, each from its own video node. IPU8 uses the same capture driver and is untested. **IPU6EPMTL does not work yet**: it has a separate capture driver, which lacks these changes. Several cameras are untested.
 
 The system shall include:
 * Intel® platform with an IPU6EPMTL, IPU75XA or IPU8 image processing unit
@@ -17,136 +19,122 @@ The system shall include:
 | Canonical 6.17 (HWE) | 24.04 | supported |
 | Canonical 7.0 | 24.04 (HWE), 26.04 | supported |
 | Intel BKC 6.18 | 24.04, 26.04 | needs a kernel rebuild with `CONFIG_I2C_ATR` |
-| Intel BKC 6.12 | 24.04 | not supported: no `CONFIG_I2C_ATR`, so Intel's package skips the GMSL SerDes drivers |
+| Intel BKC 6.12 | 24.04 | not supported: no `CONFIG_I2C_ATR`, so the GMSL SerDes drivers are left out |
 
-CI builds both packages against Ubuntu 6.17 and 7.0 and Intel BKC 6.12 and 6.18 (`.github/workflows/build-intel.yml`).
-
-> Note: The camera tables are Intel's reference tables for Intel's reference boards. For any other board, the table must be edited to match the actual wiring.
+CI builds the packages and installs them on each of these kernels (`.github/workflows/build-intel.yml`).
 
 ### Links
 - RealSense™ camera driver for GMSL* interface [Front Page](./README.md)
 - NVIDIA® Jetson AGX Orin™ board setup - AGX Orin™ [JetPack 6.2](./README_JP6.2.md) setup guide
 - Driver API manual page [Driver API page](./README_driver.md)
-- Intel's ACPI table guide - [kernelspace.md](https://github.com/intel/Intel-MIPI-CSI-Camera-Reference-Driver/blob/3b718f4178/doc/acpi/kernelspace.md)
+- Qualcomm® RB3 Gen 2 setup guide - [RB3](./README_RB3.md)
 
 ## Intel® platform setup
 
-Install Ubuntu and the kernel from the table above, and make sure the board boots. **Turn off every camera-related BIOS setting**: the cameras are described by an SSDT table (below), and the BIOS camera method conflicts with it. Leave the IPU itself enabled. On the AAEON CEXD-INTRBL, set *Camera1* and *Camera2* to disabled and keep *IPU Device* enabled.
+Install Ubuntu and a kernel from the table above, and make sure the board boots. In the BIOS:
+* **Turn off every camera setting.** A camera table (below) describes the cameras, and the BIOS settings conflict with it. On the AAEON CEXD-INTRBL, set *Camera1* and *Camera2* to disabled.
+* Leave the IPU enabled (*IPU Device* on the AAEON board).
+* **Turn off Secure Boot.** With it on, the kernel ignores camera tables.
 
-If Intel's older package `intel-mipi-gmsl-dkms` is installed, remove it and reboot: it replaces the same kernel modules.
+On the board, install DKMS, the kernel's headers and the V4L2 tools:
 ```
-dpkg -l | grep intel-mipi-gmsl
-sudo apt-get purge intel-mipi-gmsl-dkms
-sudo reboot
+sudo apt-get update
+sudo apt-get install -y build-essential dkms v4l-utils linux-headers-$(uname -r)
 ```
-
-Check that the kernel has `i2c-atr`, which the GMSL SerDes drivers need:
+Check that the kernel has `i2c-atr`, which the GMSL SerDes drivers need. Expected: `CONFIG_I2C_ATR=m` or `=y`.
 ```
 grep CONFIG_I2C_ATR /boot/config-$(uname -r)
 ```
-Expected: `CONFIG_I2C_ATR=m` or `=y`.
 
 ## Build environment prerequisites
-All builds run on the target itself, against its running kernel.
+On an x86-64 Ubuntu build machine:
 ```
-sudo apt-get install -y build-essential dkms git kmod patch wget xz-utils cpio acpica-tools v4l-utils linux-headers-$(uname -r)
-```
-`acpica-tools` must provide iasl 20250807 or newer (`iasl -v`). Ubuntu 24.04 ships an older one, so build it there:
-```
-sudo apt-get install -y flex bison
-git clone --depth 1 --branch 20251212 https://github.com/acpica/acpica.git
-make -C acpica iasl
-sudo install acpica/generate/unix/bin/iasl /usr/local/bin/
+sudo apt-get install -y git build-essential flex bison m4 patch kmod cpio dpkg-dev
 ```
 
+## Build the driver packages
 ```
 git clone --branch dev --single-branch https://github.com/realsenseai/realsense_mipi_platform_driver.git
 cd realsense_mipi_platform_driver
+./build_all_intel.sh
+```
+The first run downloads Intel's drivers, the few kernel source files they patch, and, if the machine's `iasl` is too old, the ACPI compiler (about 1 minute, 450 MB in `sources_intel/`); later runs reuse them. If the machine has the headers of a supported kernel, the build also compiles the drivers as a check. The modules that run are built on the board.
+
+Build output in `images/intel/`:
+```
+realsense-ipu-dkms_<version>_all.deb     Intel's IPU, V4L2 core and GMSL drivers with our changes
+realsense-d4xx-dkms_<version>_all.deb    d4xx, the camera tables and realsense-acpi-apply
 ```
 
-## Build and install Intel's IPU platform package
-`intel/platform-stage.sh` clones Intel's package at the commit `realsense-d4xx` is built against, into `/usr/src/ipu-camera-sensor-<version>`. It provides the IPU6/IPU7 drivers, the streams-API V4L2 core, ipu-bridge, ipu-acpi and the maxim-serdes GMSL drivers. The script applies `intel/platform-patches/` on top: Intel's own `d4xx.ko` is left out, since `realsense-d4xx` provides it, the package keeps its `Module.symvers` for the `realsense-d4xx` build, and the IPU7 capture driver and the GMSL drivers set up a camera's streams themselves, so its video nodes work as on Jetson.
+## Install on the board
+Copy the two `.deb` files to the board, then on the board:
 ```
-sudo intel/platform-stage.sh
-sudo dkms add ipu-camera-sensor/0.1
-sudo dkms build ipu-camera-sensor/0.1
-sudo dkms install ipu-camera-sensor/0.1 --force
+sudo apt-get install ./realsense-ipu-dkms_<version>_all.deb ./realsense-d4xx-dkms_<version>_all.deb
 ```
-`dkms add` downloads the running kernel's media sources (about 150 MB, cached in `/usr/src`) to patch the V4L2 core.
+This builds the modules for every installed kernel that has headers (about a minute each). DKMS builds them again when Ubuntu installs a newer kernel of a supported series.
 
-To remove it:
-```
-sudo dkms remove ipu-camera-sensor/0.1 --all
-sudo rm -rf /usr/src/ipu-camera-sensor-0.1
-```
+If Intel's own camera drivers are installed, the installation stops and prints the command that removes them: they replace the same kernel modules.
 
-## Build and install realsense-d4xx
-Build it after the platform package: it links against the V4L2 core that package installs, and the build stops with a message if that package has not been built for the running kernel.
+## Select the camera table
+A camera table (an ACPI SSDT) tells the kernel how the cameras are wired to the board. List the tables, choose one and reboot:
 ```
-sudo intel/dkms-stage.sh
-# prints: /usr/src/realsense-d4xx-<version> (<version>)
-sudo dkms add realsense-d4xx/<version>
-sudo dkms build realsense-d4xx/<version>
-sudo dkms install realsense-d4xx/<version>
+realsense-acpi-apply --list
+sudo realsense-acpi-apply ipu7_max96724_rs_d457_cexd-intrbl_linkA
+sudo reboot
 ```
-`<version>` is the driver's `MODULE_VERSION` (e.g. `1.0.8.18`).
-
-To remove it:
-```
-sudo dkms remove realsense-d4xx/<version> --all
-sudo rm -rf /usr/src/realsense-d4xx-<version>
-```
-
-## Camera table (SSDT)
-Intel's D457 reference tables are in `intel/acpi/`:
 
 | Table | Platform | Deserializers |
 |---|---|---|
-| `intel/acpi/ipu6/max9296_rs_d457.asl` | IPU6EPMTL | two MAX9296A |
-| `intel/acpi/ipu7/max96724_rs_d457.asl` | IPU75XA | two MAX96724, four D457 each |
-| `intel/acpi/ipu8/max96724_rs_d457.asl` | IPU8 | two MAX96724 |
+| `ipu7_max96724_rs_d457_cexd-intrbl_linkA` | AAEON CEXD-INTRBL (IPU75XA) | one MAX96724, one D457 on GMSL link A |
+| `ipu7_max96724_rs_d457` | Intel's IPU75XA reference board | two MAX96724, four D457 each |
+| `ipu8_max96724_rs_d457` | Intel's IPU8 reference board | two MAX96724 |
+| `ipu6_max9296_rs_d457` | Intel's IPU6EPMTL reference board | two MAX9296A |
 
-`intel/acpi/ipu7/max96724_rs_d457_cexd-intrbl_linkA.asl` is the IPU75XA table edited for the AAEON CEXD-INTRBL with one D457 on GMSL link A of the first MAX96724. It is also an example of what changes for another board: the I2C bus, the deserializer's output PHY and the links.
+`sudo realsense-acpi-apply --status` shows the chosen table and whether the kernel runs with it. `sudo realsense-acpi-apply --remove` takes it out again.
 
-1. Copy the table for your platform and edit it to match the board: I2C bus path and deserializer address, IPU MIPI port, PHY type, and the links that have a camera. The defines are documented in the table's header and in Intel's [kernelspace.md](https://github.com/intel/Intel-MIPI-CSI-Camera-Reference-Driver/blob/3b718f4178/doc/acpi/kernelspace.md#reference-asl-source-files). Keep the copy next to the `_*.asl` templates it includes.
+**The table must match the board.** If it lists a camera that is not connected, no camera gets video nodes.
 
-   To find the I2C bus, look for the deserializer (`0x27` for a MAX96724) on each *DesignWare* adapter of `i2cdetect -l`, then read that adapter's ACPI path, e.g. for `i2c-0`:
+### A table for another board
+The tables are in `intel/acpi/<ipu6|ipu7|ipu8>/`. Copy the one for your platform within its folder, keeping `_rs_d457` in the name (`max96724_rs_d457_<board>_<links>.asl`), edit it and build again: the new table is then in the package. `max96724_rs_d457_cexd-intrbl_linkA.asl` next to `max96724_rs_d457.asl` shows a complete example.
+
+There is one `Device (DESn)` block per deserializer. Set these values in it:
+
+| Value | Meaning | Where to find it |
+|---|---|---|
+| `DES_I2C_BUS` | the I2C controller the deserializer is on, e.g. `"\\_SB.PC00.I2C0"` | detect it, below |
+| `DES_I2C_ADDR` | its I2C address: `0x0027` for a MAX96724, `0x0048` for a MAX9296A | detect it, below |
+| `DES_TO_MIPI_PORT` | the IPU MIPI port its output is wired to, 0 to 5 | schematic, or *MIPI Port* in the BIOS |
+| `DES_INTERNAL_PHY` | which of its outputs is wired, plus 4: 4 to 7 for PHY0 to PHY3 | schematic, or *Rotation* / 90 + 4 in the BIOS |
+| `DES_PHY_TYPE` | 0 for C-PHY, 1 for D-PHY | schematic, or *PhyConfiguration* in the BIOS |
+| `DES_LANES` | data lanes of that output, 2 or 4 | schematic, or *Ppr Value* in the BIOS |
+
+The BIOS camera pages, where a board has them, often hold the vendor's values: note them before turning the cameras off.
+
+Inside the block there is one `// Channel` part per GMSL link. Keep the parts of the links that have a camera and delete the others whole, from the first `#define` to the last `#undef`. `DESCH_LINK_NUM` is the link: 0 for A, 1 for B, 2 for C, 3 for D. Leave the rest of a part as it is: it is the same for every D457. If the board has one deserializer, delete the second `Device` block.
+
+To detect the I2C bus, look for the deserializer's address on each *DesignWare* adapter of `i2cdetect -l`, then read that adapter's ACPI path. For `i2c-0`:
 ```
 sudo modprobe i2c-dev
 sudo i2cdetect -y -r 0
 P=$(readlink -f /sys/bus/i2c/devices/i2c-0 | grep -oE '0000:00:[0-9a-f]+\.[0-9]')
 cat /sys/bus/pci/devices/$P/firmware_node/path
 ```
-   `\_SB_.PC00.I2C0` is written `"\\_SB.PC00.I2C0"` in the table. The IPU MIPI port, the PHY type and the deserializer's output PHY cannot be detected: take them from the board's schematic or its vendor.
-2. Compile it into an early-initrd image:
-```
-intel/acpi/build-ssdt.sh intel/acpi/ipu7/max96724_rs_d457.asl ~/ssdt
-```
-3. Load it at boot:
-```
-sudo cp ~/ssdt/img_ssdt.img /boot
-echo 'GRUB_EARLY_INITRD_LINUX_CUSTOM="img_ssdt.img"' | sudo tee /etc/default/grub.d/ssdt.cfg
-sudo update-grub
-```
-4. Reboot
-```
-sudo reboot
-```
-To unload the table, remove `/etc/default/grub.d/ssdt.cfg`, run `sudo update-grub` and reboot.
+`\_SB_.PC00.I2C0` is written `"\\_SB.PC00.I2C0"` in the table.
 
-## Verify the setup
-The table is loaded:
+To try a table without building the packages again, compile it with `intel/acpi/build-ssdt.sh <table>.asl` (iasl 20250807 or newer; the build leaves one in `sources_intel/acpica/generate/unix/bin/`, given as `IASL=<path>`), copy the `.img` file to the board and give it to `realsense-acpi-apply`.
+
+## Verify driver loaded
+The table is loaded, and the streams of the D457 are on video nodes (`4 camera streams on video nodes`):
 ```
-sudo dmesg | grep "SSDT ACPI table found in initrd"
-```
-The drivers are loaded, the D457 probed, and its streams are on video nodes (`4 camera streams on video nodes`):
-```
-lsmod | grep -E "i2c_atr|max_serdes|d4xx|intel_ipu"
-modinfo d4xx | grep -E "^(version|filename)"
+sudo realsense-acpi-apply --status
 sudo dmesg | grep -E "d4xx|camera streams"
 ```
-`modinfo` must show the `realsense-d4xx` version and a path under `updates/dkms`.
-If a camera in the table is missing on the board, no camera gets video nodes: fix the table first.
+The loaded modules must be the DKMS builds; each pair must match:
+```
+for m in d4xx intel_ipu7_isys max_serdes videodev; do
+    echo "$m loaded=$(cat /sys/module/$m/srcversion) installed=$(modinfo -F srcversion $m)"
+done
+```
 
 ## Stream
 Each stream has its own video node, ready after boot. With the first camera on the deserializer at IPU MIPI port 0:
@@ -191,6 +179,13 @@ v4l2-ctl -d /dev/video0 --set-ctrl=manual_laser_power=150
 - Each deserializer carries at most **4 streams** in pixel mode (the D457's mode).
 - When a stream starts or stops, a stream of the same camera that is already running can lose a few frames.
 - Stopping a stream can log `stream stop time out` and `stream close time out`: Intel's driver waits 200 ms for the queued image buffers to be filled, too short at low frame rates or with many buffers (8 at 30 fps). The stream still stops and starts again normally.
-- librealsense is not supported yet.
+- librealsense is not supported yet, and with it the `/dev/video-rs-*` names its udev rules give the nodes on Jetson and the RB3.
 - One camera per deserializer: the streams of a second one get no video nodes.
 - The serializers and cameras get their I2C addresses from the alias pools in the table (`i2c-atr`), not from fixed addresses as on Jetson. See *I2C addressing* on the design page *GMSL on Intel IPU Platforms*.
+
+## Uninstall
+```
+sudo realsense-acpi-apply --remove
+sudo apt-get remove realsense-d4xx-dkms realsense-ipu-dkms
+sudo reboot
+```

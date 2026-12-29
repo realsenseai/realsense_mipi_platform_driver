@@ -14,7 +14,7 @@ An application needs only the video node, as on Jetson:
 ---
 --- a/dkms.conf
 +++ b/dkms.conf
-@@ -89,12 +89,6 @@ PATCH_MATCH[$j]="^(6.1[8])"
+@@ -85,12 +85,6 @@ PATCH_MATCH[$j]="^(6.1[8])"
  PATCH[$((++j))]="7.0/0063-media-mc-Add-INTERNAL-pad-flag.patch"
  PATCH_MATCH[$j]="^(7\.[03])"
  

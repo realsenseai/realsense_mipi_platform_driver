@@ -1,13 +1,13 @@
 # d4xx for Intel IPU platforms (RSDEV-17056), built out of tree by DKMS.
 #
-# dkms-stage.sh copies the driver sources from kernel/realsense/ beside this
+# build_all_intel.sh copies the driver sources from kernel/realsense/ beside this
 # file. It is built without our SerDes code: maxim-serdes sets up the link.
 
-# The V4L2 core on the board is ipu-camera-sensor's, not the kernel's own: link
+# The V4L2 core on the board is realsense-ipu's, not the kernel's own: link
 # against the Module.symvers that package keeps (dkms.conf passes it).
 ifeq ($(filter clean,$(MAKECMDGOALS)),)
 ifeq ($(wildcard $(KBUILD_EXTRA_SYMBOLS)),)
-$(error realsense-d4xx: no ipu-camera-sensor Module.symvers for this kernel; build that package first (README_Intel.md))
+$(error realsense-d4xx: no realsense-ipu Module.symvers for this kernel; build that package first (README_Intel.md))
 endif
 endif
 

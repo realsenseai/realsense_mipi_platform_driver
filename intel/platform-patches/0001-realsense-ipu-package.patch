@@ -1,0 +1,121 @@
+Subject: [PATCH] realsense: package it as realsense-ipu
+
+- d4xx.ko is left out: realsense-d4xx provides it, linked against this package's
+  V4L2 core, so POST_BUILD keeps each kernel's Module.symvers
+- nothing is downloaded on the board: the kernel media sources of every series
+  are in the package (build_all_intel.sh puts them there)
+- 0069 per series, since those sources are of one release each
+- 7.3 is dropped: untested, and its sources are not in the package
+---
+--- a/Makefile
++++ b/Makefile
+@@ -68,7 +68,6 @@ export CONFIG_VIDEO_MAX9296A=m
+ endif
+ endif
+ export CONFIG_MEDIA_CONTROLLER=m
+-export CONFIG_VIDEO_D4XX=m
+ 
+ # Define config macros for conditional compilation in ipu-acpi.c
+ # IS_ENABLED() checks for CONFIG_XXX or CONFIG_XXX_MODULE
+--- a/dkms.conf
++++ b/dkms.conf
+@@ -1,5 +1,5 @@
+-PACKAGE_NAME="ipu-camera-sensor"
+-PACKAGE_VERSION="0.1"
++PACKAGE_NAME="realsense-ipu"
++PACKAGE_VERSION="@VERSION@"
+ VERSION_SUFFIX="${PACKAGE_VERSION}"
+ 
+ MAKE="make KERNELRELEASE=$kernelver DRIVER_VERSION_SUFFIX='${VERSION_SUFFIX}' KERNEL_SRC=$kernel_source_dir"
+@@ -7,24 +7,21 @@ CLEAN="make KERNELRELEASE=$kernelver KER
+ 
+ AUTOINSTALL="yes"
+ 
+-BUILD_EXCLUSIVE_KERNEL="^(6\.(12|17|18)([-.+].*|[a-z].*)?|7\.(0|3)([-.+].*|[a-z].*)?)$"
++BUILD_EXCLUSIVE_KERNEL="^(6\.(12|17|18)|7\.0)([-.+].*|[a-z].*)?$"
+ KERNEL_VER=$(echo "$kernelver" | sed -E 's/^([0-9]+).*/\1/')
+ KERNEL_PATCH=$(echo "$kernelver" | sed -E 's/^[0-9]+\.([0-9]+).*/\1/')
+ 
+ MODULE_PATH="drivers/media/i2c"
+ MODULE_DEST="/kernel/drivers/media/i2c/"
+ 
+-POST_ADD="script/dkms-kernel-source.sh"
+ POST_INSTALL="script/dkms-post-install.sh"
+ POST_REMOVE="script/dkms-post-remove.sh ${PACKAGE_NAME} ${kernelver}"
++POST_BUILD="script/dkms-keep-symvers.sh ${kernelver} ${arch}"
+ 
+ j=0
+ 
+ # Patches for supported kernels
+ 
+-# V4L2 core patches
+-POST_ADD+=" drivers/media/v4l2-core"
+-
+ # V4L2 core patches for 6.17
+ PATCH[$j]="6.17/0004-dkms-v4l2-core-makefile-adaptation.patch"
+ PATCH_MATCH[$j]="^(6.1[7])"
+@@ -42,9 +39,8 @@ PATCH[$((++j))]="6.18/0005-drivers-media
+ PATCH_MATCH[$j]="^(6.1[8])"
+ PATCH[$((++j))]="6.18/0009-dkms-disable-tuner-build-in-v4l2-core.patch"
+ PATCH_MATCH[$j]="^(6.1[8])"
+-PATCH[$((++j))]="0069-media-v4l2-async-register-subdev-sensor-api.patch"
+-# Apply to 6.18.x where x < 52 and to all 7.0 kernels.
+- PATCH_MATCH[$j]="^(6\.18([-+].*|[a-z].*)?|6\.18\.([0-9]|[1-4][0-9]|5[0-1])([-.+].*|[a-z].*)?|7\.0([-.+].*|[a-z].*)?)$"
++PATCH[$((++j))]="6.18/0069-media-v4l2-async-register-subdev-sensor-api.patch"
++PATCH_MATCH[$j]="^(6.1[8])"
+ 
+ # V4L2 core patches for 7.0 & 7.3
+ PATCH[$((++j))]="7.0/0004-dkms-v4l2-core-makefile-adaptation.patch"
+@@ -53,6 +49,8 @@ PATCH[$((++j))]="7.0/0005-drivers-media-
+ PATCH_MATCH[$j]="^(7\.[03])"
+ PATCH[$((++j))]="7.0/0009-dkms-disable-tuner-build-in-v4l2-core.patch"
+ PATCH_MATCH[$j]="^(7\.[03])"
++PATCH[$((++j))]="7.0/0069-media-v4l2-async-register-subdev-sensor-api.patch"
++PATCH_MATCH[$j]="^(7\.0)"
+ PATCH[$((++j))]="0052-module-version-conditional-symbol-namespace.patch"
+ PATCH_MATCH[$j]="^(6.1[278]|7\.[03])"
+ PATCH[$((++j))]="0053-ipu6-isys-disable-src_pad-validation-for-dkms.patch"
+@@ -80,7 +78,6 @@ PATCH_MATCH[$j]="^(6.1[78]|7\.[03])"
+ PATCH[$((++j))]="0070-media-ipu7-add-MODULE_FIRMWARE-for-initramfs.patch"
+ PATCH_MATCH[$j]="^(6.1[78]|7\.[03])"
+ 
+-POST_ADD+=" drivers/media/mc include/uapi/linux/media.h"
+ PATCH[$((++j))]="6.17/0063-media-mc-Add-INTERNAL-pad-flag.patch"
+ PATCH_MATCH[$j]="^(6.1[7])"
+ PATCH[$((++j))]="6.18/0063-media-mc-Add-INTERNAL-pad-flag.patch"
+@@ -213,7 +210,6 @@ DEST_MODULE_LOCATION[$i]="/updates"
+ STRIP[$i]=no
+ 
+ if [ "$KERNEL_VER" -eq 6 ] && [ "$KERNEL_PATCH" -eq 12 ]; then
+-POST_ADD+=" drivers/media/pci/intel/Kconfig drivers/media/pci/intel/Makefile drivers/media/pci/intel/ipu-bridge.c"
+ PATCH[$((++j))]="6.12/0039-ipu-bridge-port-to-bkc.patch"
+ PATCH_MATCH[$j]="^(6.1[2]-intel)"
+ PATCH[$((++j))]="6.12/0040-ipu-bridge-makefile.patch"
+@@ -248,7 +244,6 @@ BUILT_MODULE_LOCATION[$i]="ipu7-drivers/
+ DEST_MODULE_LOCATION[$i]="/updates"
+ STRIP[$i]=no
+ 
+-POST_ADD+=" drivers/media/pci/intel/Kconfig drivers/media/pci/intel/Makefile drivers/media/pci/intel/ipu-bridge.c"
+ 
+ # Version-specific ipu-bridge patches and modules
+ if [ "$KERNEL_PATCH" -eq 17 ]; then
+@@ -327,8 +322,3 @@ else
+ fi
+ 
+ fi
+-
+-BUILT_MODULE_NAME[$((++i))]="d4xx"
+-BUILT_MODULE_LOCATION[$i]="drivers/media/i2c"
+-DEST_MODULE_LOCATION[$i]="/updates"
+-STRIP[$i]=no
+--- /dev/null
++++ b/script/dkms-keep-symvers.sh
+@@ -0,0 +1,8 @@
++#!/bin/bash
++# SPDX-License-Identifier: GPL-2.0
++# Keep this build's Module.symvers beside its modules: realsense-d4xx links
++# against the V4L2 core this package installs, not the kernel's own.
++set -e
++dest="../$1/$2"
++[ -d "$dest" ] || exit 0
++cp Module.symvers "$dest/Module.symvers"

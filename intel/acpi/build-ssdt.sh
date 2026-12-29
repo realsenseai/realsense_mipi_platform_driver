@@ -1,21 +1,20 @@
 #!/bin/bash
-# Compile a camera SSDT and pack it as an early-initrd ACPI table upgrade (RSDEV-17056).
+# Compile a camera table (SSDT) and pack it as an early initrd, the form the kernel takes an ACPI
+# table in at boot (RSDEV-17056). realsense-acpi-apply sets the image up on the board.
 #
-#   intel/acpi/build-ssdt.sh <table.asl> [outdir]   default outdir: .
+#   intel/acpi/build-ssdt.sh <table.asl> [image]     default image: ./<table>.img
 #
-# Writes <outdir>/<table>.aml and <outdir>/img_ssdt.img. To load it at boot:
-#   sudo cp <outdir>/img_ssdt.img /boot
-#   echo 'GRUB_EARLY_INITRD_LINUX_CUSTOM="img_ssdt.img"' | sudo tee /etc/default/grub.d/ssdt.cfg
-#   sudo update-grub
+# IASL names the compiler, 20250807 or newer (build_all_intel.sh builds one when needed).
 set -euo pipefail
 
-[ $# -ge 1 ] || { sed -n '4p' "$0" >&2; exit 1; }
+[ $# -ge 1 ] || { sed -n '5p' "$0" >&2; exit 1; }
 ASL="$(realpath "$1")"
-OUT="$(realpath -m "${2:-.}")"
 NAME="$(basename "$ASL" .asl)"
+IMG="$(realpath -m "${2:-$NAME.img}")"
+IASL="${IASL:-iasl}"
 
 # Intel's floor for its tables (script/acpi/gen_ssdt.sh at the pinned commit).
-IASL_VERSION="$(iasl -v 2>&1 | grep -oE '[0-9]{8}' | head -n1)"
+IASL_VERSION="$("$IASL" -v 2>&1 | grep -oE '[0-9]{8}' | head -n1)" || true
 if [ -z "$IASL_VERSION" ] || [ "$IASL_VERSION" -lt 20250807 ]; then
 	echo "iasl ${IASL_VERSION:-not found}: need 20250807 or newer" >&2
 	exit 1
@@ -23,13 +22,11 @@ fi
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-mkdir -p "$OUT" "$TMP/kernel/firmware/acpi"
+mkdir -p "$(dirname "$IMG")" "$TMP/kernel/firmware/acpi"
 
 # The tables Include() their templates by bare name, so compile from their directory.
-(cd "$(dirname "$ASL")" && iasl -p "$TMP/$NAME" "$ASL")
-[ -f "$TMP/$NAME.aml" ] || { echo "iasl wrote no $NAME.aml" >&2; exit 1; }
+(cd "$(dirname "$ASL")" && "$IASL" -p "$TMP/kernel/firmware/acpi/$NAME" "$ASL")
+[ -f "$TMP/kernel/firmware/acpi/$NAME.aml" ] || { echo "iasl wrote no $NAME.aml" >&2; exit 1; }
 
-cp "$TMP/$NAME.aml" "$OUT/"
-cp "$TMP/$NAME.aml" "$TMP/kernel/firmware/acpi/"
-(cd "$TMP" && find kernel | cpio -H newc --create --quiet) > "$OUT/img_ssdt.img"
-echo "$OUT/$NAME.aml $OUT/img_ssdt.img"
+(cd "$TMP" && find kernel | cpio -H newc --create --quiet) > "$IMG"
+echo "$IMG"
