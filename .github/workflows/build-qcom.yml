@@ -1,0 +1,33 @@
+name: Build QCOM noble
+
+on:
+  push:
+    branches:
+    - master
+    - dev
+  pull_request:
+    branches: ['**']
+
+permissions: read-all
+
+jobs:
+  build:
+
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 #v3
+    - name: install build dependencies
+      run: sudo apt-get update && sudo apt-get install -y build-essential bc wget flex bison libssl-dev device-tree-compiler
+    - name: setup workspace
+      run: ./setup_workspace_qcom.sh
+    - name: apply patches
+      run: ./apply_patches_qcom.sh
+    - name: build
+      run: ./build_all_qcom.sh
+    - name: keep the DKMS packages
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 #v4
+      with:
+        name: realsense-dkms-qcom-noble
+        path: images/qcom-noble/dkms/*.deb
+        if-no-files-found: error
