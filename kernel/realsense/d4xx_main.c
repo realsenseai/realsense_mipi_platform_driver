@@ -799,6 +799,7 @@ static inline struct ds5_sensor *ds5_role_sensor(struct ds5 *state,
 }
 
 static int ds5_hw_init(struct i2c_client *c, struct ds5 *state);
+static int d500_refresh_product_id_locked(struct ds5 *state);
 
 /* Compares major.minor.patch (fw_build's high byte); refreshed on DFU and HW reset. */
 static inline bool ds5_fw_at_least(struct ds5 *state, u32 fw_ver)
@@ -4113,10 +4114,34 @@ static void ds5_v4l2_ctrl_set_disabled(struct v4l2_ctrl *ctrl, bool disabled)
 		clear_bit(0, &ctrl->flags);
 }
 
+/* Caller holds ds5_dev->lock across the descriptor lookup. */
+static bool d500_has_device_mode_locked(const struct ds5_sensor *depth)
+{
+	unsigned int i;
+
+	if (!depth->desc_ctrls)
+		return true; /* Built-in D58x controls include Device Mode. */
+	for (i = 0; i < depth->n_desc_ctrls; i++)
+		if (depth->desc_ctrls[i].cid == D500_CAMERA_CID_DEVICE_MODE)
+			return true;
+	return false;
+}
+
 static int d500_refresh_device_mode(struct ds5 *state, bool boot_mode)
 {
 	u32 mode;
 	int ret;
+
+	/* Without a selector, firmware owns the published control set.
+	 * Older switchable cameras publish both modes' controls at once.
+	 */
+	mutex_lock(&state->ds5_dev->lock);
+	if (!d500_has_device_mode_locked(&state->depth.sensor)) {
+		state->ds5_dev->device_mode_valid = false;
+		mutex_unlock(&state->ds5_dev->lock);
+		return 0;
+	}
+	mutex_unlock(&state->ds5_dev->lock);
 
 	ret = d500_get_device_mode(state, &mode);
 	mutex_lock(&state->ds5_dev->lock);
@@ -4657,6 +4682,13 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 	dev_info(&state->client->dev,
 		"%s(): GMSL link recovered (device type 0x%04x)\n",
 		__func__, dev_type);
+	if (dev_type == DS5_DEVICE_TYPE_D58X) {
+		ret = d500_refresh_product_id_locked(state);
+		if (ret)
+			dev_warn(&state->client->dev,
+				 "%s(): cannot refresh D585 PID after reset (%d)\n",
+				 __func__, ret);
+	}
 
 	/* 8. Verify device is operational by reading firmware version */
 	ret = ds5_read(state, DS5_FW_VERSION, &state->fw_version);
@@ -4758,7 +4790,7 @@ static int ds5_hw_reset_with_recovery(struct ds5 *state)
 
 /* --- Descriptor-published controls: generic executors ---------------------
  * docs/camera-control-descriptor.md §12.3. A control the camera published is
- * operated from its record alone; the four that keep driver code are the
+ * operated from its record alone; the three that keep driver code are the
  * switch arms in ds5_s_ctrl()/ds5_g_volatile_ctrl(), reached by ds5_ctrl_hooked().
  */
 
@@ -4872,8 +4904,7 @@ static bool ds5_ctrl_driver_owned(u32 cid)
 /* Controls that keep driver code (§10.1). Their records register from the
  * blob, but every read and write takes the existing switch arm, which is the
  * hook: hw_reset sequences the SerDes link and the driver's own lifecycle,
- * erb/ewb carry a librealsense payload convention, 2c_ae_policy gates on
- * boot-time device mode.
+ * erb/ewb carry a librealsense payload convention.
  */
 static bool ds5_ctrl_hooked(u32 cid)
 {
@@ -4881,7 +4912,6 @@ static bool ds5_ctrl_hooked(u32 cid)
 	case DS5_CAMERA_CID_HW_RESET:
 	case DS5_CAMERA_CID_ERB:
 	case DS5_CAMERA_CID_EWB:
-	case D500_CAMERA_CID_DUAL_RGB_AE_POLICY:
 		return true;
 	default:
 		return false;
@@ -5307,7 +5337,7 @@ static int ds5_s_ctrl(struct v4l2_ctrl *ctrl)
 		return ret;
 	}
 	/* A control the camera published is operated from its record; the
-	 * four hooked ones are served by their switch arms below.
+	 * three hooked ones are served by their switch arms below.
 	 */
 	desc_ctrl = ds5_ctrl_record(state, sensor, ctrl->id);
 	if (desc_ctrl && !ds5_ctrl_hooked(ctrl->id)) {
@@ -5784,12 +5814,6 @@ unlock_dpp:
 			ret = d500_set_device_mode(state, ctrl->val);
 		break;
 	case D500_CAMERA_CID_DUAL_RGB_AE_POLICY:
-		if (desc_ctrl &&
-		    (ctrl->val < desc_ctrl->min || ctrl->val > desc_ctrl->max ||
-		     (desc_ctrl->menu_mask & BIT(ctrl->val)))) {
-			ret = -ERANGE;
-			break;
-		}
 		if (is_depth &&
 		    READ_ONCE(state->ds5_dev->cached_device_type) ==
 			    DS5_DEVICE_TYPE_D58X)
@@ -5886,13 +5910,14 @@ static int ds5_get_calibration_data(struct ds5 *state, enum table_id id,
 	return 0;
 }
 
-static int ds5_gvd(struct ds5 *state, unsigned char *data, u32 buf_len)
+/* Caller holds hwmc_lock, including the reset recovery path. */
+static int ds5_gvd_locked(struct ds5 *state, unsigned char *data, u32 buf_len)
 {
 	u16 length = 0;
 	int ret;
 
-	ret = ds5_hwmc_xfer(state, sizeof(gvd), &gvd, data, buf_len,
-			    &length, false, false);
+	ret = ds5_hwmc_xfer_locked(state, sizeof(gvd), &gvd, data, buf_len,
+				   &length, false, false);
 	if (ret)
 		return ret;
 	/* Native GVD controls have a fixed product-specific size. Do not expose
@@ -5903,6 +5928,45 @@ static int ds5_gvd(struct ds5 *state, unsigned char *data, u32 buf_len)
 	if (memcmp(data, &gvd.opcode, sizeof(gvd.opcode)))
 		return -EBADMSG;
 	return 0;
+}
+
+static int ds5_gvd(struct ds5 *state, unsigned char *data, u32 buf_len)
+{
+	int ret;
+
+	mutex_lock(&state->ds5_dev->hwmc_lock);
+	ret = ds5_gvd_locked(state, data, buf_len);
+	mutex_unlock(&state->ds5_dev->hwmc_lock);
+	return ret;
+}
+
+static int d500_refresh_product_id_locked(struct ds5 *state)
+{
+	unsigned char *data;
+	u16 pid;
+	int ret = -ENOMEM;
+
+	data = kzalloc(DS5_GVD_LEN_D5XX, GFP_KERNEL);
+	if (!data)
+		goto out;
+	ret = ds5_gvd_locked(state, data, DS5_GVD_LEN_D5XX);
+	if (ret)
+		goto out;
+
+	pid = data[D585_GVD_PID_OFFSET] |
+	      (data[D585_GVD_PID_OFFSET + 1] << 8);
+	if (!pid || pid == 0xffff) {
+		ret = -ENODATA;
+		goto out;
+	}
+
+	/* Keep the last valid hardware PID for reset recovery and ESYNC. */
+	WRITE_ONCE(state->ds5_dev->d585_product_id, pid);
+	dev_info(&state->client->dev, "%s(): D585 PID 0x%04x\n",
+		 __func__, pid);
+out:
+	kfree(data);
+	return ret;
 }
 
 static int ds5_g_volatile_ctrl_impl(struct ds5 *state, struct v4l2_ctrl *ctrl,
@@ -6279,10 +6343,6 @@ static int ds5_g_volatile_ctrl_impl(struct ds5 *state, struct v4l2_ctrl *ctrl,
 			u32 policy;
 
 			ret = d500_get_ae_policy(state, &policy);
-			if (!ret && desc_ctrl &&
-			    (policy < desc_ctrl->min || policy > desc_ctrl->max ||
-			     (desc_ctrl->menu_mask & BIT(policy))))
-				ret = -EBADMSG;
 			if (!ret)
 				*ctrl->p_new.p_s32 = policy;
 		}
@@ -7697,8 +7757,6 @@ static bool ds5_ctrl_hooked_shape_ok(const struct ds5_desc_ctrl *c)
 	switch (c->cid) {
 	case DS5_CAMERA_CID_HW_RESET:
 		return c->type == V4L2_CTRL_TYPE_BUTTON;
-	case D500_CAMERA_CID_DUAL_RGB_AE_POLICY:
-		return c->type == V4L2_CTRL_TYPE_MENU;
 	case DS5_CAMERA_CID_ERB:
 		return c->type == V4L2_CTRL_TYPE_U8 &&
 		       c->elems == ds5_ctrl_erb.dims[0];
@@ -7776,7 +7834,6 @@ static const struct {
 	size_t slot;	/* offset of the pointer in struct ds5_ctrls */
 } ds5_ctrl_stored_tbl[] = {
 	{ DS5_CAMERA_CID_SYNC_MODE, offsetof(struct ds5_ctrls, sync_mode) },
-	{ D500_CAMERA_CID_DEVICE_MODE, offsetof(struct ds5_ctrls, device_mode) },
 	{ D500_CAMERA_CID_DUAL_RGB_AE_POLICY,
 	  offsetof(struct ds5_ctrls, dual_rgb_ae_policy) },
 	{ D500_CAMERA_CID_PASSIVE_DEPTH,
@@ -8051,9 +8108,8 @@ static void ds5_ctrl_add_builtin(struct ds5 *state, struct ds5_ctrls *ctrls,
 	if (sid == DEPTH_SID) {
 		ctrls->sync_mode = v4l2_ctrl_new_custom(hdl, &ds5_ctrl_sync_mode, sensor);
 		if (is_d58x) {
-			ctrls->device_mode =
-				v4l2_ctrl_new_custom(hdl, &ds5_ctrl_device_mode_d58x,
-						     sensor);
+			v4l2_ctrl_new_custom(hdl, &ds5_ctrl_device_mode_d58x,
+					     sensor);
 			ctrls->dual_rgb_ae_policy =
 				v4l2_ctrl_new_custom(hdl,
 						     &ds5_ctrl_dual_rgb_ae_policy_d58x,
@@ -10593,9 +10649,7 @@ static void d500_adjust_device_mode_controls(struct i2c_client *client,
 {
 	int ret;
 
-	if (!state->ctrls.device_mode ||
-	    READ_ONCE(state->ds5_dev->cached_device_type) !=
-		    DS5_DEVICE_TYPE_D58X)
+	if (READ_ONCE(state->ds5_dev->cached_device_type) != DS5_DEVICE_TYPE_D58X)
 		return;
 
 	ret = d500_refresh_device_mode(state, true);
@@ -10668,8 +10722,8 @@ static int ds5_v4l_init(struct i2c_client *c, struct ds5 *state)
 	/* Per-SKU fixups of the built-in controls, after ds5_mux_init() has
 	 * registered them. A camera that published its own carries the sync
 	 * mode mask and the SKU differences in the blob, so those two passes
-	 * would only overwrite it; the device-mode refresh is boot state the
-	 * 2c_ae_policy hook needs either way.
+	 * would only overwrite it. Switchable cameras can still publish
+	 * controls for both modes, so check for a selector separately.
 	 */
 	if (!state->depth.sensor.desc_ctrls)
 		ds5_adjust_sync_mode_control(c, state);
@@ -11148,26 +11202,17 @@ static int ds5_probe(struct i2c_client *c
 		goto e_chardev;
 	}
 
-	if (rec_state == DS5_DEVICE_TYPE_D58X &&
-	    !READ_ONCE(state->ds5_dev->d585_product_id)) {
-		unsigned char *gvd_data = kzalloc(DS5_GVD_LEN_D5XX, GFP_KERNEL);
-
-		if (gvd_data) {
-			ret = ds5_gvd(state, gvd_data, DS5_GVD_LEN_D5XX);
-			if (ret) {
-				dev_warn(&c->dev,
-					 "%s(): cannot cache D585 PID from GVD (%d)\n",
-					 __func__, ret);
-			} else {
-				u16 pid = gvd_data[D585_GVD_PID_OFFSET] |
-					  (gvd_data[D585_GVD_PID_OFFSET + 1] << 8);
-
-				WRITE_ONCE(state->ds5_dev->d585_product_id, pid);
-				dev_info(&c->dev, "%s(): D585 PID 0x%04x\n",
-					 __func__, pid);
-			}
-			kfree(gvd_data);
-		}
+	if (rec_state == DS5_DEVICE_TYPE_D58X) {
+		mutex_lock(&state->ds5_dev->hwmc_lock);
+		/* A sibling probe may have populated the PID while we waited. */
+		ret = 0;
+		if (!state->ds5_dev->d585_product_id)
+			ret = d500_refresh_product_id_locked(state);
+		mutex_unlock(&state->ds5_dev->hwmc_lock);
+		if (ret)
+			dev_warn(&c->dev,
+				 "%s(): cannot cache D585 PID from GVD (%d)\n",
+				 __func__, ret);
 	}
 
 	/* Do not use the early-return macros while holding maintenance_sem. */
