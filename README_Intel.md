@@ -31,7 +31,13 @@ CI builds the packages and installs them on each of these kernels (`.github/work
 
 ## Intel® platform setup
 
-Install Ubuntu and a kernel from the table above, and make sure the board boots. In the BIOS:
+Install Ubuntu with a kernel from the table above, and make sure the board boots. Ubuntu Desktop 24.04.5 comes with kernel 7.0. Ubuntu Server 24.04 comes with 6.8, which is not supported: install 7.0 on it and reboot:
+```
+sudo apt-get update
+sudo apt-get install -y linux-generic-hwe-24.04
+sudo reboot
+```
+In the BIOS:
 * **Turn off every camera setting.** A camera table (below) describes the cameras, and the BIOS settings conflict with it. On the AAEON CEXD-INTRBL, set *Camera1* and *Camera2* to disabled.
 * Leave the IPU enabled (*IPU Device* on the AAEON board).
 * **Turn off Secure Boot.** With it on, the kernel ignores camera tables.
@@ -44,6 +50,10 @@ sudo apt-get install -y build-essential dkms v4l-utils linux-headers-$(uname -r)
 Check that the kernel has `i2c-atr`, which the GMSL SerDes drivers need. Expected: `CONFIG_I2C_ATR=m` or `=y`.
 ```
 grep CONFIG_I2C_ATR /boot/config-$(uname -r)
+```
+Give your user access to the cameras, which a user logged in over SSH does not have otherwise, then log out and in again:
+```
+sudo usermod -aG video $USER
 ```
 
 ## Build environment prerequisites
@@ -177,11 +187,41 @@ v4l2-ctl -d /dev/video0 --list-ctrls
 v4l2-ctl -d /dev/video0 --set-ctrl=manual_laser_power=150
 ```
 
+## librealsense
+librealsense finds the camera by the `/dev/video-rs-*` names, the same as on Jetson and the RB3, which its udev rules create. Intel support is in [PR #16361](https://github.com/realsenseai/librealsense/pull/16361), not merged yet. On the board:
+```
+sudo apt-get install -y git cmake build-essential libssl-dev libusb-1.0-0-dev libudev-dev pkg-config \
+    libgtk-3-dev libglfw3-dev libgl1-mesa-dev libglu1-mesa-dev
+git clone https://github.com/realsenseai/librealsense.git
+cd librealsense
+git fetch origin pull/16361/head && git checkout FETCH_HEAD
+./scripts/setup_udev_rules.sh
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j$(nproc)
+sudo cmake --install build && sudo ldconfig
+```
+`setup_udev_rules.sh` asks to remove the cameras: leave a MIPI camera connected and press Enter. Then:
+```
+ls -l /dev/video-rs-*
+rs-enumerate-devices -s
+realsense-viewer
+```
+
+## Update the camera firmware
+With librealsense installed and nothing streaming, give `rs-fw-update` a signed D4xx image. It takes about 200 s:
+```
+rs-fw-update -f <signed image>.bin
+```
+Keep the board powered until it ends.
+
+## Update the driver
+Install the new packages as in *Install on the board* and reboot. The camera table stays selected.
+
 ### Known issues
 - Each deserializer carries at most **4 streams** in pixel mode (the D457's mode).
 - When a stream starts or stops, a stream of the same camera that is already running can lose a few frames.
 - Stopping a stream can log `stream stop time out` and `stream close time out`: Intel's driver waits 200 ms for the queued image buffers to be filled, too short at low frame rates or with many buffers (8 at 30 fps). The stream still stops and starts again normally.
-- librealsense needs [PR #16361](https://github.com/realsenseai/librealsense/pull/16361), which is not merged yet. With it the nodes also get the `/dev/video-rs-*` names they have on Jetson and the RB3.
+- `media-ctl` of Ubuntu 24.04 (1.26) shows `0 routes` on kernel 7.0 although the streams are routed. Streaming and librealsense do not depend on it.
 - One camera per deserializer: the streams of a second one get no video nodes.
 - The serializers and cameras get their I2C addresses from the alias pools in the table (`i2c-atr`), not from fixed addresses as on Jetson. See *I2C addressing* on the design page *GMSL on Intel IPU Platforms*.
 
