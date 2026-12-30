@@ -165,7 +165,6 @@ struct ds5_ctrls {
 		struct v4l2_ctrl *query_sub_stream;
 		struct v4l2_ctrl *set_sub_stream;
 		struct v4l2_ctrl *sync_mode;
-		struct v4l2_ctrl *device_mode;
 		struct v4l2_ctrl *dual_rgb_ae_policy;
 		struct v4l2_ctrl *passive_depth;
 		struct v4l2_ctrl *minz;
@@ -338,7 +337,7 @@ struct ds5_dev {
 	* read still returns 0.
 	*/
 	u16 cached_device_type;
-	u16 d585_product_id;
+	u16 d585_product_id; /* Last known PID for hardware recovery and ESYNC. */
 
 	/* Camera-resident format descriptor, parsed once per camera. Written
 	 * under lock before any subdev registers; the tables it points at live
