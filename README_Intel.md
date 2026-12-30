@@ -38,9 +38,9 @@ sudo apt-get install -y linux-generic-hwe-24.04
 sudo reboot
 ```
 In the BIOS:
-* **Turn off every camera setting.** A camera table (below) describes the cameras, and the BIOS settings conflict with it. On the AAEON CEXD-INTRBL, set *Camera1* and *Camera2* to disabled.
-* Leave the IPU enabled (*IPU Device* on the AAEON board).
-* **Turn off Secure Boot.** With it on, the kernel ignores camera tables.
+* **Turn off the BIOS's own camera entries.** The camera table (below) describes the cameras, and these entries describe the same hardware a second time. On the AAEON CEXD-INTRBL, set *Camera1* and *Camera2* on the *System I/O* page to disabled. Its factory entries (*Custom HID* `INTC031M`) did no harm when left on. Entries edited for a D457 (`INTC10CD`) make the camera appear 20 s late at every boot, with `cannot communicate with D4XX` in the log, and *Optimized Defaults* (F3) does not clear them.
+* Leave the IPU enabled (*IPU Device* on the AAEON board, enabled by default).
+* **Leave Secure Boot off**, or turn it off. With it on, the kernel ignores camera tables. It is off by default on the AAEON board.
 
 On the board, install DKMS, the kernel's headers and the V4L2 tools:
 ```
