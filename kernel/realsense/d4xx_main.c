@@ -3613,9 +3613,12 @@ static int d500_set_device_mode(struct ds5 *state, u32 mode)
 	return ret;
 }
 
-static int d500_get_ae_policy(struct ds5 *state, u32 *policy)
+static int d500_get_ae_policy(struct ds5 *state, const struct ds5_desc_ctrl *desc,
+			      u32 *policy)
 {
+	u16 pid;
 	u8 value;
+	int attempt;
 	int ret;
 
 	if (!policy)
@@ -3629,15 +3632,27 @@ static int d500_get_ae_policy(struct ds5 *state, u32 *policy)
 	if (ret)
 		return ret;
 
-	ret = ds5_raw_read(state, D500_DUAL_RGB_AE_XU_BASE,
-			   &value, sizeof(value));
-	if (ret)
-		return ret;
-	if (value > D500_2C_AE_POLICY_HYBRID)
-		return -EBADMSG;
+	for (attempt = 0; attempt < 2; attempt++) {
+		ret = ds5_raw_read(state, D500_DUAL_RGB_AE_XU_BASE,
+				   &value, sizeof(value));
+		if (ret)
+			return ret;
+		if (value <= D500_2C_AE_POLICY_HYBRID &&
+		    (!desc || (value >= desc->min && value <= desc->max &&
+			       !(desc->menu_mask & BIT(value))))) {
+			*policy = value;
+			return 0;
+		}
 
-	*policy = value;
-	return 0;
+		/* Active mode is already 2C. The probe PID can still be 3C
+		 * after switching modes without reloading the driver.
+		 */
+		pid = READ_ONCE(state->ds5_dev->d585_product_id);
+		if (attempt || (pid != D585_2C_PROTO_PID && pid != D585_3C_PROTO_PID))
+			break;
+		usleep_range(10000, 11000);
+	}
+	return -EBADMSG;
 }
 
 static int d500_set_ae_policy(struct ds5 *state, u32 policy)
@@ -6122,11 +6137,7 @@ static int ds5_g_volatile_ctrl_impl(struct ds5 *state, struct v4l2_ctrl *ctrl,
 			    DS5_DEVICE_TYPE_D58X) {
 			u32 policy;
 
-			ret = d500_get_ae_policy(state, &policy);
-			if (!ret && desc_ctrl &&
-			    (policy < desc_ctrl->min || policy > desc_ctrl->max ||
-			     (desc_ctrl->menu_mask & BIT(policy))))
-				ret = -EBADMSG;
+			ret = d500_get_ae_policy(state, desc_ctrl, &policy);
 			if (!ret)
 				*ctrl->p_new.p_s32 = policy;
 		}
