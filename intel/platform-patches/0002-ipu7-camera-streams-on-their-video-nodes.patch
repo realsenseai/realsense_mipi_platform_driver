@@ -5,7 +5,8 @@ An application needs only the video node, as on Jetson:
   order; no other sensor's routes, links or formats are touched
 - S_FMT, S_PARM and the ENUM ioctls on such a node act on the camera's stream
 - the node carries the camera's controls, taken at open and dropped when the
-  camera unbinds (0003 tells it)
+  camera unbinds (0003 tells it), and a read-only "Sensor" control with the name
+  of the stream's subdevice, by which librealsense's rs-enum.sh names the node
 - a node that is routed to another sensor afterwards is set up through the
   subdevices, as any other node
 - its formats are a table of their own, so Intel's D4XX rows, which also changed
@@ -176,7 +177,7 @@ An application needs only the video node, as on Jetson:
  	struct list_head requests;
 --- /dev/null
 +++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-camera.c
-@@ -0,0 +1,867 @@
+@@ -0,0 +1,896 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Video nodes of a camera that sends several streams over GMSL (RealSense
@@ -682,6 +683,33 @@ An application needs only the video node, as on Jetson:
 +	v4l2_ctrl_handler_init(&av->ctrl_handler, 0);
 +}
 +
++/* The camera and stream of a node, as "D4XX depth 16-0010" */
++#define CAMERA_CID_SENSOR	(V4L2_CID_USER_BASE + 0x1f04)
++
++static const struct v4l2_ctrl_config camera_sensor_ctrl = {
++	.id = CAMERA_CID_SENSOR,
++	.name = "Sensor",
++	.type = V4L2_CTRL_TYPE_STRING,
++	.flags = V4L2_CTRL_FLAG_READ_ONLY,
++	.max = sizeof_field(struct v4l2_subdev, name) - 1,
++	.step = 1,
++};
++
++static int camera_name_sensor(struct ipu7_isys_video *av,
++			      const struct v4l2_subdev *sensor)
++{
++	struct v4l2_ctrl *ctrl;
++
++	ctrl = v4l2_ctrl_find(&av->ctrl_handler, CAMERA_CID_SENSOR);
++	if (!ctrl)
++		ctrl = v4l2_ctrl_new_custom(&av->ctrl_handler,
++					    &camera_sensor_ctrl, NULL);
++	if (!ctrl)
++		return av->ctrl_handler.error;
++
++	return v4l2_ctrl_s_ctrl_string(ctrl, sensor->name);
++}
++
 +static void camera_take_controls(struct ipu7_isys_video *av)
 +{
 +	struct media_device *mdev = &av->isys->media_dev;
@@ -694,6 +722,8 @@ An application needs only the video node, as on Jetson:
 +		ret = v4l2_ctrl_add_handler(&av->ctrl_handler,
 +					    path.sensor->ctrl_handler, NULL,
 +					    true);
++	if (!ret)
++		ret = camera_name_sensor(av, path.sensor);
 +	mutex_unlock(&mdev->graph_mutex);
 +
 +	if (ret && ret != -ENOTTY)

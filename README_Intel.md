@@ -221,7 +221,7 @@ Install the new packages as in *Install on the board* and reboot. The camera tab
 - Each deserializer carries at most **4 streams** in pixel mode (the D457's mode).
 - When a stream starts or stops, a stream of the same camera that is already running can lose a few frames.
 - Stopping a stream can log `stream stop time out` and `stream close time out`: Intel's driver waits 200 ms for the queued image buffers to be filled, too short at low frame rates or with many buffers (8 at 30 fps). The stream still stops and starts again normally.
-- `media-ctl` of Ubuntu 24.04 (1.26) shows `0 routes` on kernel 7.0 although the streams are routed. Streaming and librealsense do not depend on it.
+- `media-ctl` of Ubuntu 24.04 (1.26) shows `0 routes` on kernel 7.0 although the streams are routed. `v4l2-ctl -d /dev/video0 -C sensor` shows the camera and stream of a node. Streaming and librealsense do not depend on it.
 - One camera per deserializer: the streams of a second one get no video nodes.
 - The serializers and cameras get their I2C addresses from the alias pools in the table (`i2c-atr`), not from fixed addresses as on Jetson. See *I2C addressing* on the design page *GMSL on Intel IPU Platforms*.
 
