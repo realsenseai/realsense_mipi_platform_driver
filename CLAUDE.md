@@ -25,7 +25,7 @@ Full build flow for a given JetPack version (e.g., 6.2):
 
 Build outputs go to `images/<version>/` (e.g., `images/6.x/`).
 
-CI runs these three steps for each JetPack version (see `.github/workflows/build-jp*.yml`). CI requires `git config user.email/name` to be set before `apply_patches.sh`.
+CI runs these three steps for each JetPack version (see `.github/workflows/build-jp*.yml`), and the Qualcomm flow in `build-qcom.yml`, which keeps the DKMS packages as an artifact. A new build workflow's name also goes into both lists of `teams-ci-status.yml` (the `workflow_run.workflows` trigger and `BUILDS`) and into the one in `teams-pr-thread.yml`. CI requires `git config user.email/name` to be set before `apply_patches.sh`.
 
 ### Patch application
 

@@ -8,7 +8,8 @@ on:
     types: [completed]
   workflow_run:
     workflows: [Build JP 5.0.2, Build JP 5.1.2, Build JP 5.1.6, Build JP 6.0, Build JP 6.1,
-                Build JP 6.2, Build JP 6.2.2, Build JP 7.0, Build JP 7.1, Build JP 7.2]
+                Build JP 6.2, Build JP 6.2.2, Build JP 7.0, Build JP 7.1, Build JP 7.2,
+                Build QCOM noble]
     types: [requested, completed]
   workflow_dispatch:
     inputs:
@@ -45,7 +46,7 @@ jobs:
           JENKINS_RE: ^D4xx_Kernel_Module
           JENKINS_JOB: D4xx_Kernel_Module_Jetson_JP6
           SETTLE: 30
-          BUILDS: Build JP 5.0.2,Build JP 5.1.2,Build JP 5.1.6,Build JP 6.0,Build JP 6.1,Build JP 6.2,Build JP 6.2.2,Build JP 7.0,Build JP 7.1,Build JP 7.2
+          BUILDS: Build JP 5.0.2,Build JP 5.1.2,Build JP 5.1.6,Build JP 6.0,Build JP 6.1,Build JP 6.2,Build JP 6.2.2,Build JP 7.0,Build JP 7.1,Build JP 7.2,Build QCOM noble
           EVENT: ${{ github.event_name }}
           INPUT_PR: ${{ inputs.pr }}
           SHA: ${{ github.event.sha }}
