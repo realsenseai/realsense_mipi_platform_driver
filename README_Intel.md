@@ -6,7 +6,7 @@ On Intel® platforms it comes as two DKMS packages, built on a build machine and
 
 > Note: the board keeps its own kernel. The packages build for it on the board, without downloading anything, and replace its V4L2 core, media controller and IPU modules.
 
-> **Status:** run on one board so far, an AAEON CEXD-INTRBL (Panther Lake, IPU75XA, MAX96724) with Ubuntu 24.04, kernel 7.0 and one D457: depth, colour, IR and IMU stream together, each from its own video node. IPU8 uses the same capture driver and is untested. **IPU6EPMTL does not work yet**: it has a separate capture driver, which lacks these changes. Several cameras are untested.
+> **Status:** run on one board so far, an AAEON CEXD-INTRBL (Panther Lake, IPU75XA, MAX96724) with Ubuntu 24.04, kernel 7.0 and one or two D457: depth, colour, IR and IMU stream together, each from its own video node, and any four streams of two cameras. IPU8 uses the same capture driver and is untested. **IPU6EPMTL does not work yet**: it has a separate capture driver, which lacks these changes. More than two cameras and a second deserializer have not been run yet, though the drivers have the video nodes for four cameras on each deserializer.
 
 The system shall include:
 * Intel® platform with an IPU6EPMTL, IPU75XA or IPU8 image processing unit
@@ -96,6 +96,7 @@ sudo reboot
 | Table | Platform | Deserializers |
 |---|---|---|
 | `ipu7_max96724_rs_d457_cexd-intrbl_linkA` | AAEON CEXD-INTRBL (IPU75XA) | one MAX96724, one D457 on GMSL link A |
+| `ipu7_max96724_rs_d457_cexd-intrbl_linkAB` | AAEON CEXD-INTRBL (IPU75XA) | one MAX96724, one D457 on each of the GMSL links A and B |
 | `ipu7_max96724_rs_d457` | Intel's IPU75XA reference board | two MAX96724, four D457 each |
 | `ipu8_max96724_rs_d457` | Intel's IPU8 reference board | two MAX96724 |
 | `ipu6_max9296_rs_d457` | Intel's IPU6EPMTL reference board | two MAX9296A |
@@ -156,7 +157,11 @@ Each stream has its own video node, ready after boot. With the first camera on t
 | `/dev/video2` | IR | `GREY`, `Y8I `, `Y12I` |
 | `/dev/video3` | IMU | `GREY`, 38 bytes a record |
 
-The IPU driver creates 8 nodes per MIPI port, and port *n* starts at `/dev/video(8n)` when no other video device was there first (a USB camera, for example). The nodes without a camera do not stream.
+The IPU driver creates 8 nodes per MIPI port at boot, and port *n* starts at `/dev/video(8n)` when no other video device was there first (a USB camera, for example). The nodes without a camera do not stream.
+
+A second camera on the same deserializer takes the next four nodes, `/dev/video4` (depth) to `/dev/video7` (IMU). The cameras follow the order of their GMSL links. Any four of the eight streams run together; starting a fifth fails with `Out of streams resources`, and the four go on.
+
+The third and fourth camera of a deserializer get four more nodes each, which the driver adds after those of all ports: `/dev/video24` and up on an IPU with three ports. The metadata nodes come after them. The names `/dev/video-rs-*` do not depend on these numbers.
 
 A node takes everything a stream needs, as on Jetson: list what it offers, then set the format, the size and the frame rate, and capture.
 ```
@@ -218,11 +223,11 @@ Keep the board powered until it ends.
 Install the new packages as in *Install on the board* and reboot. The camera table stays selected.
 
 ### Known issues
-- Each deserializer carries at most **4 streams** in pixel mode (the D457's mode).
-- When a stream starts or stops, a stream of the same camera that is already running can lose a few frames.
+- Each deserializer carries at most **4 streams at a time** in pixel mode (the D457's mode), across all its cameras.
+- When a stream starts or stops, or an application allocates or frees buffers, every running stream loses a few frames (the IMU up to 0.2 s), those of the other camera too: Intel's driver empties the IPU's queue before it changes the memory map.
 - Stopping a stream can log `stream stop time out` and `stream close time out`: Intel's driver waits 200 ms for the queued image buffers to be filled, too short at low frame rates or with many buffers (8 at 30 fps). The stream still stops and starts again normally.
 - `media-ctl` of Ubuntu 24.04 (1.26) shows `0 routes` on kernel 7.0 although the streams are routed. `v4l2-ctl -d /dev/video0 -C sensor` shows the camera and stream of a node. Streaming and librealsense do not depend on it.
-- One camera per deserializer: the streams of a second one get no video nodes.
+- Four streams at a time per deserializer, whatever the number of cameras: a MAX96724 has four pipes. With three or four cameras, `media-ctl` cannot set the deserializer's routes, since the kernel takes at most 8 from an application; the driver sets them.
 - The serializers and cameras get their I2C addresses from the alias pools in the table (`i2c-atr`), not from fixed addresses as on Jetson. See *I2C addressing* on the design page *GMSL on Intel IPU Platforms*.
 
 ## Uninstall

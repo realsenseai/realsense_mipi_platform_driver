@@ -14,6 +14,11 @@ An application needs only the video node, as on Jetson:
 - an image whose camera sends metadata has a metadata node: the line is a second
   output pin of the image's firmware stream, copied to the node with the image's
   timestamp and sequence
+- a receiver has 16 source pads, one per virtual channel, and 8 video nodes; the
+  others get a node when its cameras send more streams, numbered after the nodes
+  of all receivers, so that those keep their numbers
+- a frame descriptor holds 8 entries, so with more streams the receiver takes a
+  stream's entry from the camera's serializer
 ---
 --- a/dkms.conf
 +++ b/dkms.conf
@@ -95,7 +100,142 @@ An application needs only the video node, as on Jetson:
  	return v4l2_device_register_subdev_nodes(&isys->v4l2_dev);
  }
  
-@@ -484,6 +488,21 @@ static void isys_v4l2_notify(struct v4l2
+@@ -319,11 +323,73 @@ static void isys_unregister_video_device
+ {
+ 	const struct ipu7_isys_internal_csi2_pdata *csi2_pdata =
+ 		&isys->pdata->ipdata->csi2;
+-	unsigned int i, j;
++	unsigned int i;
+ 
+ 	for (i = 0; i < csi2_pdata->nports; i++)
+-		for (j = 0; j < IPU7_NR_OF_CSI2_SRC_PADS; j++)
+-			ipu7_isys_video_cleanup(&isys->csi2[i].av[j]);
++		while (isys->csi2[i].num_av)
++			ipu7_isys_video_cleanup(&isys->csi2[i].av[--isys->csi2[i].num_av]);
++}
++
++unsigned int ipu7_isys_node_number(struct ipu7_isys *isys,
++				   unsigned int port, unsigned int node)
++{
++	if (node < IPU7_NR_OF_CSI2_FIXED_NODES)
++		return port * IPU7_NR_OF_CSI2_FIXED_NODES + node;
++
++	/* After the fixed nodes of all ports, whose numbers others rely on */
++	return isys->pdata->ipdata->csi2.nports * IPU7_NR_OF_CSI2_FIXED_NODES +
++		port * (IPU7_NR_OF_CSI2_SRC_PADS - IPU7_NR_OF_CSI2_FIXED_NODES) +
++		node - IPU7_NR_OF_CSI2_FIXED_NODES;
++}
++
++/* Register the next video node of a port */
++static int isys_add_video_device(struct ipu7_isys *isys, unsigned int port)
++{
++	struct ipu7_isys_csi2 *csi2 = &isys->csi2[port];
++	struct ipu7_isys_video *av = &csi2->av[csi2->num_av];
++	int ret;
++
++	snprintf(av->vdev.name, sizeof(av->vdev.name),
++		 IPU_ISYS_ENTITY_PREFIX " ISYS Capture %u",
++		 ipu7_isys_node_number(isys, port, csi2->num_av));
++	av->isys = isys;
++	av->aq.vbq.buf_struct_size = sizeof(struct ipu7_isys_video_buffer);
++
++	ret = ipu7_isys_video_init(av);
++	if (!ret)
++		csi2->num_av++;
++
++	return ret;
++}
++
++int ipu7_isys_add_nodes(struct ipu7_isys *isys, unsigned int port,
++			unsigned int num)
++{
++	struct ipu7_isys_csi2 *csi2 = &isys->csi2[port];
++	struct media_device *mdev = &isys->media_dev;
++	int ret;
++
++	num = min(num, IPU7_NR_OF_CSI2_SRC_PADS);
++	while (csi2->num_av < num) {
++		unsigned int i = csi2->num_av;
++		struct ipu7_isys_video *av = &csi2->av[i];
++
++		av->csi2 = csi2;
++		ret = isys_add_video_device(isys, port);
++		if (ret)
++			return ret;
++
++		mutex_lock(&mdev->graph_mutex);
++		ret = media_create_pad_link(&csi2->asd.sd.entity,
++					    IPU7_CSI2_PAD_SRC + i,
++					    &av->vdev.entity, 0, 0);
++		mutex_unlock(&mdev->graph_mutex);
++		/* It may be open by now, so it stays, without a path */
++		if (ret)
++			return ret;
++	}
++
++	return 0;
+ }
+ 
+ static int isys_register_video_devices(struct ipu7_isys *isys)
+@@ -334,33 +400,16 @@ static int isys_register_video_devices(s
+ 	int ret;
+ 
+ 	for (i = 0; i < csi2_pdata->nports; i++) {
+-		for (j = 0; j < IPU7_NR_OF_CSI2_SRC_PADS; j++) {
+-			struct ipu7_isys_video *av = &isys->csi2[i].av[j];
+-
+-			snprintf(av->vdev.name, sizeof(av->vdev.name),
+-				 IPU_ISYS_ENTITY_PREFIX " ISYS Capture %u",
+-				 i * IPU7_NR_OF_CSI2_SRC_PADS + j);
+-			av->isys = isys;
+-			av->aq.vbq.buf_struct_size =
+-				sizeof(struct ipu7_isys_video_buffer);
+-
+-			ret = ipu7_isys_video_init(av);
+-			if (ret)
+-				goto fail;
++		for (j = 0; j < IPU7_NR_OF_CSI2_FIXED_NODES; j++) {
++			ret = isys_add_video_device(isys, i);
++			if (ret) {
++				isys_unregister_video_devices(isys);
++				return ret;
++			}
+ 		}
+ 	}
+ 
+ 	return 0;
+-
+-fail:
+-	i = i + 1U;
+-	while (i--) {
+-		while (j--)
+-			ipu7_isys_video_cleanup(&isys->csi2[i].av[j]);
+-		j = IPU7_NR_OF_CSI2_SRC_PADS;
+-	}
+-
+-	return ret;
+ }
+ 
+ static void isys_csi2_unregister_subdevices(struct ipu7_isys *isys)
+@@ -411,7 +460,7 @@ static int isys_csi2_create_media_links(
+ 	for (i = 0; i < csi2_pdata->nports; i++) {
+ 		sd = &isys->csi2[i].asd.sd.entity;
+ 
+-		for (j = 0; j < IPU7_NR_OF_CSI2_SRC_PADS; j++) {
++		for (j = 0; j < isys->csi2[i].num_av; j++) {
+ 			struct ipu7_isys_video *av = &isys->csi2[i].av[j];
+ 
+ 			ret = media_create_pad_link(sd, IPU7_CSI2_PAD_SRC + j,
+@@ -459,7 +508,7 @@ static void isys_v4l2_notify(struct v4l2
+ 				return;
+ 			}
+ 
+-			for (i = 0; i < IPU7_NR_OF_CSI2_SRC_PADS; i++) {
++			for (i = 0; i < isys->csi2[csi2_cfg->port].num_av; i++) {
+ 				struct ipu7_isys_video *av =
+ 					&isys->csi2[csi2_cfg->port].av[i];
+ 
+@@ -484,6 +533,21 @@ static void isys_v4l2_notify(struct v4l2
  }
  #endif
  
@@ -117,7 +257,7 @@ An application needs only the video node, as on Jetson:
  static int isys_register_devices(struct ipu7_isys *isys)
  {
  	struct device *dev = &isys->adev->auxdev.dev;
-@@ -503,9 +522,7 @@ static int isys_register_devices(struct
+@@ -503,9 +567,7 @@ static int isys_register_devices(struct
  	isys->v4l2_dev.mdev = &isys->media_dev;
  	isys->v4l2_dev.ctrl_handler = NULL;
  
@@ -128,7 +268,7 @@ An application needs only the video node, as on Jetson:
  	ret = v4l2_device_register(dev, &isys->v4l2_dev);
  	if (ret < 0)
  		goto out_media_device_unregister;
-@@ -1303,7 +1320,8 @@ int isys_isr_one(struct ipu7_bus_device
+@@ -1303,7 +1365,8 @@ int isys_isr_one(struct ipu7_bus_device
  		 * firmware only release the capture msg until software
  		 * get pin_data_ready event
  		 */
@@ -138,7 +278,7 @@ An application needs only the video node, as on Jetson:
  		if (resp->pin_id < IPU_INSYS_OUTPUT_PINS &&
  		    stream->output_pins[resp->pin_id].pin_ready)
  			stream->output_pins[resp->pin_id].pin_ready(stream,
-@@ -1319,6 +1337,9 @@ int isys_isr_one(struct ipu7_bus_device
+@@ -1319,6 +1382,9 @@ int isys_isr_one(struct ipu7_bus_device
  		break;
  	case IPU_INSYS_RESP_TYPE_STREAM_START_AND_CAPTURE_DONE:
  	case IPU_INSYS_RESP_TYPE_STREAM_CAPTURE_DONE:
@@ -175,9 +315,21 @@ An application needs only the video node, as on Jetson:
  	struct isys_fw_log *fw_log;
  
  	struct list_head requests;
+@@ -178,5 +180,11 @@ void ipu7_cleanup_fw_msg_bufs_by_stream_
+ 					   u16 stream_id);
+ int isys_isr_one(struct ipu7_bus_device *adev);
+ void ipu7_isys_setup_hw(struct ipu7_isys *isys);
++/* The number in the name of a port's node and of its metadata node */
++unsigned int ipu7_isys_node_number(struct ipu7_isys *isys, unsigned int port,
++				   unsigned int node);
++/* Bring a port to @num video nodes. Not under the media graph mutex. */
++int ipu7_isys_add_nodes(struct ipu7_isys *isys, unsigned int port,
++			unsigned int num);
+ void ipu7_isys_flush_frame_drop(struct ipu7_isys *isys);
+ #endif /* IPU7_ISYS_H */
 --- /dev/null
 +++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-camera.c
-@@ -0,0 +1,896 @@
+@@ -0,0 +1,1013 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Video nodes of a camera that sends several streams over GMSL (RealSense
@@ -186,11 +338,13 @@ An application needs only the video node, as on Jetson:
 + */
 +
 +#include <linux/array_size.h>
++#include <linux/cleanup.h>
 +#include <linux/device.h>
 +#include <linux/limits.h>
 +#include <linux/list.h>
 +#include <linux/math.h>
 +#include <linux/mutex.h>
++#include <linux/slab.h>
 +#include <linux/string.h>
 +
 +#include <media/media-device.h>
@@ -219,7 +373,7 @@ An application needs only the video node, as on Jetson:
 +
 +/* CSI-2 receiver, deserializer, serializer, camera, and some room */
 +#define CAMERA_MAX_HOPS		6
-+/* maxim-serdes: a deserializer has four pipes, and stream IDs of two bits */
++/* Of one camera: its serializer has four pipes */
 +#define CAMERA_MAX_STREAMS	4
 +/* The driver of the cameras this file is for */
 +#define CAMERA_DRIVER		"d4xx"
@@ -779,7 +933,7 @@ An application needs only the video node, as on Jetson:
 +	mutex_unlock(&mdev->graph_mutex);
 +
 +	for (i = 0; i < csi2_pdata->nports; i++) {
-+		for (j = 0; j < IPU7_NR_OF_CSI2_SRC_PADS; j++) {
++		for (j = 0; j < isys->csi2[i].num_av; j++) {
 +			struct ipu7_isys_video *av = &isys->csi2[i].av[j];
 +
 +			struct v4l2_fh *fh;
@@ -909,93 +1063,192 @@ An application needs only the video node, as on Jetson:
 +	return 0;
 +}
 +
++/* A camera behind a deserializer, and how its streams reach that */
++struct camera_link {
++	struct v4l2_subdev *camera;
++	struct v4l2_subdev *ser;
++	struct media_pad *ser_src;
++	u32 ser_sink;
++	u32 streams[CAMERA_MAX_STREAMS];
++	unsigned int num;
++};
++
++/* The camera on pad @pad of a deserializer: false if there is none */
++static bool camera_on_link(struct v4l2_subdev *des, unsigned int pad,
++			   struct camera_link *link)
++{
++	if (!(des->entity.pads[pad].flags & MEDIA_PAD_FL_SINK))
++		return false;
++
++	link->ser_src = media_pad_remote_pad_first(&des->entity.pads[pad]);
++	link->ser = camera_streams_subdev(link->ser_src);
++	if (!link->ser)
++		return false;
++
++	link->camera = camera_behind(link->ser, &link->ser_sink, link->streams,
++				     &link->num);
++
++	return link->camera;
++}
++
++int ipu7_isys_camera_stream_desc(struct media_pad *src, u32 stream,
++				 struct v4l2_mbus_frame_desc_entry *entry)
++{
++	struct v4l2_subdev *des = camera_streams_subdev(src);
++	struct v4l2_mbus_frame_desc fd = { };
++	struct v4l2_subdev_state *state;
++	struct v4l2_subdev *ser;
++	struct media_pad *ser_src;
++	u32 pad, ser_stream;
++	unsigned int i;
++	int ret;
++
++	if (!des)
++		return -EPIPE;
++
++	state = v4l2_subdev_lock_and_get_active_state(des);
++	ret = v4l2_subdev_routing_find_opposite_end(&state->routing, src->index,
++						    stream, &pad, &ser_stream);
++	v4l2_subdev_unlock_state(state);
++	if (ret)
++		return ret;
++
++	ser_src = media_pad_remote_pad_first(&des->entity.pads[pad]);
++	ser = camera_streams_subdev(ser_src);
++	if (!ser)
++		return -EPIPE;
++
++	ret = v4l2_subdev_call(ser, pad, get_frame_desc, ser_src->index, &fd);
++	if (ret)
++		return ret;
++	if (fd.type != V4L2_MBUS_FRAME_DESC_TYPE_CSI2)
++		return -EINVAL;
++
++	for (i = 0; i < fd.num_entries; i++) {
++		if (fd.entry[i].stream != ser_stream)
++			continue;
++		*entry = fd.entry[i];
++		entry->stream = stream;
++		/* A deserializer with that many streams numbers its VCs so */
++		entry->bus.csi2.vc = stream;
++		return stream < IPU7_NR_OF_CSI2_VC ? 0 : -EINVAL;
++	}
++
++	return -EINVAL;
++}
++
++static struct v4l2_subdev *camera_deserializer(struct ipu7_isys_csi2 *csi2,
++					       struct media_pad **src)
++{
++	*src = media_pad_remote_pad_first(&csi2->asd.pad[IPU7_CSI2_PAD_SINK]);
++
++	return camera_streams_subdev(*src);
++}
++
++/* The streams the cameras behind a CSI-2 receiver send */
++static unsigned int camera_count_streams(struct ipu7_isys_csi2 *csi2)
++{
++	struct camera_link link;
++	struct media_pad *des_src;
++	struct v4l2_subdev *des = camera_deserializer(csi2, &des_src);
++	unsigned int l, n = 0;
++
++	for (l = 0; des && l < des->entity.num_pads; l++)
++		if (camera_on_link(des, l, &link))
++			n += link.num;
++
++	return n;
++}
++
++/* The routes of one port, node n in entry n */
++struct camera_port {
++	struct v4l2_subdev_route des[IPU7_NR_OF_CSI2_SRC_PADS];
++	struct v4l2_subdev_route csi2[IPU7_NR_OF_CSI2_SRC_PADS];
++	struct v4l2_subdev *cameras[IPU7_NR_OF_CSI2_SRC_PADS];
++};
++
 +/*
 + * Route the streams of the cameras behind one CSI-2 receiver to its video
-+ * nodes, in order: node n captures stream n. The deserializer can carry
-+ * CAMERA_MAX_STREAMS of them.
++ * nodes, in order: node n captures stream n. The deserializer refuses a routing
++ * it cannot carry, and the camera is then left out.
 + */
 +static void camera_setup_port(struct ipu7_isys *isys,
 +			      struct ipu7_isys_csi2 *csi2)
 +{
 +	struct device *dev = &isys->adev->auxdev.dev;
-+	struct v4l2_subdev_route des_routes[CAMERA_MAX_STREAMS] = { };
-+	struct v4l2_subdev_route csi2_routes[CAMERA_MAX_STREAMS] = { };
-+	struct v4l2_subdev *cameras[CAMERA_MAX_STREAMS];
-+	struct media_pad *des_src =
-+		media_pad_remote_pad_first(&csi2->asd.pad[IPU7_CSI2_PAD_SINK]);
-+	struct v4l2_subdev *des = camera_streams_subdev(des_src);
++	struct media_pad *des_src;
++	struct v4l2_subdev *des = camera_deserializer(csi2, &des_src);
 +	unsigned int i, l, n = 0;
 +	int ret;
 +
 +	if (!des)
 +		return;
 +
++	struct camera_port *port __free(kfree) = kzalloc(sizeof(*port),
++							 GFP_KERNEL);
++	if (!port)
++		return;
++
 +	for (l = 0; l < des->entity.num_pads; l++) {
 +		struct v4l2_subdev_route ser_routes[CAMERA_MAX_STREAMS] = { };
-+		u32 streams[CAMERA_MAX_STREAMS];
-+		struct v4l2_subdev *ser, *camera;
-+		struct media_pad *ser_src;
-+		unsigned int num;
-+		u32 sink;
++		struct camera_link link;
 +
-+		if (!(des->entity.pads[l].flags & MEDIA_PAD_FL_SINK))
++		if (!camera_on_link(des, l, &link))
 +			continue;
-+
-+		ser_src = media_pad_remote_pad_first(&des->entity.pads[l]);
-+		ser = camera_streams_subdev(ser_src);
-+		if (!ser)
-+			continue;
-+		camera = camera_behind(ser, &sink, streams, &num);
-+		if (!camera)
-+			continue;
-+		if (n + num > CAMERA_MAX_STREAMS) {
-+			dev_warn(dev, "%s: no pipes left for %s\n", des->name,
-+				 camera->name);
++		if (n + link.num > csi2->num_av) {
++			dev_warn(dev, "%s: no video nodes left for %s\n",
++				 csi2->asd.sd.name, link.camera->name);
 +			continue;
 +		}
 +
-+		for (i = 0; i < num; i++) {
++		for (i = 0; i < link.num; i++) {
 +			ser_routes[i] = (struct v4l2_subdev_route) {
-+				.sink_pad = sink,
-+				.sink_stream = streams[i],
-+				.source_pad = ser_src->index,
-+				.source_stream = streams[i],
++				.sink_pad = link.ser_sink,
++				.sink_stream = link.streams[i],
++				.source_pad = link.ser_src->index,
++				.source_stream = link.streams[i],
 +				.flags = V4L2_SUBDEV_ROUTE_FL_ACTIVE,
 +			};
 +		}
-+		ret = camera_set_routes(ser, ser_routes, num);
++		ret = camera_set_routes(link.ser, ser_routes, link.num);
 +		if (ret) {
-+			dev_warn(dev, "%s: routing failed: %d\n", ser->name,
-+				 ret);
++			dev_warn(dev, "%s: routing failed: %d\n",
++				 link.ser->name, ret);
 +			continue;
 +		}
 +
-+		for (i = 0; i < num; i++, n++) {
-+			cameras[n] = camera;
-+			des_routes[n] = (struct v4l2_subdev_route) {
++		for (i = 0; i < link.num; i++) {
++			port->cameras[n + i] = link.camera;
++			port->des[n + i] = (struct v4l2_subdev_route) {
 +				.sink_pad = l,
-+				.sink_stream = streams[i],
++				.sink_stream = link.streams[i],
 +				.source_pad = des_src->index,
-+				.source_stream = n,
++				.source_stream = n + i,
 +				.flags = V4L2_SUBDEV_ROUTE_FL_ACTIVE,
 +			};
-+			csi2_routes[n] = (struct v4l2_subdev_route) {
++			port->csi2[n + i] = (struct v4l2_subdev_route) {
 +				.sink_pad = IPU7_CSI2_PAD_SINK,
-+				.sink_stream = n,
-+				.source_pad = IPU7_CSI2_PAD_SRC + n,
++				.sink_stream = n + i,
++				.source_pad = IPU7_CSI2_PAD_SRC + n + i,
 +				.flags = V4L2_SUBDEV_ROUTE_FL_ACTIVE,
 +			};
 +		}
++		ret = camera_set_routes(des, port->des, n + link.num);
++		if (ret) {
++			dev_warn(dev, "%s: cannot route %s too: %d\n",
++				 des->name, link.camera->name, ret);
++			continue;
++		}
++		n += link.num;
 +	}
 +
 +	if (!n)
 +		return;
 +
-+	ret = camera_set_routes(des, des_routes, n);
-+	if (!ret)
-+		ret = camera_set_routes(&csi2->asd.sd, csi2_routes, n);
++	ret = camera_set_routes(&csi2->asd.sd, port->csi2, n);
 +	if (ret) {
-+		dev_warn(dev, "%s: routing failed: %d\n", des->name, ret);
++		dev_warn(dev, "%s: routing failed: %d\n", csi2->asd.sd.name,
++			 ret);
 +		return;
 +	}
 +
@@ -1009,13 +1262,13 @@ An application needs only the video node, as on Jetson:
 +						       MEDIA_LNK_FL_ENABLED) :
 +			     -ENOLINK;
 +		/* The formats of a camera node are the camera's own */
-+		av->camera = cameras[i];
++		av->camera = port->cameras[i];
 +		/* Buffers it already holds are sized for the format it has */
 +		if (!ret && !vb2_is_busy(&av->aq.vbq))
 +			ret = camera_sync_format(av);
 +		if (ret) {
 +			dev_warn(dev, "%s: no path to %s: %d\n", av->vdev.name,
-+				 cameras[i]->name, ret);
++				 port->cameras[i]->name, ret);
 +			av->camera = NULL;
 +		}
 +	}
@@ -1032,7 +1285,7 @@ An application needs only the video node, as on Jetson:
 +	struct ipu7_isys_csi2 *csi2 = &isys->csi2[port];
 +	unsigned int i;
 +
-+	for (i = 0; i < CAMERA_MAX_STREAMS; i++) {
++	for (i = 0; i < csi2->num_av; i++) {
 +		struct ipu7_isys_video *av = &csi2->av[i];
 +		struct v4l2_mbus_frame_desc_entry entry = { };
 +		struct media_pad *src =
@@ -1049,7 +1302,7 @@ An application needs only the video node, as on Jetson:
 +			continue;
 +
 +		snprintf(name, sizeof(name), IPU_ISYS_ENTITY_PREFIX
-+			 " ISYS Meta %u", port * IPU7_NR_OF_CSI2_SRC_PADS + i);
++			 " ISYS Meta %u", ipu7_isys_node_number(isys, port, i));
 +		ret = ipu7_isys_meta_register(av, name);
 +		if (ret)
 +			dev_warn(&isys->adev->auxdev.dev,
@@ -1065,6 +1318,22 @@ An application needs only the video node, as on Jetson:
 +	struct media_device *mdev = &isys->media_dev;
 +	unsigned int i;
 +
++	for (i = 0; i < csi2_pdata->nports; i++) {
++		unsigned int num;
++		int ret;
++
++		mutex_lock(&mdev->graph_mutex);
++		num = camera_count_streams(&isys->csi2[i]);
++		mutex_unlock(&mdev->graph_mutex);
++
++		ret = ipu7_isys_add_nodes(isys, i, num);
++		if (ret)
++			dev_warn(&isys->adev->auxdev.dev,
++				 "%s: %u video nodes for %u camera streams: %d\n",
++				 isys->csi2[i].asd.sd.name, isys->csi2[i].num_av,
++				 num, ret);
++	}
++
 +	mutex_lock(&mdev->graph_mutex);
 +	isys->leaving_camera = NULL;
 +	for (i = 0; i < csi2_pdata->nports; i++)
@@ -1076,7 +1345,7 @@ An application needs only the video node, as on Jetson:
 +}
 --- /dev/null
 +++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-camera.h
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,56 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef IPU7_ISYS_CAMERA_H
 +#define IPU7_ISYS_CAMERA_H
@@ -1087,10 +1356,12 @@ An application needs only the video node, as on Jetson:
 +struct ipu7_isys;
 +struct ipu7_isys_pixelformat;
 +struct ipu7_isys_video;
++struct media_pad;
 +struct v4l2_fmtdesc;
 +struct v4l2_format;
 +struct v4l2_frmivalenum;
 +struct v4l2_frmsizeenum;
++struct v4l2_mbus_frame_desc_entry;
 +struct v4l2_streamparm;
 +struct v4l2_subdev;
 +
@@ -1103,6 +1374,13 @@ An application needs only the video node, as on Jetson:
 + */
 +void ipu7_isys_camera_setup(struct ipu7_isys *isys);
 +void ipu7_isys_camera_leaving(struct ipu7_isys *isys, struct v4l2_subdev *sd);
++
++/*
++ * Describe one stream of deserializer pad @src that sends more streams than fit
++ * its frame descriptor.
++ */
++int ipu7_isys_camera_stream_desc(struct media_pad *src, u32 stream,
++				 struct v4l2_mbus_frame_desc_entry *entry);
 +
 +const struct ipu7_isys_pixelformat *ipu7_isys_camera_format(u32 pixelformat);
 +int ipu7_isys_camera_try_fmt(struct ipu7_isys_video *av, struct v4l2_format *f);
@@ -1134,7 +1412,15 @@ An application needs only the video node, as on Jetson:
  #include <media/v4l2-ctrls.h>
  #include <media/v4l2-device.h>
  #include <media/v4l2-event.h>
-@@ -46,6 +47,9 @@ static const u32 csi2_supported_codes[]
+@@ -23,6 +24,7 @@
+ #include "ipu7.h"
+ #include "ipu7-bus.h"
+ #include "ipu7-isys.h"
++#include "ipu7-isys-camera.h"
+ #include "ipu7-isys-csi2.h"
+ #include "ipu7-isys-csi2-regs.h"
+ #include "ipu7-isys-csi-phy.h"
+@@ -46,6 +48,9 @@ static const u32 csi2_supported_codes[]
  	MEDIA_BUS_FMT_SGBRG8_1X8,
  	MEDIA_BUS_FMT_SGRBG8_1X8,
  	MEDIA_BUS_FMT_SRGGB8_1X8,
@@ -1143,6 +1429,17 @@ An application needs only the video node, as on Jetson:
 +	MEDIA_BUS_FMT_RS_Y8I_1X16,
  	0,
  };
+ 
+@@ -538,6 +543,10 @@ int ipu7_isys_csi2_get_remote_desc(u32 s
+ 		return -EPIPE;
+ 
+ 	ret = v4l2_subdev_call(source, pad, get_frame_desc, pad->index, &desc);
++	if (ret == -E2BIG) {
++		*nr_queues = 1;
++		return ipu7_isys_camera_stream_desc(pad, source_stream, entry);
++	}
+ 	if (ret)
+ 		return ret;
  
 --- /dev/null
 +++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-meta.c
@@ -1652,6 +1949,24 @@ An application needs only the video node, as on Jetson:
  	struct ipu7_isys_buffer_list __bl, *bl = NULL;
  	struct ipu7_isys_stream *stream;
  	struct media_entity *source_entity = NULL;
+@@ -835,7 +838,7 @@ static int ipu_isys_reset(struct ipu7_is
+ 	mutex_unlock(&isys->reset_mutex);
+ 
+ 	for (i = 0; i < csi2_pdata->nports; i++) {
+-		for (j = 0; j < IPU7_NR_OF_CSI2_SRC_PADS; j++) {
++		for (j = 0; j < isys->csi2[i].num_av; j++) {
+ 			av = &isys->csi2[i].av[j];
+ 			if (av == self_av)
+ 				continue;
+@@ -859,7 +862,7 @@ static int ipu_isys_reset(struct ipu7_is
+ 	ipu7_cleanup_fw_msg_bufs(isys);
+ 
+ 	for (j = 0; j < csi2_pdata->nports; j++) {
+-		for (i = 0; i < IPU7_NR_OF_CSI2_SRC_PADS; i++) {
++		for (i = 0; i < isys->csi2[j].num_av; i++) {
+ 			av = &isys->csi2[j].av[i];
+ 			if (!av->reset)
+ 				continue;
 @@ -1038,6 +1041,15 @@ static u64 get_sof_ns_delta(struct ipu7_
  	return ipu_buttress_tsc_ticks_to_ns(delta, isp);
  }
@@ -1942,7 +2257,43 @@ An application needs only the video node, as on Jetson:
  	}
  
  	ipu7_fw_isys_dump_stream_cfg(dev, stream_cfg);
-@@ -911,6 +961,9 @@ static const struct v4l2_ioctl_ops ipu7_
+@@ -636,6 +686,23 @@ static void stop_streaming_firmware(stru
+ 		dev_dbg(dev, "stop stream: complete\n");
+ }
+ 
++static void abort_streaming_firmware(struct ipu7_isys_video *av)
++{
++	struct device *dev = &av->isys->adev->auxdev.dev;
++	struct ipu7_isys_stream *stream = av->stream;
++	int ret;
++
++	reinit_completion(&stream->stream_stop_completion);
++
++	ret = ipu7_fw_isys_simple_cmd(av->isys, stream->stream_handle,
++				      IPU_INSYS_SEND_TYPE_STREAM_ABORT);
++	if (ret < 0)
++		dev_err(dev, "can't abort stream (%d)\n", ret);
++	else if (!wait_for_completion_timeout(&stream->stream_stop_completion,
++					      FW_CALL_TIMEOUT_JIFFIES))
++		dev_warn(dev, "stream abort time out\n");
++}
++
+ static void close_streaming_firmware(struct ipu7_isys_video *av)
+ {
+ 	struct device *dev = &av->isys->adev->auxdev.dev;
+@@ -899,7 +966,10 @@ int ipu7_isys_video_set_streaming(struct
+ 	return 0;
+ 
+ out_media_entity_stop_streaming_firmware:
+-	stop_streaming_firmware(av);
++	/* No frame will come: a flush waits for one, and holds every stream */
++	abort_streaming_firmware(av);
++	close_streaming_firmware(av);
++	ipu7_cleanup_fw_msg_bufs_by_stream_id(av->isys, stream_id);
+ 
+ 	return ret;
+ }
+@@ -911,6 +981,9 @@ static const struct v4l2_ioctl_ops ipu7_
  	.vidioc_g_fmt_vid_cap = ipu7_isys_vidioc_g_fmt_vid_cap,
  	.vidioc_s_fmt_vid_cap = ipu7_isys_vidioc_s_fmt_vid_cap,
  	.vidioc_try_fmt_vid_cap = ipu7_isys_vidioc_try_fmt_vid_cap,
@@ -1952,7 +2303,7 @@ An application needs only the video node, as on Jetson:
  	.vidioc_reqbufs = ipu7_isys_vidioc_reqbufs,
  	.vidioc_create_bufs = ipu7_isys_vidioc_create_bufs,
  	.vidioc_prepare_buf = vb2_ioctl_prepare_buf,
-@@ -920,6 +973,8 @@ static const struct v4l2_ioctl_ops ipu7_
+@@ -920,6 +993,8 @@ static const struct v4l2_ioctl_ops ipu7_
  	.vidioc_streamon = vb2_ioctl_streamon,
  	.vidioc_streamoff = vb2_ioctl_streamoff,
  	.vidioc_expbuf = vb2_ioctl_expbuf,
@@ -1961,7 +2312,7 @@ An application needs only the video node, as on Jetson:
  };
  
  static const struct media_entity_operations entity_ops = {
-@@ -931,12 +986,8 @@ static const struct v4l2_file_operations
+@@ -931,12 +1006,8 @@ static const struct v4l2_file_operations
  	.poll = vb2_fop_poll,
  	.unlocked_ioctl = video_ioctl2,
  	.mmap = vb2_fop_mmap,
@@ -1975,7 +2326,7 @@ An application needs only the video node, as on Jetson:
  };
  
  int ipu7_isys_fw_open(struct ipu7_isys *isys)
-@@ -1015,7 +1066,7 @@ int ipu7_isys_setup_video(struct ipu7_is
+@@ -1015,7 +1086,7 @@ int ipu7_isys_setup_video(struct ipu7_is
  			  struct media_entity **source_entity, int *nr_queues)
  {
  	const struct ipu7_isys_pixelformat *pfmt =
@@ -1984,7 +2335,7 @@ An application needs only the video node, as on Jetson:
  	struct device *dev = &av->isys->adev->auxdev.dev;
  	struct media_pad *source_pad, *remote_pad;
  	struct v4l2_mbus_frame_desc_entry entry;
-@@ -1064,6 +1115,7 @@ int ipu7_isys_setup_video(struct ipu7_is
+@@ -1064,6 +1135,7 @@ int ipu7_isys_setup_video(struct ipu7_is
  					     to_ipu7_isys_csi2(asd),
  					     *source_entity, &entry,
  					     nr_queues);
@@ -1992,7 +2343,7 @@ An application needs only the video node, as on Jetson:
  	if (ret == -ENOIOCTLCMD) {
  		av->vc = 0;
  		av->dt = ipu7_isys_mbus_code_to_mipi(pfmt->code);
-@@ -1077,6 +1129,8 @@ int ipu7_isys_setup_video(struct ipu7_is
+@@ -1077,6 +1149,8 @@ int ipu7_isys_setup_video(struct ipu7_is
  
  		av->vc = entry.bus.csi2.vc;
  		av->dt = entry.bus.csi2.dt;
@@ -2001,7 +2352,7 @@ An application needs only the video node, as on Jetson:
  	} else {
  		dev_err(dev, "failed to get remote frame desc\n");
  		return ret;
-@@ -1120,6 +1174,9 @@ int ipu7_isys_video_init(struct ipu7_isy
+@@ -1120,6 +1194,9 @@ int ipu7_isys_video_init(struct ipu7_isy
  	int ret;
  
  	mutex_init(&av->mutex);
@@ -2011,7 +2362,7 @@ An application needs only the video node, as on Jetson:
  	av->vdev.device_caps = V4L2_CAP_STREAMING | V4L2_CAP_IO_MC |
  		V4L2_CAP_VIDEO_CAPTURE;
  	av->vdev.vfl_dir = VFL_DIR_RX;
-@@ -1142,7 +1199,7 @@ int ipu7_isys_video_init(struct ipu7_isy
+@@ -1142,7 +1219,7 @@ int ipu7_isys_video_init(struct ipu7_isy
  	av->vdev.queue = &av->aq.vbq;
  	av->vdev.lock = &av->mutex;
  
@@ -2020,7 +2371,7 @@ An application needs only the video node, as on Jetson:
  	av->pix_fmt = format.fmt.pix;
  
  #ifdef CONFIG_VIDEO_INTEL_IPU7_ISYS_RESET
-@@ -1167,6 +1224,8 @@ out_vb2_queue_cleanup:
+@@ -1167,6 +1244,8 @@ out_vb2_queue_cleanup:
  	vb2_queue_release(&av->aq.vbq);
  
  out_mutex_destroy:
@@ -2029,7 +2380,7 @@ An application needs only the video node, as on Jetson:
  	mutex_destroy(&av->mutex);
  
  	return ret;
-@@ -1175,6 +1234,9 @@ out_mutex_destroy:
+@@ -1175,6 +1254,9 @@ out_mutex_destroy:
  void ipu7_isys_video_cleanup(struct ipu7_isys_video *av)
  {
  	vb2_video_unregister_device(&av->vdev);
@@ -2091,3 +2442,26 @@ An application needs only the video node, as on Jetson:
  int ipu7_isys_video_prepare_stream(struct ipu7_isys_video *av,
  				   struct media_entity *source_entity,
  				   int nr_queues);
+--- a/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-csi2.h
++++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-csi2.h
+@@ -20,7 +20,11 @@ struct ipu7_isys_stream;
+ #define INVALID_VC_ID			-1
+ #define IPU7_NR_OF_CSI2_SINK_PADS	1U
+ #define IPU7_CSI2_PAD_SINK		0U
+-#define IPU7_NR_OF_CSI2_SRC_PADS	8U
++/* One per virtual channel. Each of the first ones has a node from the start, the
++ * others get one when the cameras behind the receiver send that many streams.
++ */
++#define IPU7_NR_OF_CSI2_SRC_PADS	16U
++#define IPU7_NR_OF_CSI2_FIXED_NODES	8U
+ #define IPU7_CSI2_PAD_SRC		1U
+ #define IPU7_NR_OF_CSI2_PADS		(IPU7_NR_OF_CSI2_SINK_PADS + \
+ 					 IPU7_NR_OF_CSI2_SRC_PADS)
+@@ -35,6 +39,7 @@ struct ipu7_isys_csi2 {
+ 	struct ipu7_isys_csi2_pdata *pdata;
+ 	struct ipu7_isys *isys;
+ 	struct ipu7_isys_video av[IPU7_NR_OF_CSI2_SRC_PADS];
++	unsigned int num_av;	/* Registered, from the first one on */
+ 
+ 	void __iomem *base;
+ 	u32 receiver_errors;
