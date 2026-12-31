@@ -1,0 +1,817 @@
+Subject: [PATCH] maxim-serdes: cameras share the pipes of a deserializer
+
+A pipe carries one stream, and each routed stream had a pipe of its own, so the
+first D4xx took the four pipes of a MAX96724 and a second one had none.
+
+When more streams are routed than there are pipes:
+- a stream takes a pipe when it starts, so any four of the routed streams run
+  together; one more is refused with -ENOSR
+- a running stream never changes its pipe, and a stopped one keeps its pipe as it
+  is until another stream takes it: switching it off can cut the last frame on
+  the output the cameras share
+- a pipe that changes hands gets its link and stream in one write: written one
+  after the other it names a stream another pipe carries on its way, and then
+  overflows until the stream is restarted
+- each pipe starts out set to a stream of its own, and a stream takes the pipe
+  set to it: a pipe that is off but set to a stream another one carries can
+  stall both when it moves to another camera's link, until a one-shot reset of
+  that link
+- a stream always leaves on the virtual channel of its source stream, 0 to 15,
+  whichever pipe it has (the MAX96724's extended virtual channels)
+
+Any other routing works as before. One that a deserializer cannot carry is
+refused when it is set instead of at the first start.
+---
+--- a/drivers/media/i2c/maxim-serdes/max96724.c
++++ b/drivers/media/i2c/maxim-serdes/max96724.c
+@@ -134,6 +134,10 @@
+ #define MAX96724_MIPI_TX4_DESKEW_PER_INT_1FRAME	FIELD_PREP(GENMASK(5, 3), 0b000)
+ #define MAX96724_MIPI_TX4_DESKEW_PER_AUTO	BIT(7)
+ 
++#define MAX96724_MIPI_TX_EXT(p, x)		(0x800 + (p) * 0x10 + (x))
++#define MAX96724_MIPI_TX_EXT_MAP_SRC_VC		GENMASK(7, 5)
++#define MAX96724_MIPI_TX_EXT_MAP_DST_VC		GENMASK(4, 2)
++
+ #define MAX96724_MIPI_TX10(x)			(0x90a + (x) * 0x40)
+ #define MAX96724_MIPI_TX10_CSI2_CPHY_EN		BIT(5)
+ #define MAX96724_MIPI_TX10_CSI2_LANE_CNT	GENMASK(7, 6)
+@@ -970,23 +974,30 @@ static int max96724_set_pipe_remap(struc
+ 	/* Translate logical PHY index to the physical MIPI controller id. */
+ 	phy_id = max96724_phy_id(des, phy);
+ 
++	/* The bits of both Virtual Channels above the two in the map registers. */
++	ret = regmap_write(priv->regmap, MAX96724_MIPI_TX_EXT(index, i),
++			   FIELD_PREP(MAX96724_MIPI_TX_EXT_MAP_SRC_VC,
++				      remap->from_vc >> 2) |
++			   FIELD_PREP(MAX96724_MIPI_TX_EXT_MAP_DST_VC,
++				      remap->to_vc >> 2));
++	if (ret)
++		return ret;
++
+ 	/* Set source Data Type and Virtual Channel. */
+-	/* TODO: implement extended Virtual Channel. */
+ 	ret = regmap_write(priv->regmap, MAX96724_MIPI_TX13(index, i),
+ 			   FIELD_PREP(MAX96724_MIPI_TX13_MAP_SRC_DT,
+ 				      remap->from_dt) |
+ 			   FIELD_PREP(MAX96724_MIPI_TX13_MAP_SRC_VC,
+-				      remap->from_vc));
++				      remap->from_vc & 0x3));
+ 	if (ret)
+ 		return ret;
+ 
+ 	/* Set destination Data Type and Virtual Channel. */
+-	/* TODO: implement extended Virtual Channel. */
+ 	ret = regmap_write(priv->regmap, MAX96724_MIPI_TX14(index, i),
+ 			   FIELD_PREP(MAX96724_MIPI_TX14_MAP_DST_DT,
+ 				      remap->to_dt) |
+ 			   FIELD_PREP(MAX96724_MIPI_TX14_MAP_DST_VC,
+-				      remap->to_vc));
++				      remap->to_vc & 0x3));
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1071,6 +1082,22 @@ static int max96724_set_pipe_link(struct
+ 					     link->index));
+ }
+ 
++static int max96724_set_pipe_source(struct max_des *des, struct max_des_pipe *pipe,
++				    struct max_des_link *link,
++				    unsigned int stream_id)
++{
++	struct max96724_priv *priv = des_to_priv(des);
++	unsigned int index = pipe->index;
++
++	return regmap_update_bits(priv->regmap, MAX96724_VIDEO_PIPE_SEL(index),
++				  MAX96724_VIDEO_PIPE_SEL_LINK(index) |
++				  MAX96724_VIDEO_PIPE_SEL_STREAM(index),
++				  field_prep(MAX96724_VIDEO_PIPE_SEL_LINK(index),
++					     link->index) |
++				  field_prep(MAX96724_VIDEO_PIPE_SEL_STREAM(index),
++					     stream_id));
++}
++
+ static int max96724_set_pipe_mode(struct max_des *des,
+ 				  struct max_des_pipe *pipe,
+ 				  struct max_des_pipe_mode *mode)
+@@ -1319,6 +1346,7 @@ static const struct max_des_ops max96724
+ 	.tpg_patterns = BIT(MAX_SERDES_TPG_PATTERN_CHECKERBOARD) |
+ 			BIT(MAX_SERDES_TPG_PATTERN_GRADIENT),
+ 	.use_atr = true,
++	.ext_vc = true,
+ #ifdef CONFIG_VIDEO_ADV_DEBUG
+ 	.reg_read = max96724_reg_read,
+ 	.reg_write = max96724_reg_write,
+@@ -1332,6 +1360,7 @@ static const struct max_des_ops max96724
+ 	.set_phy_enable = max96724_set_phy_enable,
+ 	.set_pipe_stream_id = max96724_set_pipe_stream_id,
+ 	.set_pipe_link = max96724_set_pipe_link,
++	.set_pipe_source = max96724_set_pipe_source,
+ 	.set_pipe_enable = max96724_set_pipe_enable,
+ 	.set_pipe_remap = max96724_set_pipe_remap,
+ 	.set_pipe_remaps_enable = max96724_set_pipe_remaps_enable,
+--- a/drivers/media/i2c/maxim-serdes/max_des.c
++++ b/drivers/media/i2c/maxim-serdes/max_des.c
+@@ -30,6 +30,11 @@
+ #define MAX_DES_NUM_PHYS			4
+ #define MAX_DES_NUM_LINKS			4
+ #define MAX_DES_NUM_PIPES			8
++/* Streams that can share the pipes: each leaves on a VC of its own */
++#define MAX_DES_NUM_SHARED_STREAMS		16
++
++/* The last frame of a stopped stream leaves the deserializer in this time */
++#define MAX_DES_PIPE_IDLE_MS			100
+ 
+ struct max_des_priv {
+ 	struct max_des *des;
+@@ -64,14 +69,16 @@ struct max_des_remap_context {
+ 	enum max_serdes_gmsl_mode mode;
+ 	/* Mark whether TPG is enabled */
+ 	bool tpg;
+-	/* Mark the PHYs to which each pipe is mapped. */
+-	unsigned long pipe_phy_masks[MAX_DES_NUM_PIPES];
+-	/* Mark the pipes in use. */
+-	bool pipe_in_use[MAX_DES_NUM_PIPES];
++	/* Mark the PHYs to which each slot is mapped. */
++	unsigned long pipe_phy_masks[MAX_DES_NUM_SHARED_STREAMS];
++	/* Mark the slots in use. */
++	bool pipe_in_use[MAX_DES_NUM_SHARED_STREAMS];
++	/* Mark the links that have routes. */
++	bool link_in_use[MAX_DES_NUM_LINKS];
+ 	/* Mark whether pipe has remapped VC ids. */
+ 	bool vc_ids_remapped[MAX_DES_NUM_PIPES];
+ 	/* Map between pipe VC ids and PHY VC ids. */
+-	unsigned int vc_ids_map[MAX_DES_NUM_PIPES][MAX_DES_NUM_PHYS][MAX_SERDES_VC_ID_NUM];
++	u8 vc_ids_map[MAX_DES_NUM_PIPES][MAX_DES_NUM_PHYS][MAX_SERDES_VC_ID_NUM];
+ 	/* Mark whether a pipe VC id has been mapped to a PHY VC id. */
+ 	unsigned long vc_ids_masks[MAX_DES_NUM_PIPES][MAX_DES_NUM_PHYS];
+ 	/* Mark whether a PHY VC id has been mapped. */
+@@ -80,9 +87,10 @@ struct max_des_remap_context {
+ 
+ struct max_des_mode_context {
+ 	bool phys_bpp8_shared_with_16[MAX_DES_NUM_PHYS];
+-	bool pipes_bpp8_shared_with_16[MAX_DES_NUM_PIPES];
++	bool pipes_bpp8_shared_with_16[MAX_DES_NUM_SHARED_STREAMS];
+ 	u32 phys_double_bpps[MAX_DES_NUM_PHYS];
+-	u32 pipes_double_bpps[MAX_DES_NUM_PIPES];
++	u32 pipes_double_bpps[MAX_DES_NUM_SHARED_STREAMS];
++	u32 links_double_bpps[MAX_DES_NUM_LINKS];
+ };
+ 
+ struct max_des_route_hw {
+@@ -90,6 +98,8 @@ struct max_des_route_hw {
+ 	struct max_des_pipe *pipe;
+ 	struct max_des_phy *phy;
+ 	struct v4l2_mbus_frame_desc_entry entry;
++	/* Index into the contexts: the pipe, or the route if pipes are shared */
++	unsigned int slot;
+ 	bool is_tpg;
+ };
+ 
+@@ -164,6 +174,24 @@ static struct max_des_link *max_des_pad_
+ 	return &des->links[pad];
+ }
+ 
++/* The pipe a stream took at its start and keeps until another stream needs it */
++static struct max_des_pipe *
++max_des_find_shared_pipe(struct max_des *des, struct max_des_link *link,
++			 unsigned int stream)
++{
++	unsigned int i;
++
++	for (i = 0; i < des->ops->num_pipes; i++) {
++		struct max_des_pipe *pipe = &des->pipes[i];
++
++		if (pipe->link_id == link->index &&
++		    pipe->assigned_stream == (int)stream)
++			return pipe;
++	}
++
++	return NULL;
++}
++
+ static struct max_des_pipe *
+ max_des_find_link_pipe(struct max_des *des, struct max_des_link *link,
+ 		       int stream_idx)
+@@ -357,8 +385,17 @@ static int max_des_route_to_hw(struct ma
+ 		return -ENOENT;
+ 	}
+ 
+-	hw->pipe = max_des_find_link_pipe(des, link, route->sink_stream);
+-	if (!hw->pipe) {
++	if (des->share_pipes) {
++		/* No pipe unless the stream runs or was the last on one */
++		hw->pipe = max_des_find_shared_pipe(des, link,
++						    route->sink_stream);
++		hw->slot = route - state->routing.routes;
++	} else {
++		hw->pipe = max_des_find_link_pipe(des, link, route->sink_stream);
++		if (hw->pipe)
++			hw->slot = hw->pipe->index;
++	}
++	if (!hw->pipe && !des->share_pipes) {
+ 		dev_err(priv->dev,
+ 			"route_to_hw: no pipe for link %u stream %u\n",
+ 			link->index, route->sink_stream);
+@@ -405,7 +442,7 @@ static int max_des_link_to_hw(struct max
+ 	hw->link = link;
+ 
+ 	hw->pipe = max_des_find_link_pipe(des, hw->link, -1);
+-	if (!hw->pipe) {
++	if (!hw->pipe && !des->share_pipes) {
+ 		/*
+ 		 * No pipe is currently assigned to this link. This is normal
+ 		 * for links that are not enabled, and also for enabled links
+@@ -539,6 +576,22 @@ static int max_des_get_src_dst_vc_id(str
+ 	return 0;
+ }
+ 
++/* A stream of shared pipes leaves on the VC of its source stream, on any pipe */
++static int max_des_get_route_vc_id(struct max_des *des,
++				   struct max_des_remap_context *context,
++				   struct v4l2_subdev_route *route,
++				   struct max_des_route_hw *hw,
++				   unsigned int *dst_vc_id)
++{
++	if (des->share_pipes) {
++		*dst_vc_id = route->source_stream;
++		return 0;
++	}
++
++	return max_des_get_src_dst_vc_id(context, hw->slot, hw->phy->index,
++					 hw->entry.bus.csi2.vc, dst_vc_id);
++}
++
+ static int max_des_populate_remap_usage(struct max_des_priv *priv,
+ 					struct max_des_remap_context *context,
+ 					struct v4l2_subdev_state *state)
+@@ -555,13 +608,25 @@ static int max_des_populate_remap_usage(
+ 
+ 		if (hw.is_tpg)
+ 			context->tpg = true;
++		else
++			context->link_in_use[route->sink_pad] = true;
+ 
+-		context->pipe_in_use[hw.pipe->index] = true;
++		context->pipe_in_use[hw.slot] = true;
+ 	}
+ 
+ 	return 0;
+ }
+ 
++static bool max_des_link_in_use(struct max_des *des,
++				struct max_des_remap_context *context,
++				struct max_des_link_hw *hw)
++{
++	if (des->share_pipes)
++		return context->link_in_use[hw->link->index];
++
++	return hw->pipe && context->pipe_in_use[hw->pipe->index];
++}
++
+ static int max_des_get_supported_modes(struct max_des_priv *priv,
+ 				       struct max_des_remap_context *context,
+ 				       unsigned int *modes)
+@@ -582,16 +647,13 @@ static int max_des_get_supported_modes(s
+ 		if (ret)
+ 			return ret;
+ 
+-		if (!hw.pipe)
+-			continue;
+-
+ 		if (!hw.link->enabled)
+ 			continue;
+ 
+-		if (!hw.source->sd)
++		if (!max_des_link_in_use(des, context, &hw))
+ 			continue;
+ 
+-		if (!context->pipe_in_use[hw.pipe->index])
++		if (!hw.source->sd)
+ 			continue;
+ 
+ 		*modes &= max_ser_get_supported_modes(hw.source->sd);
+@@ -617,6 +679,10 @@ static int max_des_populate_remap_contex
+ 
+ 	context->mode = MAX_SERDES_GMSL_PIXEL_MODE;
+ 
++	/* A tunnel pipe takes a whole link, so streams cannot share pipes in it */
++	if (priv->des->share_pipes)
++		return modes & BIT(MAX_SERDES_GMSL_PIXEL_MODE) ? 0 : -EINVAL;
++
+ 	/*
+ 	 * If pixel mode is the only supported mode, do not try to see if
+ 	 * tunnel mode can be used.
+@@ -701,9 +767,14 @@ static int max_des_populate_remap_contex
+ 		if (ret)
+ 			return ret;
+ 
++		if (priv->des->share_pipes) {
++			context->pipe_phy_masks[hw.slot] |= BIT(hw.phy->index);
++			continue;
++		}
++
+ 		keep_vc = max_des_should_keep_vc(priv, &hw, modes);
+ 
+-		ret = max_des_map_src_dst_vc_id(context, hw.pipe->index, hw.phy->index,
++		ret = max_des_map_src_dst_vc_id(context, hw.slot, hw.phy->index,
+ 						hw.entry.bus.csi2.vc, keep_vc);
+ 		if (ret)
+ 			return ret;
+@@ -719,7 +790,7 @@ static int max_des_populate_mode_context
+ {
+ 	bool bpp8_not_shared_with_16_phys[MAX_DES_NUM_PHYS] = { 0 };
+ 	u32 undoubled_bpps_phys[MAX_DES_NUM_PHYS] = { 0 };
+-	u32 bpps_pipes[MAX_DES_NUM_PIPES] = { 0 };
++	u32 bpps_pipes[MAX_DES_NUM_SHARED_STREAMS] = { 0 };
+ 	struct max_des *des = priv->des;
+ 	bool embedded = false;
+ 	struct v4l2_subdev_route *route;
+@@ -767,9 +838,9 @@ static int max_des_populate_mode_context
+ 		if (ret)
+ 			return ret;
+ 
+-		bpps_pipes[hw.pipe->index] |= BIT(bpp);
++		bpps_pipes[hw.slot] |= BIT(bpp);
+ 		if (hw.entry.flags & V4L2_MBUS_FRAME_DESC_FL_EMBEDDED) {
+-			bpps_pipes[hw.pipe->index] |= BIT(8);
++			bpps_pipes[hw.slot] |= BIT(8);
+ 			embedded = true;
+ 		}
+ 	}
+@@ -788,7 +859,7 @@ static int max_des_populate_mode_context
+ 		if (ret)
+ 			return ret;
+ 
+-		sink_bpps = bpps_pipes[hw.pipe->index];
++		sink_bpps = bpps_pipes[hw.slot];
+ 
+ 		ret = max_serdes_process_bpps(priv->dev, sink_bpps, ~0U, &doubled_bpp);
+ 		if (ret)
+@@ -796,7 +867,7 @@ static int max_des_populate_mode_context
+ 
+ 		min_bpp = __ffs(sink_bpps);
+ 		max_bpp = __fls(sink_bpps);
+-		pipe_id = hw.pipe->index;
++		pipe_id = hw.slot;
+ 		phy_id = hw.phy->index;
+ 
+ 		if (bpp == doubled_bpp) {
+@@ -842,8 +913,11 @@ static int max_des_populate_mode_context
+ 		if (ret)
+ 			return ret;
+ 
+-		context->pipes_double_bpps[hw.pipe->index] &=
++		context->pipes_double_bpps[hw.slot] &=
+ 			context->phys_double_bpps[hw.phy->index];
++		if (des->share_pipes)
++			context->links_double_bpps[route->sink_pad] |=
++				context->pipes_double_bpps[hw.slot];
+ 	}
+ 
+ 	return 0;
+@@ -928,10 +1002,10 @@ static void max_des_get_pipe_mode(struct
+ 				  struct max_des_pipe *pipe,
+ 				  struct max_des_pipe_mode *mode)
+ {
+-	u32 double_bpps = context->pipes_double_bpps[pipe->index];
++	u32 double_bpps = context->pipes_double_bpps[pipe->slot];
+ 
+ 	if ((double_bpps & BIT(8)) &&
+-	    !context->pipes_bpp8_shared_with_16[pipe->index]) {
++	    !context->pipes_bpp8_shared_with_16[pipe->slot]) {
+ 		mode->dbl8 = true;
+ 		mode->dbl8mode = true;
+ 	}
+@@ -991,6 +1065,9 @@ static int max_des_set_modes(struct max_
+ 		struct max_des_pipe *pipe = &des->pipes[i];
+ 		struct max_des_pipe_mode mode = { 0 };
+ 
++		if (des->share_pipes && pipe->assigned_stream < 0)
++			continue;
++
+ 		max_des_get_pipe_mode(context, pipe, &mode);
+ 
+ 		if (!priv->resume_reconfigure_pending &&
+@@ -1028,9 +1105,13 @@ static int max_des_set_modes(struct max_
+ 		if (!hw.source->sd)
+ 			continue;
+ 
++		/* With shared pipes the streams that do not run have none. */
++		if (des->share_pipes)
++			pipe_double_bpps = context->links_double_bpps[i];
++
+ 		/* Gather double_bpps from all pipes assigned to this link. */
+ 		for (j = 0; j < des->ops->num_pipes; j++) {
+-			if (des->pipes[j].link_id == i)
++			if (!des->share_pipes && des->pipes[j].link_id == i)
+ 				pipe_double_bpps |= context->pipes_double_bpps[j];
+ 		}
+ 
+@@ -1067,16 +1148,13 @@ static int max_des_set_tunnel(struct max
+ 		if (ret)
+ 			return ret;
+ 
+-		if (!hw.pipe)
+-			continue;
+-
+ 		if (!hw.link->enabled)
+ 			continue;
+ 
+-		if (!hw.source->sd)
++		if (!max_des_link_in_use(des, context, &hw))
+ 			continue;
+ 
+-		if (!context->pipe_in_use[hw.pipe->index])
++		if (!hw.source->sd)
+ 			continue;
+ 
+ 		ret = max_ser_set_mode(hw.source->sd, context->mode);
+@@ -1242,7 +1320,10 @@ static int max_des_set_pipes_phy(struct
+ 		struct max_des_phy *phy;
+ 		unsigned int phy_id;
+ 
+-		phy_id = find_first_bit(&context->pipe_phy_masks[pipe->index],
++		if (des->share_pipes && pipe->assigned_stream < 0)
++			continue;
++
++		phy_id = find_first_bit(&context->pipe_phy_masks[pipe->slot],
+ 					des->ops->num_phys);
+ 
+ 		if (priv->unused_phy &&
+@@ -1385,8 +1466,8 @@ static int max_des_get_pipe_remaps(struc
+ 
+ 		src_vc_id = hw.entry.bus.csi2.vc;
+ 
+-		ret = max_des_get_src_dst_vc_id(context, pipe->index, hw.phy->index,
+-						src_vc_id, &dst_vc_id);
++		ret = max_des_get_route_vc_id(des, context, route, &hw,
++					      &dst_vc_id);
+ 		if (ret)
+ 			return ret;
+ 
+@@ -1598,6 +1679,165 @@ static int max_des_update_pipe_enable(st
+ 	return 0;
+ }
+ 
++static bool max_des_pipe_runs(struct max_des *des, struct max_des_pipe *pipe,
++			      u64 *streams_masks)
++{
++	u32 pad = max_des_link_to_pad(des, &des->links[pipe->link_id]);
++
++	return pipe->assigned_stream >= 0 &&
++	       (streams_masks[pad] & BIT_ULL(pipe->assigned_stream));
++}
++
++/*
++ * The pipe set to this stream since the routing was, else one that no stream had
++ * yet, else the one idle for longest. A pipe that is off but set to a running
++ * stream can stall both when it moves to another link, until a link is reset.
++ */
++static struct max_des_pipe *max_des_find_idle_pipe(struct max_des_priv *priv,
++						   struct max_des_link *link,
++						   unsigned int stream,
++						   unsigned long taken)
++{
++	struct max_des *des = priv->des;
++	struct max_des_pipe *idle = NULL;
++	unsigned int i;
++
++	for (i = 0; i < des->ops->num_pipes; i++) {
++		struct max_des_pipe *pipe = &des->pipes[i];
++
++		if (pipe->assigned_stream < 0 && pipe->link_id == link->index &&
++		    pipe->stream_id == stream)
++			return pipe;
++	}
++
++	for (i = 0; i < des->ops->num_pipes; i++) {
++		struct max_des_pipe *pipe = &des->pipes[i];
++
++		if (taken & BIT(i))
++			continue;
++
++		if (pipe->assigned_stream < 0)
++			return pipe;
++
++		if (!max_des_pipe_runs(des, pipe, priv->streams_masks) &&
++		    (!idle || time_before(pipe->stopped, idle->stopped)))
++			idle = pipe;
++	}
++
++	return idle;
++}
++
++/* Give a starting stream a shared pipe: the one it had, if it still has it */
++static int max_des_take_shared_pipe(struct max_des_priv *priv,
++				    struct max_des_link *link,
++				    unsigned int stream, unsigned int slot,
++				    unsigned long *taken)
++{
++	struct max_des *des = priv->des;
++	struct max_des_pipe *pipe = max_des_find_shared_pipe(des, link, stream);
++	long wait;
++	int ret;
++
++	if (!pipe)
++		pipe = max_des_find_idle_pipe(priv, link, stream, *taken);
++	if (!pipe) {
++		dev_warn(priv->dev,
++			 "link %u stream %u: all %u pipes carry a stream\n",
++			 link->index, stream, des->ops->num_pipes);
++		return -ENOSR;
++	}
++
++	wait = pipe->stopped + msecs_to_jiffies(MAX_DES_PIPE_IDLE_MS) - jiffies;
++	if (pipe->assigned_stream >= 0 && wait > 0)
++		msleep(jiffies_to_msecs(wait));
++
++	/* Off, and with nothing known about it, so it is written in full */
++	ret = des->ops->set_pipe_enable(des, pipe, false);
++	if (ret)
++		return ret;
++	pipe->enabled = false;
++
++	/* In one write: on its way it could name a stream another pipe carries */
++	ret = des->ops->set_pipe_source(des, pipe, link, stream);
++	if (ret)
++		return ret;
++
++	pipe->link_id = link->index;
++	pipe->stream_id = stream;
++	pipe->assigned_stream = stream;
++	pipe->slot = slot;
++
++	pipe->num_remaps = 0;
++	if (pipe->remaps)
++		devm_kfree(priv->dev, pipe->remaps);
++	pipe->remaps = NULL;
++
++	/* The mode too: a suspend resets the chip, but not what is noted here */
++	if (des->ops->set_pipe_mode) {
++		struct max_des_pipe_mode mode = { 0 };
++
++		ret = des->ops->set_pipe_mode(des, pipe, &mode);
++		if (ret)
++			return ret;
++		pipe->mode = mode;
++	}
++
++	pipe->stopped = jiffies;
++	*taken |= BIT(pipe->index);
++
++	return 0;
++}
++
++static int max_des_take_shared_pipes(struct max_des_priv *priv,
++				     struct v4l2_subdev_state *state,
++				     u32 pad, u64 streams_mask)
++{
++	struct max_des *des = priv->des;
++	struct v4l2_subdev_route *route;
++	unsigned long taken = 0;
++	unsigned int pass;
++	int ret;
++
++	/* The streams that still have a pipe first, or another could take it */
++	for (pass = 0; pass < 2; pass++) {
++		for_each_active_route(&state->routing, route) {
++			struct max_des_link *link =
++				max_des_pad_to_link(des, route->sink_pad);
++			struct max_des_pipe *own =
++				max_des_find_shared_pipe(des, link,
++							 route->sink_stream);
++
++			if (route->source_pad != pad ||
++			    !(streams_mask & BIT_ULL(route->source_stream)))
++				continue;
++			if (pass == 0 ? !own : own && (taken & BIT(own->index)))
++				continue;
++
++			ret = max_des_take_shared_pipe(priv, link,
++						       route->sink_stream,
++						       route - state->routing.routes,
++						       &taken);
++			if (ret)
++				return ret;
++		}
++	}
++
++	return 0;
++}
++
++/* Note when the pipes of the streams that no longer run became idle */
++static void max_des_idle_shared_pipes(struct max_des_priv *priv,
++				      u64 *streams_masks)
++{
++	struct max_des *des = priv->des;
++	unsigned int i;
++
++	for (i = 0; i < des->ops->num_pipes; i++)
++		if (max_des_pipe_runs(des, &des->pipes[i], priv->streams_masks) &&
++		    !max_des_pipe_runs(des, &des->pipes[i], streams_masks))
++			des->pipes[i].stopped = jiffies;
++}
++
+ static int max_des_update_pipe(struct max_des_priv *priv,
+ 			       struct max_des_remap_context *context,
+ 			       struct max_des_pipe *pipe,
+@@ -1606,6 +1846,15 @@ static int max_des_update_pipe(struct ma
+ {
+ 	int ret;
+ 
++	/*
++	 * A stopped stream keeps its shared pipe as it is until another stream
++	 * takes it: switching it off can cut the stream's last frame on the
++	 * output that the other cameras use too.
++	 */
++	if (priv->des->share_pipes &&
++	    !max_des_pipe_runs(priv->des, pipe, streams_masks))
++		return 0;
++
+ 	ret = max_des_update_pipe_remaps(priv, context, pipe,
+ 					 state, streams_masks);
+ 	if (ret)
+@@ -2385,12 +2634,16 @@ static int max_des_get_frame_desc_state(
+ 		if (pad != route->source_pad)
+ 			continue;
+ 
++		/* The kernel's descriptor has no room for more */
++		if (fd->num_entries == V4L2_FRAME_DESC_ENTRY_MAX)
++			return -E2BIG;
++
+ 		ret = max_des_route_to_hw(priv, state, route, &hw);
+ 		if (ret)
+ 			return ret;
+ 
+-		ret = max_des_get_src_dst_vc_id(&context, hw.pipe->index, hw.phy->index,
+-						hw.entry.bus.csi2.vc, &dst_vc_id);
++		ret = max_des_get_route_vc_id(priv->des, &context, route, &hw,
++					      &dst_vc_id);
+ 		if (ret)
+ 			return ret;
+ 
+@@ -2471,7 +2724,43 @@ static void max_des_reset_pipe_assignmen
+ 	for (i = 0; i < des->ops->num_pipes; i++) {
+ 		des->pipes[i].assigned_stream = -1;
+ 		des->pipes[i].link_id = i % des->ops->num_links;
++		des->pipes[i].slot = i;
++	}
++}
++
++/*
++ * One pipe carries one stream. More streams than there are pipes, or more on one
++ * output than it has plain VCs, have to share the pipes. Return 1 if @routing needs that, 0 if
++ * it does not, and an error if this deserializer cannot do it.
++ */
++static int max_des_routing_shares_pipes(struct max_des *des,
++					struct v4l2_subdev_krouting *routing)
++{
++	unsigned int phy_streams[MAX_DES_NUM_PHYS] = { 0 };
++	struct v4l2_subdev_route *route;
++	unsigned int num = 0, max_vcs = 0;
++
++	for_each_active_route(routing, route) {
++		struct max_des_phy *phy = max_des_pad_to_phy(des, route->source_pad);
++
++		if (max_des_pad_is_tpg(des, route->sink_pad) || !phy)
++			return 0;
++		num++;
++		max_vcs = max(max_vcs, ++phy_streams[phy->index]);
+ 	}
++
++	if (num <= des->ops->num_pipes && max_vcs <= MAX_SERDES_VC_ID_NUM)
++		return 0;
++
++	if (!des->ops->ext_vc || !des->ops->set_pipe_source ||
++	    routing->num_routes > MAX_DES_NUM_SHARED_STREAMS)
++		return num <= des->ops->num_pipes ? 0 : -ENOSPC;
++
++	for_each_active_route(routing, route)
++		if (route->source_stream >= MAX_DES_NUM_SHARED_STREAMS)
++			return -EINVAL;
++
++	return 1;
+ }
+ 
+ static int __max_des_set_routing(struct v4l2_subdev *sd,
+@@ -2517,16 +2806,46 @@ static int max_des_set_routing(struct v4
+ {
+ 	struct max_des_priv *priv = sd_to_priv(sd);
+ 	struct max_des *des = priv->des;
++	unsigned int i;
++	int share_pipes;
+ 	int ret;
+ 
+ 	if (which == V4L2_SUBDEV_FORMAT_ACTIVE && des->active)
+ 		return -EBUSY;
+ 
++	share_pipes = max_des_routing_shares_pipes(des, routing);
++	if (share_pipes < 0)
++		return share_pipes;
++
++	/* Stopped streams left shared pipes on, and those now lose their stream */
++	for (i = 0; which == V4L2_SUBDEV_FORMAT_ACTIVE && des->share_pipes &&
++	     i < des->ops->num_pipes; i++) {
++		ret = des->ops->set_pipe_enable(des, &des->pipes[i], false);
++		if (ret)
++			return ret;
++		des->pipes[i].enabled = false;
++	}
++
+ 	ret = __max_des_set_routing(sd, state, routing);
+-	if (!ret && which == V4L2_SUBDEV_FORMAT_ACTIVE)
+-		max_des_reset_pipe_assignments(des);
++	if (ret || which != V4L2_SUBDEV_FORMAT_ACTIVE)
++		return ret;
+ 
+-	return ret;
++	des->share_pipes = share_pipes;
++	max_des_reset_pipe_assignments(des);
++
++	/* Shared pipes start out each set to a stream of its own */
++	for (i = 0; des->share_pipes && i < des->ops->num_pipes; i++) {
++		struct max_des_pipe *pipe = &des->pipes[i];
++
++		pipe->stream_id = i / des->ops->num_links;
++		ret = des->ops->set_pipe_source(des, pipe,
++						&des->links[pipe->link_id],
++						pipe->stream_id);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
+ }
+ 
+ static int max_des_update_link(struct max_des_priv *priv,
+@@ -2735,9 +3054,17 @@ static int max_des_update_streams(struct
+ 	/*
+ 	 * Active routing changes reset per-link stream-to-pipe assignments.
+ 	 * Reset them again for each stream update so they are configured
+-	 * according to current routing and stream masks.
++	 * according to current routing and stream masks. A shared pipe keeps
++	 * its stream: the ones that run must stay where they are.
+ 	 */
+-	max_des_reset_pipe_assignments(des);
++	if (!des->share_pipes) {
++		max_des_reset_pipe_assignments(des);
++	} else if (enable) {
++		ret = max_des_take_shared_pipes(priv, state, pad,
++						updated_streams_mask);
++		if (ret)
++			return ret;
++	}
+ 
+ 	ret = max_des_populate_remap_context(priv, &context, state);
+ 	if (ret)
+@@ -2813,6 +3140,9 @@ static int max_des_update_streams(struct
+ 			goto err_revert_active_enable;
+ 	}
+ 
++	if (des->share_pipes)
++		max_des_idle_shared_pipes(priv, streams_masks);
++
+ 	devm_kfree(priv->dev, priv->streams_masks);
+ 	priv->streams_masks = streams_masks;
+ 	priv->resume_reconfigure_pending = false;
+--- a/drivers/media/i2c/maxim-serdes/max_des.h
++++ b/drivers/media/i2c/maxim-serdes/max_des.h
+@@ -40,6 +40,10 @@ struct max_des_pipe {
+ 	unsigned int stream_id;
+ 	unsigned int link_id;
+ 	int assigned_stream;
++	/* The route this pipe carries: its index into the per-route contexts */
++	unsigned int slot;
++	/* When its stream stopped, for shared pipes */
++	unsigned long stopped;
+ 	unsigned int phy_id;
+ 	bool phy_programmed;
+ 	struct max_des_remap *remaps;
+@@ -79,6 +83,8 @@ struct max_des_ops {
+ 	bool use_atr;
+ 	bool needs_single_link_version;
+ 	bool needs_unique_stream_id;
++	/* Output VCs above 3 */
++	bool ext_vc;
+ 
+ 	struct max_serdes_phys_configs phys_configs;
+ 	struct max_serdes_tpg_entries tpg_entries;
+@@ -104,6 +110,9 @@ struct max_des_ops {
+ 				  unsigned int stream_id);
+ 	int (*set_pipe_link)(struct max_des *des, struct max_des_pipe *pipe,
+ 			     struct max_des_link *link);
++	/* Link and stream in one write; needed to share pipes */
++	int (*set_pipe_source)(struct max_des *des, struct max_des_pipe *pipe,
++			       struct max_des_link *link, unsigned int stream_id);
+ 	int (*set_pipe_phy)(struct max_des *des, struct max_des_pipe *pipe,
+ 			    struct max_des_phy *phy);
+ 	int (*set_pipe_tunnel_phy)(struct max_des *des, struct max_des_pipe *pipe,
+@@ -146,6 +155,8 @@ struct max_des {
+ 	bool active;
+ 	bool pipe_stream_autoselect;
+ 	bool frame_sync_enable;
++	/* More streams are routed than run at once: each takes a pipe at its start */
++	bool share_pipes;
+ };
+ 
+ int max_des_probe(struct i2c_client *client, struct max_des *des);
