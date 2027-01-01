@@ -1,0 +1,224 @@
+Subject: [PATCH] media: tegra: separate VI buffer queue and control locking
+
+Keep buffer recycling independent of slow sensor controls. Use the vb2
+queue mutex for buffer operations, taking video_lock inside it for
+stream transitions. Serialize format changes and teardown in the same
+order. Layout controls already hold the handler lock and must not wait
+for the queue there.
+
+diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/platform/tegra/camera/vi/channel.c
+--- a/drivers/media/platform/tegra/camera/vi/channel.c
++++ b/drivers/media/platform/tegra/camera/vi/channel.c
+@@ -467,4 +467,26 @@
+ 				unsigned long arg)
+ {
++	struct tegra_channel *chan = video_drvdata(filp);
++	long ret;
++
++	switch (_IOC_NR(cmd)) {
++	/* Match compat formats too. Enumeration can rebuild a stale bitmap.
++	 * Hold the queue stable across the busy check and format update.
++	 */
++	case _IOC_NR(VIDIOC_ENUM_FRAMESIZES):
++	case _IOC_NR(VIDIOC_ENUM_FRAMEINTERVALS):
++	case _IOC_NR(VIDIOC_ENUM_FMT):
++	case _IOC_NR(VIDIOC_G_FMT):
++	case _IOC_NR(VIDIOC_TRY_FMT):
++	case _IOC_NR(VIDIOC_S_FMT):
++	case _IOC_NR(VIDIOC_S_DV_TIMINGS):
++	case _IOC_NR(VIDIOC_S_PARM):
++		if (mutex_lock_interruptible(&chan->queue_lock))
++			return -ERESTARTSYS;
++		ret = video_ioctl2(filp, cmd, arg);
++		mutex_unlock(&chan->queue_lock);
++		return ret;
++	}
++
+ 	switch (cmd) {
+ 	case VIDIOC_QUERYCTRL:
+@@ -476,5 +498,5 @@
+ 	case VIDIOC_S_EXT_CTRLS:
+ 	case VIDIOC_TRY_EXT_CTRLS:
+-		tegra_channel_refresh_ctrls(video_drvdata(filp));
++		tegra_channel_refresh_ctrls(chan);
+ 		break;
+ 	default:
+@@ -1256,5 +1278,5 @@
+ EXPORT_SYMBOL(tegra_channel_set_power);
+ 
+-static int tegra_channel_start_streaming(struct vb2_queue *vq, u32 count)
++static int tegra_channel_start_streaming_locked(struct vb2_queue *vq, u32 count)
+ {
+ 	struct tegra_channel *chan = vb2_get_drv_priv(vq);
+@@ -1277,4 +1299,16 @@
+ }
+ 
++/* vb2 holds queue_lock, including implicit file I/O starts. */
++static int tegra_channel_start_streaming(struct vb2_queue *vq, u32 count)
++{
++	struct tegra_channel *chan = vb2_get_drv_priv(vq);
++	int ret;
++
++	mutex_lock(&chan->video_lock);
++	ret = tegra_channel_start_streaming_locked(vq, count);
++	mutex_unlock(&chan->video_lock);
++	return ret;
++}
++
+ static void tegra_channel_stop_streaming(struct vb2_queue *vq)
+ {
+@@ -1282,4 +1316,5 @@
+ 	struct tegra_mc_vi *vi = chan->vi;
+ 
++	mutex_lock(&chan->video_lock);
+ 	if (vi->fops) {
+ 		vi->fops->vi_stop_streaming(vq);
+@@ -1289,4 +1324,5 @@
+ 	/* Clean-up recorded videobuf2 queue initial timestamp */
+ 	queue_init_ts = 0;
++	mutex_unlock(&chan->video_lock);
+ }
+ 
+@@ -1573,4 +1609,7 @@
+ }
+ 
++static int tegra_channel_apply_ctrl(struct tegra_channel *chan,
++				    struct v4l2_ctrl *ctrl);
++
+ int tegra_channel_s_ctrl(struct v4l2_ctrl *ctrl)
+ {
+@@ -1580,4 +1619,28 @@
+ 
++	switch (ctrl->id) {
++	case TEGRA_CAMERA_CID_VI_BYPASS_MODE:
++	case TEGRA_CAMERA_CID_VI_HEIGHT_ALIGN:
++	case TEGRA_CAMERA_CID_VI_SIZE_ALIGN:
++	case TEGRA_CAMERA_CID_VI_PREFERRED_STRIDE:
++		/* The handler lock is held. Never wait for the queue in
++		 * reverse order or change the layout of allocated buffers.
++		 */
++		if (!mutex_trylock(&chan->queue_lock))
++			return -EBUSY;
++		err = vb2_is_busy(&chan->queue) ? -EBUSY :
++			tegra_channel_apply_ctrl(chan, ctrl);
++		mutex_unlock(&chan->queue_lock);
++		return err;
++	default:
++		return tegra_channel_apply_ctrl(chan, ctrl);
++	}
++}
++
++static int tegra_channel_apply_ctrl(struct tegra_channel *chan,
++				    struct v4l2_ctrl *ctrl)
++{
++	int err = 0;
++
+ 	switch (ctrl->id) {
+ 	case TEGRA_CAMERA_CID_GAIN_TPG:
+ 		{
+@@ -2214,4 +2277,5 @@
+ {
+ 	/* Drain ioctls before unregister lets the sensor free its callbacks. */
++	mutex_lock(&chan->queue_lock);
+ 	mutex_lock(&chan->video_lock);
+ 	tegra_channel_free_sensor_properties(chan->subdev_on_csi);
+@@ -2221,4 +2285,5 @@
+ 	chan->subdev_on_csi = NULL;
+ 	mutex_unlock(&chan->video_lock);
++	mutex_unlock(&chan->queue_lock);
+ }
+ EXPORT_SYMBOL(tegra_channel_remove_subdevices);
+@@ -2723,8 +2788,10 @@
+ 
+ 	trace_tegra_channel_open(vdev->name);
++	mutex_lock(&chan->queue_lock);
+ 	mutex_lock(&chan->video_lock);
+ 	ret = v4l2_fh_open(fp);
+ 	if (ret || !v4l2_fh_is_singular_file(fp)) {
+ 		mutex_unlock(&chan->video_lock);
++		mutex_unlock(&chan->queue_lock);
+ 		return ret;
+ 	}
+@@ -2751,9 +2818,11 @@
+ 
+ 	mutex_unlock(&chan->video_lock);
++	mutex_unlock(&chan->queue_lock);
+ 	return 0;
+ 
+ fail:
+-	_vb2_fop_release(fp, NULL);
++	v4l2_fh_release(fp);
+ 	mutex_unlock(&chan->video_lock);
++	mutex_unlock(&chan->queue_lock);
+ 	return ret;
+ }
+@@ -2768,13 +2837,15 @@
+ 
+ 	trace_tegra_channel_close(vdev->name);
++	mutex_lock(&chan->queue_lock);
++	is_singular = v4l2_fh_is_singular_file(fp);
++	/* Releasing the owner may call stop_streaming, which takes video_lock. */
++	ret = _vb2_fop_release(fp, NULL);
++
++	if (!is_singular) {
++		mutex_unlock(&chan->queue_lock);
++		return ret;
++	}
++
+ 	mutex_lock(&chan->video_lock);
+-	is_singular = v4l2_fh_is_singular_file(fp);
+-	ret = _vb2_fop_release(fp, NULL);
+-
+-	if (!is_singular) {
+-		mutex_unlock(&chan->video_lock);
+-		return ret;
+-	}
+-
+ 	if (tegra_channel_verify_focuser(vdev)) {
+ 		ret = tegra_channel_set_power(chan, false);
+@@ -2784,4 +2855,5 @@
+ 
+ 	mutex_unlock(&chan->video_lock);
++	mutex_unlock(&chan->queue_lock);
+ 	return ret;
+ }
+@@ -3369,4 +3441,5 @@
+ 	chan->num_subdevs = 0;
+ 	mutex_init(&chan->video_lock);
++	mutex_init(&chan->queue_lock);
+ 	chan->capture_descr_index = 0;
+ 	chan->capture_descr_sequence = 0;
+@@ -3413,5 +3486,5 @@
+ 	chan->queue.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+ 	chan->queue.io_modes = VB2_MMAP | VB2_DMABUF | VB2_READ | VB2_USERPTR;
+-	chan->queue.lock = &chan->video_lock;
++	chan->queue.lock = &chan->queue_lock;
+ 	chan->queue.drv_priv = chan;
+ 	chan->queue.buf_struct_size = sizeof(struct tegra_channel_buffer);
+@@ -3475,8 +3548,8 @@
+ 
++	mutex_lock(&chan->queue_lock);
++	vb2_queue_release(&chan->queue);
++	mutex_lock(&chan->video_lock);
+ 	tegra_channel_dealloc_buffer_queue(chan);
+-
+ 	v4l2_ctrl_handler_free(&chan->ctrl_handler);
+-	mutex_lock(&chan->video_lock);
+-	vb2_queue_release(&chan->queue);
+ #if IS_ENABLED(CONFIG_VIDEOBUF2_DMA_CONTIG)
+ 	tegra_vb2_dma_cleanup(vi_unit_dev, chan->alloc_ctx,
+@@ -3484,4 +3557,5 @@
+ #endif
+ 	mutex_unlock(&chan->video_lock);
++	mutex_unlock(&chan->queue_lock);
+ 
+ 	tegra_camera_device_unregister(chan);
+diff --git a/include/media/mc_common.h b/include/media/mc_common.h
+--- a/include/media/mc_common.h
++++ b/include/media/mc_common.h
+@@ -166,4 +166,5 @@
+ 	struct media_pipeline pipe;
+ 	struct mutex video_lock;
++	struct mutex queue_lock; /* Take before video_lock when both are needed. */
+ 
+ 	struct tegra_mc_vi *vi;
