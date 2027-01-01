@@ -212,6 +212,9 @@ struct ds5_sensor {
 	 */
 	const struct ds5_desc_ctrl *desc_ctrls;
 	unsigned int n_desc_ctrls;
+	/* Global Intent default template and the type ops that return it */
+	u8 *intent_default;
+	struct v4l2_ctrl_type_ops intent_type_ops;
 	int pipe_id;
 	/* The camera may still send on pipe_id though capture has stopped */
 	bool pipe_held;
