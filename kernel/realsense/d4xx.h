@@ -340,6 +340,8 @@ struct ds5_dev {
 	*/
 	u16 cached_device_type;
 	u16 d585_product_id; /* Last known PID for hardware recovery and ESYNC. */
+	bool d585f_check;	/* Terminal NACK, translation not yet checked */
+	bool d585f_reconnect;	/* Reset known, completion pending across roles */
 
 	/* Camera-resident format descriptor, parsed once per camera. Written
 	 * under lock before any subdev registers; the tables it points at live
