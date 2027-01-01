@@ -1307,9 +1307,22 @@ static bool ds5_i2c_should_retry(struct ds5 *state, int tries, unsigned long sta
 		time_before(jiffies, start + msecs_to_jiffies(DS5_DFU_DOWNLOAD_RETRY_MS));
 }
 
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+static bool ds5_nack(int ret)
+{
+	return ret == -EREMOTEIO || ret == -ENXIO;
+}
+#endif
+
 static void ds5_i2c_window_note(struct ds5 *state, const char *func, u16 reg,
 				int tries, int ret, unsigned long start)
 {
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+	/* Only flag the last error. Never replay a command or take hwmc_lock here. */
+	if (ds5_nack(ret) && state->ds5_dev &&
+	    READ_ONCE(state->ds5_dev->d585_product_id) == D585F_PID)
+		WRITE_ONCE(state->ds5_dev->d585f_check, true);
+#endif
 	if (!ret && tries > DS5_I2C_RETRY_COUNT)
 		dev_notice(&state->client->dev,
 			   "%s(): 0x%04x done on try %d, %u ms into the DFU retry window\n",
@@ -3151,14 +3164,14 @@ static int ds5_sensor_s_stream(struct v4l2_subdev *sd, int on)
 }
 
 #ifdef CONFIG_VIDEO_D4XX_SERDES
-static int ds5_d585f_reconnect(struct ds5 *state);
+static int ds5_d585f_reconnect(struct ds5 *state, bool verify);
 #endif
 
 /*
  * Admit the operation before accessing the serializer, then drop io_sem
  * before recovery takes it exclusively.
  */
-static int ds5_prepare_access(struct ds5 *state)
+static int ds5_prepare_access(struct ds5 *state, bool verify)
 {
 	int ret;
 
@@ -3167,7 +3180,7 @@ static int ds5_prepare_access(struct ds5 *state)
 	ds5_dfu_read_unlock(&ds5_io_sem);
 #ifdef CONFIG_VIDEO_D4XX_SERDES
 	if (!ret)
-		ret = ds5_d585f_reconnect(state);
+		ret = ds5_d585f_reconnect(state, verify);
 #endif
 	return ret;
 }
@@ -3181,7 +3194,7 @@ static int ds5_stream_set_guarded(struct ds5 *state, struct ds5_sensor *sensor,
 	int ret;
 
 	ds5_dfu_read_lock(&ds5_maintenance_sem);
-	ret = ds5_prepare_access(state);
+	ret = ds5_prepare_access(state, on);
 	if (!ret) {
 		ret = ds5_stream_set(state, sensor, on);
 	} else if (!on) {
@@ -4496,9 +4509,12 @@ static bool ds5_d585f_usb_first(struct ds5 *state)
 	       priority == DS5_D585F_USB_FIRST;
 }
 
-static bool ds5_nack(int ret)
+static bool ds5_d585f_supported(struct ds5 *state)
 {
-	return ret == -EREMOTEIO || ret == -ENXIO;
+	return READ_ONCE(state->ds5_dev->d585_product_id) == D585F_PID &&
+	       state->d58x_pixel_mode && state->ser_ops == &max96717_interface &&
+	       state->dser_ops == &max96712_interface &&
+	       state->gmsl_link == 0 && state->g_ctx.ser_reg == 0x40;
 }
 
 /*
@@ -4517,8 +4533,8 @@ static int ds5_d585f_control(struct ds5 *state, bool restore)
 	if (!p || !dev->serdes_setup_complete)
 		goto out;
 	/* Multiple serializers can share the power-on address. */
-	if (dev->dser_control->users != 1) {
-		ret = -EBUSY;
+	if (dev->dser_control->users != 1 || !ds5_d585f_supported(p)) {
+		ret = restore ? -EBUSY : 0;
 		goto out;
 	}
 
@@ -4582,10 +4598,7 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 	unsigned long serdes_ts = 0;
 	int serdes_ret = 0;
 	int serdes_retries = 0;
-	bool d585f = d585_product_id == D585F_PID && state->d58x_pixel_mode &&
-		     state->ser_ops == &max96717_interface &&
-		     state->dser_ops == &max96712_interface &&
-		     state->gmsl_link == 0 && state->g_ctx.ser_reg == 0x40;
+	bool d585f = ds5_d585f_supported(state);
 	bool usb_first = false;
 	bool link_missing = false;
 #endif
@@ -4879,6 +4892,17 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 	dev_info(&state->client->dev,
 		"%s(): GMSL link recovered (device type 0x%04x)\n",
 		__func__, dev_type);
+
+	return ds5_finish_reset(state, dev_type, d585_proto_reset, post_dfu_reset);
+}
+
+/* Complete a host reset, a USB return or a detected camera restart. */
+static int ds5_finish_reset(struct ds5 *state, u16 dev_type,
+			    bool d585_proto_reset, bool post_dfu_reset)
+{
+	struct v4l2_ctrl *sync_mode;
+	int ret;
+
 	if (dev_type == DS5_DEVICE_TYPE_D58X) {
 		ret = d500_refresh_product_id_locked(state);
 		if (ret)
@@ -4886,16 +4910,6 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 				 "%s(): cannot refresh D585 PID after reset (%d)\n",
 				 __func__, ret);
 	}
-
-	return ds5_finish_reset(state, dev_type, d585_proto_reset, post_dfu_reset);
-}
-
-/* Complete the same reset immediately or after the camera returns from USB. */
-static int ds5_finish_reset(struct ds5 *state, u16 dev_type,
-			    bool d585_proto_reset, bool post_dfu_reset)
-{
-	struct v4l2_ctrl *sync_mode;
-	int ret;
 
 	/* 8. Verify device is operational by reading firmware version */
 	ret = ds5_read(state, DS5_FW_VERSION, &state->fw_version);
@@ -4988,18 +5002,40 @@ static int ds5_finish_reset(struct ds5 *state, u16 dev_type,
  * The caller holds maintenance_sem. A probe while USB owns the camera
  * must not start another reset or wait for the full reset timeout.
  */
-static int ds5_d585f_reconnect(struct ds5 *state)
+static int ds5_d585f_reconnect(struct ds5 *state, bool verify)
 {
 	struct ds5_dev *dev = state->ds5_dev;
 	u16 status, type;
 	int ret = 0;
 
-	if (!READ_ONCE(dev->d585f_reconnect))
+	/* STREAMON and GVD can be the first operation after a silent restart. */
+	if (!READ_ONCE(dev->d585f_reconnect) &&
+	    !READ_ONCE(dev->d585f_check) &&
+	    !(verify && READ_ONCE(dev->d585_product_id) == D585F_PID))
 		return 0;
 
 	mutex_lock(&dev->hwmc_lock);
-	if (!READ_ONCE(dev->d585f_reconnect))
-		goto out;
+	if (!READ_ONCE(dev->d585f_reconnect)) {
+		if (!verify && !READ_ONCE(dev->d585f_check))
+			goto out;
+		/* Consume before checking so a concurrent NACK is not lost. */
+		WRITE_ONCE(dev->d585f_check, false);
+		ret = ds5_d585f_control(state, false);
+		if (ret != -ENOLINK) {
+			if (ret)
+				WRITE_ONCE(dev->d585f_check, true);
+			goto out;
+		}
+
+		/* No host reset ran. Invalidate all roles once, even if restoring
+		 * the serializer succeeds before HKR is ready.
+		 */
+		WRITE_ONCE(dev->d585f_reconnect, true);
+		atomic_inc(ds5_get_reset_gen(state));
+		WRITE_ONCE(dev->cached_device_type, DS5_DEVICE_TYPE_UNKNOWN);
+		ds5_reset_streaming_flags(dev);
+		dev_info(&state->client->dev, "D585F lost GMSL translation, restoring camera\n");
+	}
 	ret = ds5_d585f_control(state, true);
 	if (ret)
 		goto out;
@@ -5584,7 +5620,7 @@ static int ds5_s_ctrl(struct v4l2_ctrl *ctrl)
 
 	mutex_lock(&state->lock);
 	ds5_dfu_read_lock(&ds5_maintenance_sem);
-	ret = ds5_prepare_access(state);
+	ret = ds5_prepare_access(state, false);
 	if (ret) {
 		ds5_dfu_read_unlock(&ds5_maintenance_sem);
 		mutex_unlock(&state->lock);
@@ -6674,7 +6710,7 @@ static int ds5_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 	int ret;
 
 	ds5_dfu_read_lock(&ds5_maintenance_sem);
-	ret = ds5_prepare_access(state);
+	ret = ds5_prepare_access(state, ctrl->id == DS5_CAMERA_CID_GVD);
 	if (!ret)
 		ret = ds5_g_volatile_ctrl_impl(state, ctrl, sensor);
 	ds5_dfu_read_unlock(&ds5_maintenance_sem);
@@ -7251,6 +7287,7 @@ static void ds5_init_ds5_dev(struct ds5 *state, struct ds5_dev *ds5_dev)
 	ds5_dev->serdes_setup_complete = false;
 	ds5_dev->cached_device_type = DS5_DEVICE_TYPE_UNKNOWN;
 	ds5_dev->d585_product_id = 0;
+	ds5_dev->d585f_check = false;
 	ds5_dev->d585f_reconnect = false;
 	ds5_dev->configured_device_mode = D500_DEVICE_MODE_3C;
 	ds5_dev->active_device_mode = D500_DEVICE_MODE_3C;
@@ -10821,9 +10858,10 @@ static int ds5_dfu_device_open(struct inode *inode, struct file *file)
 	}
 
 	if (state->dfu_dev.dfu_state_flag != DS5_DFU_RECOVERY &&
-	    READ_ONCE(state->ds5_dev->d585f_reconnect)) {
+	    (READ_ONCE(state->ds5_dev->d585f_reconnect) ||
+	     READ_ONCE(state->ds5_dev->d585f_check))) {
 		ds5_dfu_read_lock(&ds5_maintenance_sem);
-		ret = ds5_prepare_access(state);
+		ret = ds5_prepare_access(state, false);
 		ds5_dfu_read_unlock(&ds5_maintenance_sem);
 		if (ret) {
 			mutex_unlock(&state->lock);
