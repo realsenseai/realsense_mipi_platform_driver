@@ -1,0 +1,33 @@
+Subject: [PATCH] media: tegra: defer VI5 dequeue until stream start succeeds
+
+Keep enqueue running so VI receives capture requests before the sensor
+starts. If the sensor or blob setup fails, a running dequeue worker may
+already be waiting for a frame that will never arrive. The timed wait in
+vi_capture_status is uninterruptible, so kthread_stop can stall the
+failed STREAMON for the full capture timeout.
+
+Create both workers up front to preserve the existing error unwind.
+Start dequeue only after setup succeeds. On failure kthread_stop can
+discard the unstarted task and the existing cleanup returns the buffers.
+
+diff --git a/drivers/media/platform/tegra/camera/vi/vi5_fops.c b/drivers/media/platform/tegra/camera/vi/vi5_fops.c
+--- a/drivers/media/platform/tegra/camera/vi/vi5_fops.c
++++ b/drivers/media/platform/tegra/camera/vi/vi5_fops.c
+@@ -1003,7 +1003,6 @@
+ 		goto done;
+ 	}
+ 	get_task_struct(chan->kthread_capture_dequeue);
+-	wake_up_process(chan->kthread_capture_dequeue);
+ 
+ done:
+ 	return err;
+@@ -1206,6 +1205,9 @@
+ 		goto err_write_blobs;
+ 
+ 	vi5_start_end(chan, true);
++	/* A failed start must never wait for a capture completion. */
++	if (!chan->bypass)
++		wake_up_process(chan->kthread_capture_dequeue);
+ 
+ 	return 0;
+ 
