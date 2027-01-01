@@ -99,8 +99,8 @@ static int max96717_write_reg(struct device *dev, u16 addr, u8 val)
 
 	err = regmap_write(priv->regmap, addr, val);
 	if (err)
-		dev_err(dev, "%s:i2c write failed, 0x%x = %x\n",
-			__func__, addr, val);
+		dev_err(dev, "%s:i2c write failed, 0x%x = %x: %d\n",
+			__func__, addr, val, err);
 
 	/* delay before next i2c command as required for SERDES link */
 	usleep_range(100, 110);
@@ -161,10 +161,14 @@ int max96717_setup_control(struct device *dev)
 
 	if (!priv->pixel_mode) {
 		err = max96717_write_reg(dev, MAX96717_REG1_ADDR, 0x08);
-		err |= regmap_update_bits(priv->regmap, MAX96717_RLMSCE_ADDR,
-					 MAX96717_ENMINUS_FORCE_ON,
-					 MAX96717_ENMINUS_FORCE_ON);
-		err |= max96717_write_reg(dev, MAX96717_CTRL0_ADDR,
+		if (err)
+			goto error;
+		err = regmap_update_bits(priv->regmap, MAX96717_RLMSCE_ADDR,
+					MAX96717_ENMINUS_FORCE_ON,
+					MAX96717_ENMINUS_FORCE_ON);
+		if (err)
+			goto error;
+		err = max96717_write_reg(dev, MAX96717_CTRL0_ADDR,
 			g_ctx->serdes_csi_link == GMSL_SERDES_CSI_LINK_A ?
 			0x21 : 0x22);
 		if (err)
@@ -173,10 +177,11 @@ int max96717_setup_control(struct device *dev)
 	}
 
 	err = max96717_write_reg(dev, MAX96717_I2C4_ADDR, (g_ctx->sdev_reg << 1));
-	err |= max96717_write_reg(dev, MAX96717_I2C5_ADDR, (g_ctx->sdev_def << 1));
-	if (err) {
+	if (err)
 		goto error;
-	}
+	err = max96717_write_reg(dev, MAX96717_I2C5_ADDR, (g_ctx->sdev_def << 1));
+	if (err)
+		goto error;
 
 	g_ctx->serdev_found = true;
 
@@ -425,15 +430,14 @@ static int max96717_mipi_rx_reset_pulse(struct device *dev)
 	struct max96717 *priv = dev_get_drvdata(dev);
 	u8 reset = priv->pixel_mode ? MAX96717_MIPI_RX0_RESET : 0x08;
 	u8 normal = priv->pixel_mode ? MAX96717_MIPI_RX0_NORMAL : 0x00;
-	int err;
+	int err, release_err;
 
-	err  = max96717_write_reg(dev, MAX96717_MIPI_RX0_ADDR,
-				  reset);
+	err = max96717_write_reg(dev, MAX96717_MIPI_RX0_ADDR, reset);
 	usleep_range(2000, 2100);
-	err |= max96717_write_reg(dev, MAX96717_MIPI_RX0_ADDR,
-				  normal);
+	/* Always deassert, even if the first transfer was not acknowledged. */
+	release_err = max96717_write_reg(dev, MAX96717_MIPI_RX0_ADDR, normal);
 
-	return err;
+	return err ? err : release_err;
 }
 
 int max96717_init_settings(struct device *dev)
@@ -499,25 +503,31 @@ int max96717_init_settings(struct device *dev)
 	priv->active_vc_mask = 0;
 	priv->rx_rearm_pending = false;
 
-	err |= max96717_set_registers(dev, gpio_release,
-				     ARRAY_SIZE(gpio_release));
+	err = max96717_set_registers(dev, gpio_release, ARRAY_SIZE(gpio_release));
+	if (err)
+		goto out;
 
 	if (priv->pixel_mode) {
-		err |= max96717_set_registers(dev, ser_cfg_pre,
-					     ARRAY_SIZE(ser_cfg_pre));
+		err = max96717_set_registers(dev, ser_cfg_pre, ARRAY_SIZE(ser_cfg_pre));
+		if (err)
+			goto out;
 		msleep(100);
-		err |= max96717_set_registers(dev, ser_cfg_mid,
-					     ARRAY_SIZE(ser_cfg_mid));
-		err |= max96717_mipi_rx_reset_pulse(dev);
-		err |= max96717_set_registers(dev, ser_cfg_post,
-					     ARRAY_SIZE(ser_cfg_post));
+		err = max96717_set_registers(dev, ser_cfg_mid, ARRAY_SIZE(ser_cfg_mid));
 	} else {
-		err |= max96717_set_registers(dev, tunnel_cfg,
-					     ARRAY_SIZE(tunnel_cfg));
-		err |= max96717_mipi_rx_reset_pulse(dev);
-		err |= max96717_write_reg(dev, MAX96717_REG2_ADDR, 0x43);
+		err = max96717_set_registers(dev, tunnel_cfg, ARRAY_SIZE(tunnel_cfg));
 	}
+	if (err)
+		goto out;
 
+	err = max96717_mipi_rx_reset_pulse(dev);
+	if (err)
+		goto out;
+
+	if (priv->pixel_mode)
+		err = max96717_set_registers(dev, ser_cfg_post, ARRAY_SIZE(ser_cfg_post));
+	else
+		err = max96717_write_reg(dev, MAX96717_REG2_ADDR, 0x43);
+out:
 	mutex_unlock(&priv->lock);
 
 	return err;

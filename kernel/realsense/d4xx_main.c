@@ -7405,11 +7405,61 @@ static void ds5_serdes_cleanup(struct ds5 *state)
 	mutex_unlock(&serdes_lock__);
 }
 
+/*
+ * i2c_add_driver probes the existing role clients synchronously. Only that
+ * task shares terminal link failures. Deferred probes, hotplug and explicit
+ * binds get a fresh attempt. Keep DT identities, never failed probe pointers.
+ */
+static struct task_struct *ds5_registering;
+
+static int ds5_probe_link_error(struct ds5 *state, int error)
+{
+#ifdef CONFIG_OF
+	static struct {
+		phandle ser, dser;
+		u32 link;
+		int error;
+	} failed[MAX_DS5_NUM];
+	phandle ser, dser;
+	int i;
+
+	if (READ_ONCE(ds5_registering) != current ||
+	    !ds5_ser_is_max96717(state) || !ds5_dser_is_max96712(state))
+		return 0;
+
+	/* Both devices were resolved through phandles in ds5_board_setup. */
+	ser = state->ser_dev->of_node->phandle;
+	dser = state->dser_dev->of_node->phandle;
+	for (i = 0; i < ARRAY_SIZE(failed); i++) {
+		if (!failed[i].error) {
+			if (error == -EREMOTEIO || error == -ETIMEDOUT) {
+				failed[i].ser = ser;
+				failed[i].dser = dser;
+				failed[i].link = state->gmsl_link;
+				failed[i].error = error;
+			}
+			break;
+		}
+		if (failed[i].ser == ser && failed[i].dser == dser &&
+		    failed[i].link == state->gmsl_link)
+			return failed[i].error;
+	}
+#endif
+	return 0;
+}
+
 static int ds5_setup_and_link(struct ds5 *state)
 {
 	int i;
 	int err = 0;
 	struct device *dev = &state->client->dev;
+
+	err = ds5_probe_link_error(state, 0);
+	if (err) {
+		dev_err(dev, "link %u already failed during registration: %d\n",
+			state->gmsl_link, err);
+		return err;
+	}
 
 	mutex_lock(&serdes_lock__);
 	ds5_init_global_slots_once();
@@ -7900,7 +7950,8 @@ static int ds5_gmsl_serdes_setup(struct ds5 *state)
 		/* setup serdes addressing and control pipeline */
 		err = state->dser_ops->setup_link(state->dser_dev, &state->client->dev);
 		if (err) {
-			dev_err(dev, "gmsl deserializer link config failed\n");
+			ds5_probe_link_error(state, err);
+			dev_err(dev, "gmsl deserializer link config failed: %d\n", err);
 			goto error;
 		}
 		msleep(100);
@@ -7986,8 +8037,9 @@ static int ds5_serdes_setup(struct ds5 *state)
 
 	ret = state->ser_ops->init_settings(state->ser_dev);
 	if (ret) {
-		dev_warn(&c->dev, "%s, failed to init %s settings\n",
-			__func__, state->ser_ops->name);
+		ds5_probe_link_error(state, ret);
+		dev_warn(&c->dev, "%s, failed to init %s settings: %d\n",
+			__func__, state->ser_ops->name, ret);
 		goto serdes_setup_end;
 	}
 
@@ -11731,7 +11783,16 @@ static struct i2c_driver ds5_i2c_driver = {
 
 static int __init ds5_module_init(void)
 {
-	return i2c_add_driver(&ds5_i2c_driver);
+	int ret;
+
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+	WRITE_ONCE(ds5_registering, current);
+#endif
+	ret = i2c_add_driver(&ds5_i2c_driver);
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+	WRITE_ONCE(ds5_registering, NULL);
+#endif
+	return ret;
 }
 
 static void __exit ds5_module_exit(void)
