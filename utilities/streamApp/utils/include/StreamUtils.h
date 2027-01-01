@@ -23,6 +23,7 @@
 #define __STREAM_UTILS_H__
 
 #include <unordered_map>
+#include <linux/videodev2.h>
 
 #include "CSSTypes.h"
 
@@ -50,6 +51,12 @@ public:
      */
     static int enumFrameIntervals(unsigned int fd,
                 std::unordered_map<FourCC, std::vector<Resolution>>::iterator itr);
+
+    /**
+     * The node's capture buffer type: multi-planar on a node that only offers
+     * that (Qualcomm CAMSS), single-planar otherwise (Tegra VI)
+     */
+    static v4l2_buf_type captureBufType(int fd);
 
     /**
      * converts fourCC (int) to string

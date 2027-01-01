@@ -68,7 +68,7 @@
 					status = "ok";
 					port-index = <0>;
 					bus-width = <2>;
-					vc-id = <2>;
+					vc-id = <4>;
 					remote-endpoint = <&csi_out4>;
 				};
 			};
@@ -80,7 +80,7 @@
 					status = "ok";
 					port-index = <0>;
 					bus-width = <2>;
-					vc-id = <3>;
+					vc-id = <5>;
 					remote-endpoint = <&csi_out5>;
 				};
 			};
@@ -92,7 +92,7 @@
 					status = "ok";
 					port-index = <0>;
 					bus-width = <2>;
-					vc-id = <0>;
+					vc-id = <6>;
 					remote-endpoint = <&csi_out6>;
 				};
 			};
@@ -104,7 +104,7 @@
 					status = "ok";
 					port-index = <0>;
 					bus-width = <2>;
-					vc-id = <1>;
+					vc-id = <7>;
 					remote-endpoint = <&csi_out7>;
 				};
 			};
@@ -137,25 +137,27 @@
 					compatible = "maxim,max9296";
 					csi-mode = "2x4";
 					max-src = <2>;
+					link-mask = <0x3>;
+					/* <stream output-vc>: depth 0, colour 1, IR 2, IMU 3 of each link's camera */
+					maxim,link0-vc-remap = <0 0>, <1 1>, <2 2>, <3 3>;
+					maxim,link1-vc-remap = <0 4>, <1 5>, <2 6>, <3 7>;
 					reset-gpios = <&tegra_main_gpio CAM0_RST_L GPIO_ACTIVE_HIGH>;
 				};
 
-				ser_prim: max9295_prim@40 {
-					status = "ok";
-					reg = <0x40>;
-					compatible = "maxim,max9295";
-					is-prim-ser;
-				};
 
-				ser_a: max9295_a@42 {
+				ser_a: max9295_a@40 {
 					compatible = "maxim,max9295";
-					reg = <0x42>;
+					reg = <0x40>;
+					maxim,gmsl-link-id = <0>;
+					external_addr_reassign;
 					maxim,gmsl-dser-device = <&dser>;
 				};
 
-				ser_b: max9295_b@60 {
+				ser_b: max9295_b@41 {
 					compatible = "maxim,max9295";
-					reg = <0x60>;
+					reg = <0x41>;
+					maxim,gmsl-link-id = <1>;
+					external_addr_reassign;
 					maxim,gmsl-dser-device = <&dser>;
 				};
 
@@ -407,7 +409,7 @@
 						serdes-csi-link = "b";
 						csi-mode = "1x4";
 						st-vc = <0>;
-						vc-id = <2>;
+						vc-id = <4>;
 						num-lanes = <2>;
 					};
 				};
@@ -459,7 +461,7 @@
 						serdes-csi-link = "b";
 						csi-mode = "1x4";
 						st-vc = <0>;
-						vc-id = <3>;
+						vc-id = <5>;
 						num-lanes = <2>;
 					};
 				};
@@ -512,7 +514,7 @@
 						serdes-csi-link = "b";
 						csi-mode = "1x4";
 						st-vc = <0>;
-						vc-id = <0>;
+						vc-id = <6>;
 						num-lanes = <2>;
 					};
 				};
@@ -563,7 +565,7 @@
 						serdes-csi-link = "b";
 						csi-mode = "1x4";
 						st-vc = <0>;
-						vc-id = <1>;
+						vc-id = <7>;
 						num-lanes = <2>;
 					};
 				};

@@ -19,7 +19,7 @@ start = next(
         s.index("static int ds5_stop_serdes(")
         if "static int ds5_stop_serdes(" in s
         else -1,
-        s.index("static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on)\n{"),
+        s.index("static int ds5_stream_set("),
     )
     if index >= 0
 )
@@ -36,8 +36,29 @@ configure_start = s.index("static int ds5_configure(")
 configure_end = s.index("static int ds5_sensor_g_frame_interval(", configure_start)
 wire_start = s.index("static u8 ds5_wire_data_type(")
 wire_end = s.index("\n}", wire_start) + 2
+# ds5_role() and the per-stream helpers after it, up to ds5_role_sensor()'s end
+role_start = s.index("static inline enum ds5_mux_pad ds5_role(")
+role_end = s.index("\n}", s.index("static inline struct ds5_sensor *ds5_role_sensor(")) + 2
+stale_start = s.index("static void ds5_invalidate_stale(")
+stale_end = s.index("\n}", stale_start) + 2
+ser_start = s.index("static inline bool ds5_ser_is_max96717(")
+ser_end = s.index("\n}", ser_start) + 2
+pipe_vc_start = s.index("static int ds5_pipe_vc_id(")
+pipe_vc_end = s.index("\n}", pipe_vc_start) + 2
+held_start = s.index("static void ds5_free_held_pipes(")
+held_end = s.index("\n}", held_start) + 2
 f = (
-    s[wire_start:wire_end]
+    s[role_start:role_end]
+    + "\n"
+    + s[stale_start:stale_end]
+    + "\n"
+    + s[ser_start:ser_end]
+    + "\n"
+    + s[pipe_vc_start:pipe_vc_end]
+    + "\n"
+    + s[held_start:held_end]
+    + "\n"
+    + s[wire_start:wire_end]
     + "\n"
     + s[configure_start:configure_end].replace(
         "static int ds5_configure(", "static int ds5_configure_production(", 1
@@ -48,8 +69,8 @@ if "static int ds5_prepare_access(" in s:
     prep = s.index("static int ds5_prepare_access(")
     f += "\nstatic int ds5_d585f_reconnect(struct ds5 *s) { (void)s; return 0; }\n"
     f += s[prep:s.index("\n}", prep) + 2] + "\n"
-if "static int ds5_mux_s_stream_guarded(" in s:
-    f += s[s.index("static int ds5_mux_s_stream_guarded("):s.index("static const struct v4l2_subdev_video_ops ds5_sensor_video_ops")]
+if "static int ds5_stream_set_guarded(" in s:
+    f += s[s.index("static int ds5_stream_set_guarded("):s.index("static const struct v4l2_subdev_video_ops ds5_sensor_video_ops")]
 macros = [
     "DS5_DEPTH_CONFIG_STATUS",
     "DS5_DEPTH_STREAM_STATUS",
@@ -77,6 +98,7 @@ typedef uint16_t u16;
 typedef uint32_t u32;
 #define CONFIG_VIDEO_D4XX_SERDES
 #define CONFIG_TEGRA_CAMERA_PLATFORM
+#define D4XX_HAVE_MAX96717
 #define PIPE_NOT_CONFIGURED -1
 #define DS5_MAX_STREAMS 4
 #define GMSL_CSI_DT_RGB_888 0x24
@@ -116,10 +138,21 @@ struct ds5_format {
 struct resolution {
     unsigned width, height;
 };
+enum ds5_mux_pad {
+    DS5_MUX_PAD_EXTERNAL,
+    DS5_MUX_PAD_DEPTH,
+    DS5_MUX_PAD_RGB,
+    DS5_MUX_PAD_IR,
+    DS5_MUX_PAD_IMU,
+    DS5_MUX_PAD_COUNT,
+};
+#define DS5_ROLE_ANY DS5_MUX_PAD_COUNT
 struct ds5_sensor {
+    enum ds5_mux_pad mux_pad;
     bool streaming;
     bool ser_stop_pending;
     int pipe_id;
+    bool pipe_held;
     u16 pipe_data_type1, pipe_data_type2;
     u32 pipe_vc_id;
     u16 cached_dt_value, cached_md_value, cached_override_value,
@@ -134,6 +167,7 @@ struct device {};
 struct ds5_dev {
     int lock, gen;
     bool depth_streaming, rgb_streaming, ir_streaming, imu_streaming, link_flush_pending;
+    struct ds5 *role_inst[DS5_MUX_PAD_COUNT];
 };
 struct ds5 {
     struct {
@@ -142,7 +176,7 @@ struct ds5 {
     struct ds5_dev *ds5_dev;
     int reset_ref_ds5;
     int gmsl_link;
-    bool is_depth, is_rgb, is_y8, is_imu;
+    enum ds5_mux_pad role;
     bool metadata_enabled;
     struct {
         unsigned dst_vc;
@@ -160,6 +194,7 @@ struct v4l2_subdev {
 #define container_of(p, t, m) ((p)->owner)
 struct dser_ops {
     int (*get_ser_vc_id)(struct device *, unsigned, unsigned);
+    int (*get_dser_vc_id)(struct device *, unsigned, unsigned);
     int (*release_pipe)(struct device *, int);
     void (*reset_oneshot)(struct device *);
     void (*reset_oneshot_link)(struct device *, unsigned);
@@ -171,6 +206,12 @@ struct ser_ops {
     int (*stream_stop)(struct device *, unsigned);
 };
 static struct ser_ops max96717_interface;
+static bool is_max9296;
+static unsigned long released_at;
+static bool ds5_dser_is_max9296(const struct ds5 *s) {
+    (void)s;
+    return is_max9296;
+}
 static int mapping_error;
 static int map_vc(struct device *d, unsigned link, unsigned vc) {
     (void)d;
@@ -190,7 +231,7 @@ enum configure_mode {
 };
 static enum configure_mode configure_mode;
 static int ds5_release_pipe_for_reconfigure(struct ds5 *, struct ds5_sensor *);
-static int ds5_configure_production(struct ds5 *, bool *);
+static int ds5_configure_production(struct ds5 *, enum ds5_mux_pad, bool *);
 static bool ds5_reset_oneshot_link(struct ds5 *);
 static int ds5_maintenance_sem, ds5_io_sem;
 static void ds5_dfu_read_lock(int *s) { (void)s; }
@@ -204,6 +245,7 @@ static int release(struct device *d, int p) {
     (void)d;
     assert(p == 0);
     released++;
+    released_at = jiffies;
     /* MAX96712 disables PIPE_EN before attempting the fallible unbind. */
     pipe_enabled = false;
     return release_ret;
@@ -241,11 +283,11 @@ static void ds5_invalidate_sensor(struct ds5 *s, struct ds5_sensor *n) {
 }
 static void ds5_config_cache_clear(struct ds5_sensor *s) { (void)s; }
 static void ds5_flush_idle_link(struct ds5 *s) { (void)s; }
-static int ds5_configure(struct ds5 *s, bool *armed) {
+static int ds5_configure(struct ds5 *s, enum ds5_mux_pad role, bool *armed) {
     int ret;
     configured++;
     if (configure_mode == CONFIGURE_PRODUCTION)
-        return ds5_configure_production(s, armed);
+        return ds5_configure_production(s, role, armed);
     if (configure_mode == CONFIGURE_REUSE_PIPE) {
         assert(s->mux.last_set->pipe_id >= 0);
         return 0;
@@ -323,6 +365,11 @@ static int ds5_release_pipe_for_reconfigure(struct ds5 *s, struct ds5_sensor *se
     stubs = stubs.replace("static int ds5_configure(", fallback + "static int ds5_configure(", 1)
 tests = r"""
 
+/* The unguarded stream op the scenarios drive: the node's own sensor. */
+static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on) {
+    return ds5_stream_set(sd->owner, sd->owner->mux.last_set, on);
+}
+
 int main(void) {
     struct ds5_format fmt = {0};
     struct ds5_sensor sensor = {
@@ -338,7 +385,7 @@ int main(void) {
     struct v4l2_subdev sd = {&state};
     state.mux.last_set = &sensor;
     state.ds5_dev = &dev;
-    state.is_depth = true;
+    state.role = DS5_MUX_PAD_DEPTH;
     state.dser_ops = &dop;
     state.ser_ops = &sop;
     state.ir.sensor.config.format = &fmt;
@@ -534,20 +581,69 @@ int main(void) {
     assert(fw_on && sensor.streaming && dev.depth_streaming && !sensor.ser_stop_pending);
     assert(ds5_mux_s_stream(&sd, 0) == 0 && !fw_on && !dev.depth_streaming);
 
+    /* A MAX9296 pipe's number is the camera's VC: after a stop the camera never
+     * confirmed, or one a DFU blocked, the pipe stays taken until the camera is
+     * idle (the next START) or has rebooted. */
+    is_max9296 = true;
+    for (int blocked = 0; blocked < 2; blocked++) {
+        assert(ds5_mux_s_stream(&sd, 1) == 0 && sensor.pipe_id == 0);
+        released = 0;
+        if (blocked) {
+            access_ret = -EBUSY;
+            assert(ds5_mux_s_stream_guarded(&sd, 0) == -EBUSY && fw_on);
+        } else {
+            scenario = 2;
+            assert(ds5_mux_s_stream(&sd, 0) == -EAGAIN && fw_on);
+        }
+        assert(sensor.pipe_id == 0 && sensor.pipe_held && released == 0);
+        assert(!sensor.streaming && dev.depth_streaming);
+        scenario = access_ret = 0;
+        assert(ds5_mux_s_stream(&sd, 1) == 0 && released == 1);
+        assert(sensor.pipe_id == 0 && !sensor.pipe_held && sensor.streaming);
+        /* A confirmed stop frees the pipe only once the last frame is out. */
+        unsigned long stopped_at = jiffies;
+        assert(ds5_mux_s_stream(&sd, 0) == 0 && released == 2);
+        assert(released_at >= stopped_at + 100 && sensor.pipe_id == -1);
+    }
+    /* A camera reset frees held pipes only, not a sibling's. */
+    state.depth.sensor.pipe_id = state.rgb.sensor.pipe_id = 0;
+    state.depth.sensor.pipe_held = true;
+    dev.role_inst[DS5_MUX_PAD_DEPTH] = dev.role_inst[DS5_MUX_PAD_RGB] = &state;
+    released = 0;
+    struct ds5 other = state;
+    ds5_free_held_pipes(&other, true);
+    assert(released == 0 && state.depth.sensor.pipe_held);
+    ds5_free_held_pipes(&other, false);
+    assert(released == 1 && !state.depth.sensor.pipe_held);
+    assert(state.depth.sensor.pipe_id == -1 && state.rgb.sensor.pipe_id == 0);
+    dev.role_inst[DS5_MUX_PAD_DEPTH] = dev.role_inst[DS5_MUX_PAD_RGB] = NULL;
+
+    /* After a camera reset that failed, a held pipe still waits for idle. */
+    assert(ds5_mux_s_stream(&sd, 1) == 0 && fw_on);
+    scenario = 2;
+    assert(ds5_mux_s_stream(&sd, 0) == -EAGAIN && sensor.pipe_held);
+    dev.gen++;
+    dev.depth_streaming = false;
+    released = 0;
+    assert(ds5_mux_s_stream(&sd, 1) < 0 && released == 0 && sensor.pipe_held);
+    scenario = 0;
+    assert(ds5_mux_s_stream(&sd, 1) == 0 && released == 1 && !sensor.pipe_held);
+    assert(ds5_mux_s_stream(&sd, 0) == 0 && sensor.pipe_id == -1);
+    is_max9296 = false;
+
     /* A failed old-pipe release must abort configuration and retain ownership. */
     sensor.pipe_id = 0;
     release_ret = -EREMOTEIO;
     released = allocated = configured = 0;
     fail_reconfigure_release = true;
     bool armed = false;
-    assert(ds5_configure(&state, &armed) == -EREMOTEIO);
+    assert(ds5_configure(&state, state.role, &armed) == -EREMOTEIO);
     assert(sensor.pipe_id == 0 && released == 1 && allocated == 0);
     fail_reconfigure_release = false;
     release_ret = 0;
 
     /* Failed Y8 START and its cleanup retries must not reset all DES links. */
-    state.is_depth = false;
-    state.is_y8 = true;
+    state.role = DS5_MUX_PAD_IR;
     fmt.data_type = GMSL_CSI_DT_RGB_888;
     sensor.streaming = sensor.ser_stop_pending = false;
     sensor.pipe_id = -1;
@@ -578,11 +674,10 @@ int main(void) {
     assert(ds5_mux_s_stream(&sd, 0) == 0);
     assert(!sensor.streaming && !fw_on && reset_count == 1);
     dop.retrigger_datapath = reset;
-    state.is_depth = true;
-    state.is_y8 = false;
+    state.role = DS5_MUX_PAD_DEPTH;
 
     /* The coarse one-shot reset is explicit and omitted for a pending FW stop. */
-    state.is_y8 = true;
+    state.role = DS5_MUX_PAD_IR;
     fmt.data_type = GMSL_CSI_DT_RGB_888;
     sensor.pipe_id = 0;
     reset_count = 0;
@@ -599,7 +694,6 @@ int main(void) {
     /* Confirmed FW idle must flush even when DFU/timeout already freed the pipe,
      * with or without a serializer stop callback. Duplicate stops cannot flush. */
     dop.retrigger_datapath = NULL;
-    state.is_depth = false;
     sensor.ser_stop_pending = false;
     for (int callback = 0; callback < 2; callback++) {
         sop.stream_stop = callback ? stop : NULL;
@@ -627,8 +721,7 @@ int main(void) {
             assert(ds5_mux_s_stream(&sd, 0) == 0 && reset_count == 2);
         }
     }
-    state.is_y8 = false;
-    state.is_depth = true;
+    state.role = DS5_MUX_PAD_DEPTH;
 
     /* Serializer backends without stream_stop retain ordinary pipe cleanup. */
     sop.stream_stop = NULL;
@@ -645,7 +738,8 @@ int main(void) {
     real_sensor->config.framerate = 30;
     fmt.data_type = 0x1e;
     state.mux.last_set = real_sensor;
-    state.is_depth = state.metadata_enabled = true;
+    state.role = DS5_MUX_PAD_DEPTH;
+    state.metadata_enabled = true;
     configure_mode = CONFIGURE_PRODUCTION;
     released = allocated = pipe_setups = fw_starts = 0;
     assert(ds5_mux_s_stream(&sd, 1) == 0 && pipe_enabled);
@@ -663,7 +757,7 @@ int main(void) {
     assert(ds5_mux_s_stream(&sd, 0) == -EREMOTEIO);
     allocated = pipe_setups = fw_starts = 0;
     armed = false;
-    assert(ds5_configure_production(&state, &armed) == -EREMOTEIO && !armed);
+    assert(ds5_configure_production(&state, state.role, &armed) == -EREMOTEIO && !armed);
     assert(ds5_mux_s_stream(&sd, 1) < 0);
     assert(real_sensor->pipe_id == 0 && !real_sensor->ser_stop_pending);
     assert(!real_sensor->streaming && !pipe_enabled && !fw_on);
@@ -684,23 +778,6 @@ int main(void) {
     return 0;
 }
 """
-if "static int ds5_release_dser_pipe(" not in s:
-    tests = tests.replace(
-        """    /* The coarse one-shot reset is explicit and omitted for a pending FW stop. */
-    state.is_y8 = true;
-    fmt.data_type = GMSL_CSI_DT_RGB_888;
-    sensor.pipe_id = 0;
-    reset_count = 0;
-    assert(ds5_release_dser_pipe(&state, &sensor, false) == 0);
-    assert(reset_count == 0 && sensor.pipe_id == -1);
-    sensor.pipe_id = 0;
-    assert(ds5_release_dser_pipe(&state, &sensor, true) == 0);
-    assert(reset_count == 1 && sensor.pipe_id == -1);
-    state.is_y8 = false;
-
-""",
-        "",
-    )
 with tempfile.TemporaryDirectory() as td:
     p = Path(td) / "test.c"
     p.write_text(stubs + f + tests)

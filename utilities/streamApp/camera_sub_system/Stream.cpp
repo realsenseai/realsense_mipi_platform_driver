@@ -31,6 +31,8 @@ using namespace std::chrono_literals;
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/mman.h>
+
+#include "StreamUtils.h"
 #include <sys/ioctl.h>
 #include <sys/eventfd.h>
 
@@ -78,13 +80,15 @@ int Stream::enumerateFormats()
 {
     RS_AUTOLOG();
 
-    v4l2_fmtdesc fmt {};
-    fmt.index = 0;
-    fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-
     ScopedFileDescriptor fd(mNodeNumber);
     if (!fd)
         return -1;
+
+    mBufType = realsense::utils::V4L2Utils::StreamUtils::captureBufType(fd.get());
+
+    v4l2_fmtdesc fmt {};
+    fmt.index = 0;
+    fmt.type = mBufType;
 
     int res = 0;
     while (true) {
@@ -265,19 +269,30 @@ int Stream::configure(realsense::camera_sub_system::Format format)
 
     mFormat = format;
 
-    struct v4l2_format v4l2Format;
-    v4l2Format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    v4l2Format.fmt.pix.pixelformat = mFormat.v4l2Format;
-    v4l2Format.fmt.pix.width = mFormat.width;
-    v4l2Format.fmt.pix.height = mFormat.height;
+    struct v4l2_format v4l2Format {};
+    v4l2Format.type = mBufType;
+    bool mplane = mBufType == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    if (mplane) {
+        v4l2Format.fmt.pix_mp.pixelformat = mFormat.v4l2Format;
+        v4l2Format.fmt.pix_mp.width = mFormat.width;
+        v4l2Format.fmt.pix_mp.height = mFormat.height;
+        v4l2Format.fmt.pix_mp.num_planes = 1;
+    } else {
+        v4l2Format.fmt.pix.pixelformat = mFormat.v4l2Format;
+        v4l2Format.fmt.pix.width = mFormat.width;
+        v4l2Format.fmt.pix.height = mFormat.height;
+    }
     int ret = ioctl(fd.get(), VIDIOC_S_FMT, &v4l2Format);
     if (ret < 0) {
         RS_LOGE("VIDIOC_S_FMT failed, errno %d", errno);
         return -1;
     } else {
-        if (v4l2Format.fmt.pix.pixelformat != mFormat.v4l2Format ||
-            v4l2Format.fmt.pix.width != mFormat.width ||
-            v4l2Format.fmt.pix.height != mFormat.height) {
+        uint32_t pixelformat = mplane ? v4l2Format.fmt.pix_mp.pixelformat : v4l2Format.fmt.pix.pixelformat;
+        uint32_t width = mplane ? v4l2Format.fmt.pix_mp.width : v4l2Format.fmt.pix.width;
+        uint32_t height = mplane ? v4l2Format.fmt.pix_mp.height : v4l2Format.fmt.pix.height;
+        if (pixelformat != mFormat.v4l2Format ||
+            width != mFormat.width ||
+            height != mFormat.height) {
             RS_LOGE("VIDIOC_S_FMT fails to set to %s width(%d) height(%d) done",
                     fourCCToString(mFormat.v4l2Format).c_str(),
                     mFormat.width,
@@ -325,7 +340,7 @@ int Stream::start(vector<RsBuffer*> rsBuffers, uint32_t memoryType)
 
     // VIDIOC_REQBUFS
     struct v4l2_requestbuffers v4L2ReqBufferrs {0};
-    v4L2ReqBufferrs.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    v4L2ReqBufferrs.type = mBufType;
     v4L2ReqBufferrs.memory = memoryType;
     v4L2ReqBufferrs.count = rsBuffers.size();
     int ret = ioctl(mFileDescriptor, VIDIOC_REQBUFS, &v4L2ReqBufferrs);
@@ -341,9 +356,7 @@ int Stream::start(vector<RsBuffer*> rsBuffers, uint32_t memoryType)
     }
 
     for (unsigned int i = 0; i < rsBuffers.size(); ++i) {
-        mV4l2Buffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        mV4l2Buffer.memory = memoryType;
-        mV4l2Buffer.index = i;
+        prepareBuffer(mV4l2Buffer, mPlanes, memoryType, i);
         ret = ioctl(mFileDescriptor, VIDIOC_QUERYBUF, &mV4l2Buffer);
         if (ret < 0) {
             RS_LOGE("VIDIOC_REQBUFS failed, errno %d", errno);
@@ -369,12 +382,15 @@ int Stream::start(vector<RsBuffer*> rsBuffers, uint32_t memoryType)
 
         mRsBuffersPtrs.push_back(rsBuffer); // TODO: maybe not needed
 
-        mV4l2Buffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        mV4l2Buffer.memory = memoryType;
-        mV4l2Buffer.index = rsBuffer->index;
+        prepareBuffer(mV4l2Buffer, mPlanes, memoryType, rsBuffer->index);
         if (V4L2_MEMORY_USERPTR == memoryType) {
-            mV4l2Buffer.m.userptr = (unsigned long long)rsBuffer->buffer;
-            mV4l2Buffer.length = rsBuffer->length;
+            if (mBufType == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+                mPlanes[0].m.userptr = (unsigned long)rsBuffer->buffer;
+                mPlanes[0].length = rsBuffer->length;
+            } else {
+                mV4l2Buffer.m.userptr = (unsigned long long)rsBuffer->buffer;
+                mV4l2Buffer.length = rsBuffer->length;
+            }
         }
 
         int ret = ioctl(mFileDescriptor, VIDIOC_QBUF, &mV4l2Buffer);
@@ -403,7 +419,7 @@ int Stream::start(vector<RsBuffer*> rsBuffers, uint32_t memoryType)
     }
 
     // VIDIOC_STREAMON
-    enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    enum v4l2_buf_type type = mBufType;
     ret = ioctl(mFileDescriptor, VIDIOC_STREAMON, &type);
     if (ret < 0) {
         RS_LOGE("VIDIOC_STREAMON failed, errno %d", errno);
@@ -453,7 +469,7 @@ int Stream::stop()
 
     mIsStreaming =false;
 
-    enum v4l2_buf_type type {V4L2_BUF_TYPE_VIDEO_CAPTURE};
+    enum v4l2_buf_type type {mBufType};
     ret = ioctl(mFileDescriptor, VIDIOC_STREAMOFF, &type);
     if (ret < 0)
         RS_LOGE("VIDIOC_STREAMOFF failed, errno %d", errno);
@@ -475,7 +491,7 @@ int Stream::setFPS(uint32_t value)
     }
 
     struct v4l2_streamparm setFps {0};
-    setFps.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    setFps.type = mBufType;
     setFps.parm.capture.timeperframe.numerator= 1;
     setFps.parm.capture.timeperframe.denominator = value;
 
@@ -499,7 +515,7 @@ int Stream::getFPS(uint32_t* value)
     }
 
     struct v4l2_streamparm getFps {0};
-    getFps.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    getFps.type = mBufType;
 
     int ret = ioctl(fd.get(), VIDIOC_G_PARM, &getFps);
     if (ret < 0) {
@@ -787,29 +803,44 @@ int Stream::setSlaveMode (bool value)
     return ret;
 }
 
+void Stream::prepareBuffer(struct v4l2_buffer &buf, struct v4l2_plane *planes,
+                           uint32_t memory, uint32_t index)
+{
+    memset(&buf, 0, sizeof(buf));
+    buf.type = mBufType;
+    buf.memory = memory;
+    buf.index = index;
+    if (mBufType == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+        memset(planes, 0, sizeof(*planes) * VIDEO_MAX_PLANES);
+        buf.m.planes = planes;
+        buf.length = VIDEO_MAX_PLANES;
+    }
+}
+
 int Stream::initMmap(vector<RsBuffer*> rsBuffers)
 {
     RS_AUTOLOG();
 
     // Map buffers
     for (RsBuffer *rsBuffer : rsBuffers) {
-        mV4l2Buffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        mV4l2Buffer.memory = V4L2_MEMORY_MMAP;
-        mV4l2Buffer.index = rsBuffer->index;
+        prepareBuffer(mV4l2Buffer, mPlanes, V4L2_MEMORY_MMAP, rsBuffer->index);
         int ret = ioctl(mFileDescriptor, VIDIOC_QUERYBUF, &mV4l2Buffer);
         if (ret < 0) {
             RS_LOGE("VIDIOC_QUERYBUF failed with errno %d", errno);
             return -1;
         }
 
+        bool mplane = mBufType == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+        uint32_t length = mplane ? mPlanes[0].length : mV4l2Buffer.length;
+        off_t offset = mplane ? mPlanes[0].m.mem_offset : mV4l2Buffer.m.offset;
         rsBuffer->buffer = (struct buffer*)mmap(nullptr,
-                                                mV4l2Buffer.length,
+                                                length,
                                                 PROT_READ | PROT_WRITE,
                                                 MAP_SHARED,
                                                 mFileDescriptor,
-                                                mV4l2Buffer.m.offset);
+                                                offset);
         RS_LOGI("mmap retruned %p errno %d", rsBuffer->buffer, errno);
-        memset(rsBuffer->buffer, 0, mV4l2Buffer.length);
+        memset(rsBuffer->buffer, 0, length);
     }
     return 0;
 }
@@ -868,8 +899,7 @@ void Stream::streamingThreadLoop()
             if (isStopEvent())
                 break;
         } else if (bufferReadyEvents & POLLIN) {
-            mV4l2Buffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-            mV4l2Buffer.memory = mMemoryType;
+            prepareBuffer(mV4l2Buffer, mPlanes, mMemoryType, 0);
             int ret = ioctl(mFileDescriptor, VIDIOC_DQBUF, &mV4l2Buffer);
             if (ret < 0) {
                 RS_LOGE("VIDIOC_DQBUF failed %d", errno);
@@ -925,9 +955,8 @@ void Stream::returnBufferIndex()
     mDisplayIndex.pop_front();
 
     struct v4l2_buffer buf {0};
-    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    buf.memory = mMemoryType;
-    buf.index = index;
+    struct v4l2_plane planes[VIDEO_MAX_PLANES];
+    prepareBuffer(buf, planes, mMemoryType, index);
     int ret = ioctl(mFileDescriptor, VIDIOC_QBUF, &buf);
     if (ret < 0) {
         RS_LOGE("VIDIOC_QBUF failed %d", errno);

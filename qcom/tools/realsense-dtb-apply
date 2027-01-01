@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Apply a RealSense device-tree overlay on a Qualcomm board (RB3 Gen 2).
+
+The kernel cannot load overlays and the firmware reads one file, combined-dtb.dtb,
+from the FAT partition dtb_a: every board's tree end to end, picked by
+qcom,board-id. This merges an overlay into the booted board's entry of the
+stock file, writes the result back and keeps the stock file to restore.
+
+  realsense-dtb-apply --list              overlays and the board each is for
+  realsense-dtb-apply --status            what the firmware will load and what booted
+  realsense-dtb-apply <overlay>           merge it (into the stock tree) - reboot after
+  realsense-dtb-apply --restore           write the stock tree back - reboot after
+
+--original FILE gives the stock combined-dtb.dtb when the partition already holds
+a tree this tool did not write. --dry-run builds the file without writing it.
+"""
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+OVERLAY_DIR = "/usr/share/realsense/dtbo"
+STATE_DIR = "/var/lib/realsense/dtb"
+ORIGINAL = os.path.join(STATE_DIR, "combined-dtb.orig.dtb")
+STATE = os.path.join(STATE_DIR, "state.json")
+MARKER = "realsense,overlay"
+FDT_MAGIC = b"\xd0\x0d\xfe\xed"
+# An overlay is for the board whose model its name starts with
+BOARDS = {
+    "qcs6490-rb3gen2-vision-mezz":
+        "Qualcomm Technologies, Inc. Robotics RB3gen2 addons vision mezz platform",
+}
+
+
+def fail(msg):
+    sys.exit(f"realsense-dtb-apply: {msg}")
+
+
+def sha(blob):
+    return hashlib.sha256(blob).hexdigest()
+
+
+def split(blob):
+    """The device trees of a combined file, which must hold nothing else."""
+    out, pos = [], 0
+    while pos < len(blob):
+        if blob[pos:pos + 4] != FDT_MAGIC:
+            fail(f"no device tree at offset {pos} of the combined file")
+        size = struct.unpack(">I", blob[pos + 4:pos + 8])[0]
+        if size < 40 or pos + size > len(blob):
+            fail(f"bad device-tree size {size} at offset {pos}")
+        out.append(blob[pos:pos + size])
+        pos += size
+    if not out:
+        fail("the combined file holds no device tree")
+    return out
+
+
+def run(*cmd):
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode:
+        fail(f"{cmd[0]} failed: {r.stderr.strip() or r.stdout.strip()}")
+    return r.stdout.strip()
+
+
+def fdtget(dtb, node, prop, fmt=None):
+    with tempfile.NamedTemporaryFile(suffix=".dtb") as f:
+        f.write(dtb)
+        f.flush()
+        cmd = ["fdtget"] + (["-t", fmt] if fmt else []) + [f.name, node, prop]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        return r.stdout.strip() if r.returncode == 0 else None
+
+
+def live(prop, words=False):
+    try:
+        raw = open(f"/proc/device-tree/{prop}", "rb").read()
+    except OSError:
+        return None
+    if words:
+        return " ".join("%x" % w for w in struct.unpack(">%dI" % (len(raw) // 4), raw))
+    return raw.rstrip(b"\0").decode(errors="replace")
+
+
+def board_entry(entries):
+    """Index of the booted board's entry: model, board-id and msm-id as in the live tree."""
+    want = (live("model"), live("qcom,board-id", True), live("qcom,msm-id", True))
+    if not want[0] or not want[1]:
+        fail("cannot read model and qcom,board-id from /proc/device-tree")
+    hits = [i for i, e in enumerate(entries)
+            if (fdtget(e, "/", "model"), fdtget(e, "/", "qcom,board-id", "x"),
+                fdtget(e, "/", "qcom,msm-id", "x")) == want]
+    if len(hits) != 1:
+        fail(f"{len(hits)} entries of the combined file match the booted board ({want[0]})")
+    return hits[0]
+
+
+def realsense_in(entry):
+    """Whether an entry already carries a RealSense overlay, marked or not."""
+    return fdtget(entry, "/", MARKER) is not None or b"intel,d4xx" in entry
+
+
+def partition(args):
+    if args.partition:
+        return args.partition
+    cmdline = open("/proc/cmdline").read()
+    return "dtb_b" if "slot_suffix=_b" in cmdline else "dtb_a"
+
+
+class Fat:
+    """The dtb partition, mounted for the duration of a with-block."""
+    def __init__(self, part, write):
+        self.dev, self.write = f"/dev/disk/by-partlabel/{part}", write
+
+    def __enter__(self):
+        if not os.path.exists(self.dev):
+            fail(f"no partition {self.dev}")
+        self.dir = tempfile.mkdtemp(prefix="rs-dtb-")
+        run("mount", "-t", "vfat", "-o", "rw" if self.write else "ro", self.dev, self.dir)
+        names = [n for n in os.listdir(self.dir) if n.lower() == "combined-dtb.dtb"]
+        if len(names) != 1:
+            self.__exit__()
+            fail(f"no combined-dtb.dtb on {self.dev}")
+        self.path = os.path.join(self.dir, names[0])
+        return self
+
+    def __exit__(self, *exc):
+        subprocess.run(["umount", self.dir])
+        os.rmdir(self.dir)
+
+
+def load_state():
+    try:
+        return json.load(open(STATE))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = STATE + ".new"
+    json.dump(state, open(tmp, "w"), indent=1)
+    os.replace(tmp, STATE)
+
+
+def write_combined(fat, blob):
+    tmp = fat.path + ".new"
+    with open(tmp, "wb") as f:
+        f.write(blob)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, fat.path)
+    os.sync()
+    if open(fat.path, "rb").read() != blob:
+        fail(f"read-back of {fat.path} differs from what was written")
+
+
+def stock(current, state, original_arg, keep):
+    """The stock combined file to merge onto, saved (keep) the first time it is seen."""
+    if original_arg:
+        blob = open(original_arg, "rb").read()
+        entries = split(blob)
+        if realsense_in(entries[board_entry(entries)]):
+            fail(f"{original_arg} is not stock: its board entry carries a RealSense overlay")
+        if keep:
+            save_original(blob)
+        return blob
+    if os.path.exists(ORIGINAL):
+        orig = open(ORIGINAL, "rb").read()
+        if sha(current) in (sha(orig), state.get("written")):
+            return orig
+    entries = split(current)
+    if realsense_in(entries[board_entry(entries)]):
+        fail("the partition holds a RealSense tree this tool did not write; "
+             "pass the stock combined-dtb.dtb with --original")
+    if keep:
+        save_original(current)  # first run, or the firmware rewrote the partition
+    return current
+
+
+def save_original(blob):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    if os.path.exists(ORIGINAL) and open(ORIGINAL, "rb").read() != blob:
+        os.replace(ORIGINAL, ORIGINAL + time.strftime(".%Y%m%d-%H%M%S"))
+    with open(ORIGINAL, "wb") as f:
+        f.write(blob)
+
+
+def overlays():
+    try:
+        return sorted(n[:-5] for n in os.listdir(OVERLAY_DIR) if n.endswith(".dtbo"))
+    except OSError:
+        return []
+
+
+def board_of(name):
+    return next((m for p, m in BOARDS.items() if name.startswith(p)), None)
+
+
+def cmd_list(args):
+    state = load_state()
+    for name in overlays():
+        mark = "*" if state.get("overlay") == name else " "
+        print(f"{mark} {name:48s} {board_of(name) or '(no board known)'}")
+    if not overlays():
+        print(f"no overlays in {OVERLAY_DIR}")
+
+
+def cmd_status(args):
+    part, state = partition(args), load_state()
+    print(f"booted tree:    {live(MARKER) or 'no RealSense overlay'} ({live('model')})")
+    with Fat(part, False) as fat:
+        current = open(fat.path, "rb").read()
+    if os.path.exists(ORIGINAL) and open(ORIGINAL, "rb").read() == current:
+        what = "the stock tree"
+    elif state.get("written") == sha(current):
+        what = f"{state.get('overlay')} (written {state.get('time')})"
+    else:
+        entry = split(current)[board_entry(split(current))]
+        what = ("a RealSense tree this tool did not write" if realsense_in(entry)
+                else "a tree this tool has not seen (firmware reflashed?): apply again")
+    print(f"next boot:      {what} [{part}]")
+
+
+def cmd_apply(args):
+    name = args.overlay[:-5] if args.overlay.endswith(".dtbo") else args.overlay
+    path = args.overlay if os.path.sep in args.overlay else os.path.join(OVERLAY_DIR, name + ".dtbo")
+    name = os.path.basename(name)
+    if not os.path.isfile(path):
+        fail(f"no overlay {path} (see --list)")
+    board = board_of(name)
+    if board != live("model"):
+        fail(f"{name} is for '{board}', this board is '{live('model')}'")
+    part, state = partition(args), load_state()
+    with Fat(part, not args.dry_run) as fat:
+        current = open(fat.path, "rb").read()
+        orig = stock(current, state, args.original, not args.dry_run)
+        entries = split(orig)
+        idx = board_entry(entries)
+        with tempfile.TemporaryDirectory() as tmp:
+            base, merged = os.path.join(tmp, "base.dtb"), os.path.join(tmp, "merged.dtb")
+            open(base, "wb").write(entries[idx])
+            run("fdtoverlay", "-i", base, "-o", merged, path)
+            run("fdtput", "-t", "s", merged, "/", MARKER, name)
+            entries[idx] = open(merged, "rb").read()
+        blob = b"".join(entries)
+        if len(split(blob)) != len(entries):
+            fail("the rebuilt combined file does not split back")
+        if args.dry_run:
+            out = os.path.abspath(name + ".combined-dtb.dtb")
+            open(out, "wb").write(blob)
+            print(f"dry run: {out} ({len(blob)} bytes), {part} untouched")
+            return
+        write_combined(fat, blob)
+    save_state({"overlay": name, "written": sha(blob), "partition": part,
+                "time": time.strftime("%Y-%m-%d %H:%M:%S")})
+    print(f"{name} merged into {part}. Reboot to use it.")
+
+
+def cmd_restore(args):
+    if not os.path.exists(ORIGINAL):
+        fail(f"no stock tree saved in {ORIGINAL}")
+    part, orig = partition(args), open(ORIGINAL, "rb").read()
+    with Fat(part, not args.dry_run) as fat:
+        current = open(fat.path, "rb").read()
+        if sha(current) == sha(orig):
+            print(f"{part} already holds the stock tree")
+            return
+        # After a firmware update the saved stock tree is the old release's
+        if sha(current) != load_state().get("written"):
+            fail(f"{part} holds a tree this tool did not write (a firmware update?): "
+                 "left as it is")
+        if args.dry_run:
+            print(f"dry run: would write the stock tree ({len(orig)} bytes) to {part}")
+            return
+        write_combined(fat, orig)
+    save_state({"overlay": None, "written": sha(orig), "partition": part,
+                "time": time.strftime("%Y-%m-%d %H:%M:%S")})
+    print(f"stock tree written to {part}. Reboot to use it.")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("overlay", nargs="?", help="overlay name from --list, or a .dtbo path")
+    g.add_argument("--list", action="store_true")
+    g.add_argument("--status", action="store_true")
+    g.add_argument("--restore", action="store_true")
+    p.add_argument("--original", help="the stock combined-dtb.dtb")
+    p.add_argument("--partition", help="dtb_a or dtb_b (default: the booted slot)")
+    p.add_argument("--dry-run", action="store_true")
+    args = p.parse_args()
+    if args.list:
+        return cmd_list(args)
+    for tool in ("fdtoverlay", "fdtget", "fdtput"):
+        if not shutil.which(tool):
+            fail(f"{tool} not found: install device-tree-compiler")
+    if os.geteuid():
+        fail("run as root")
+    if args.status:
+        return cmd_status(args)
+    if args.restore:
+        return cmd_restore(args)
+    return cmd_apply(args)
+
+
+if __name__ == "__main__":
+    main()

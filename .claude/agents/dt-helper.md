@@ -46,9 +46,8 @@ i2c@3180000 (100kHz)
 
 SerDes (outside mux):
 ├── MAX9296 deserializer @ 0x48
-├── MAX9295 primary serializer @ 0x40 (is-prim-ser)
-├── MAX9295 serializer A @ 0x42 (ser_a)
-└── MAX9295 serializer B @ 0x60 (ser_b, dual only)
+├── MAX9295 serializer A @ 0x40 (ser_a, GMSL link A)
+└── MAX9295 serializer B @ 0x41 (ser_b, GMSL link B, dual only)
 ```
 
 **Note:** JP 4.6.1 uses direct address 0x10 without def-addr. JP 5.x/6.x use runtime addresses 0x1a/0x1b with def-addr 0x10.
@@ -59,13 +58,15 @@ SerDes (outside mux):
 - Compatible: `"nvidia,max9296"` (JP 4.6.1) / `"maxim,max9296"` (JP 5.x/6.x)
 - `csi-mode = "2x4"` — two 4-lane MIPI CSI-2 output ports
 - `max-src = <1>` (single) or `<2>` (dual)
+- `link-mask = <0x1>` (single) or `<0x3>` (dual); the driver gives link n's serializer `0x40 + n`
+- `maxim,linkN-vc-remap` (dual): each camera's streams to CSI-2 output VCs, see `docs/gmsl-vc-remap.md`
 - `reset-gpios = <&gpio CAM0_RST_L GPIO_ACTIVE_HIGH>`
 
 **Serializer (MAX9295):**
 - Compatible: `"nvidia,max9295"` (JP 4.6.1) / `"maxim,max9295"` (JP 5.x/6.x)
-- Primary @ 0x40: `is-prim-ser` property present
-- Camera A @ 0x42: linked via `maxim,gmsl-dser-device = <&dser>` (JP 5.x) or `nvidia,gmsl-dser-device = <&dser>` (JP 6.x)
-- Camera B @ 0x60: same link, dual-camera only
+- Camera A @ 0x40: linked via `maxim,gmsl-dser-device = <&dser>` (JP 5.x) or `nvidia,gmsl-dser-device = <&dser>` (JP 6.x)
+- Camera B @ 0x41: the same, dual-camera only
+- Dual-camera: `maxim,gmsl-link-id` (0/1) and `external_addr_reassign` on both
 
 **GMSL Link Properties (JP 5.x/6.x only):**
 - `src-csi-port = "b"` — camera-side CSI port
@@ -100,15 +101,18 @@ SerDes (outside mux):
 | 2 | d4m2 | Y8 (IR) | 1280x720 |
 | 3 | d4m3 | IMU | 640x480 |
 
-**Dual camera (interleaved):**
-| VC | Camera 0 | Camera 1 |
-|----|----------|----------|
-| 0 | Depth | Y8 (IR) |
-| 1 | RGB | IMU |
-| 2 | Y8 (IR) | Depth |
-| 3 | IMU | RGB |
+**Dual camera (one MAX9296, `link-mask = <0x3>`):**
+| Sensor | Camera 0 (link A) VC | Camera 1 (link B) VC |
+|--------|----------------------|----------------------|
+| Depth | 0 | 4 |
+| RGB | 1 | 5 |
+| Y8 (IR) | 2 | 6 |
+| IMU | 3 | 7 |
 
-Camera 0: st-vc=0, vc-id 0,1,2,3. Camera 1: st-vc=0, vc-id 2,3,0,1.
+Camera 0: vc-id 0,1,2,3. Camera 1: vc-id 4,5,6,7. Both links need their table:
+`maxim,link0-vc-remap = <0 0>, <1 1>, <2 2>, <3 3>` and `maxim,link1-vc-remap = <0 4>, <1 5>, <2 6>, <3 7>`.
+A link without one maps VCs 0-7 to themselves, and probe fails with `dser VC <n> mapped more than once`.
+Without `link-mask` the driver sets up link A only.
 
 ## Single vs Dual Camera Differences
 
@@ -116,7 +120,7 @@ Camera 0: st-vc=0, vc-id 0,1,2,3. Camera 1: st-vc=0, vc-id 2,3,0,1.
 |--------|--------|------|
 | VI channels | 4 | 8 |
 | CSI channels | 4 | 8 |
-| Serializers | 1 (ser_a @ 0x42) | 2 (ser_a @ 0x42, ser_b @ 0x60) |
+| Serializers | 1 (ser_a @ 0x40) | 2 (ser_a @ 0x40, ser_b @ 0x41) |
 | MAX9296 max-src | `<1>` | `<2>` |
 | Camera I2C addrs | 0x1a | 0x1a and 0x1b |
 | GMSL links | `"a"` only | `"a"` and `"b"` |
@@ -219,8 +223,8 @@ ls /proc/device-tree/i2c@3180000/tca9548@72/
 ```bash
 # Scan I2C bus (bus 0 = 3180000)
 i2cdetect -y -r 0
-# Should see: 0x10 (camera), 0x40 (prim ser), 0x42 (ser_a), 0x48 (deser), 0x72 (mux)
-# Dual camera also: 0x60 (ser_b)
+# Should see: 0x40 (ser_a), 0x48 (deser), 0x72 (mux); the cameras at their translated addresses
+# Dual camera also: 0x41 (ser_b)
 ```
 
 ### 3. Check kernel logs

@@ -11,7 +11,7 @@
 Moving the V4L2 control set out of **d4xx_main.c** and onto the camera, beside the format
 tables the camera already serves. What a control record has to carry so the driver can
 register and operate a control it has never heard of, how the five new tables fit the blob
-the format descriptor defined, what it costs on the wire — and the four controls that
+the format descriptor defined, what it costs on the wire — and the three controls that
 **cannot** move, and why.
 
 DESIGN NOTE **control descriptor** · STATUS **design — for review** · DRIVER **kernel/realsense/d4xx_main.c** · TICKET **RSDEV-15373** · STORY **RSDEV-14835** · COMPANION **[camera-format-descriptor.md](camera-format-descriptor.md)**
@@ -48,7 +48,7 @@ firmware) and the D5xx family (HKR firmware).
 | May this write happen right now (for instance while streaming)? | the driver, guessing from its own state | **the camera**, which knows |
 | What an application sees when a write is refused | varies | **the same error USB users see**, wherever USB reports one (§15.2 lists the D585 refusals USB leaves silent) |
 | Standard Linux controls (exposure, gain, white balance …) | a list in the driver | named by the camera, looked up in Linux |
-| Four controls: hardware reset, two EEPROM commands, one dual-camera policy | the driver | the driver — honouring them touches something that is not the camera: host hardware (the reset sequence), an SDK payload convention (the EEPROM commands) or boot-time host state (the policy). Sync mode is an ordinary published control; the driver adds the SerDes wiring after the camera accepts it |
+| Three controls — hardware reset and two EEPROM commands | the driver | the driver handles the host reset sequence and the SDK payload convention for EEPROM access. For sync mode, the driver configures the SerDes after the camera accepts the generic write |
 
 ```mermaid
 flowchart LR
@@ -62,7 +62,7 @@ flowchart LR
     direction TB
     P["Reads the table at start-up,<br/>again after a firmware update"]
     G["Two generic paths:<br/>register write, mailbox command"]
-    K["Four hooks kept in code"]
+    K["Three hooks kept in code"]
   end
   subgraph app["Applications"]
     direction TB
@@ -100,8 +100,7 @@ write leaves the camera's setting as it was. §3 gives this protocol in full.
 
 **What it costs.** About 2.7 KB of descriptor per camera, read once; a parser and two
 generic executors in the driver, which replace forty-odd per-control code branches; and
-four controls that keep code because honouring them touches something that is not the
-camera: host hardware, an SDK payload convention, or boot-time host state.
+three controls with dedicated switch arms for host hardware or an SDK payload convention.
 
 **Status.** Implemented on the driver (RSDEV-15375), DS5 (RSDEV-15376) and HKR (RSDEV-15377),
 validated together on a D457 and a D585 (§15). Nothing has shipped yet, so the wire layout
@@ -129,9 +128,9 @@ places in the driver and a sixth outside the repo:
 |---|---|---|---|
 | 1 | 37 `v4l2_ctrl_config` structs | name, type, dims, flags, bounds, menu labels | Yes |
 | 2 | `ds5_ctrl_init()` — four `sid` branches × `is_d58x` | which node gets which control | Yes |
-| 3 | `ds5_adjust_sync_mode_control()`, `ds5_adjust_rgb_controls()`, `d500_adjust_device_mode_controls()` | post-probe per-SKU range / mask / disable fixups | Two of three — the third hides the 2C-only controls from boot-time state and stays (§10.1) |
+| 3 | `ds5_adjust_sync_mode_control()`, `ds5_adjust_rgb_controls()`, `d500_adjust_device_mode_controls()` | post-probe per-SKU range / mask / disable fixups | Two of three — the third still adjusts 2C visibility on switchable cameras and refreshes the aligned depth default (§10.1) |
 | 4 | the register map + `ds5_rgb_ctrl_offset()` | which address or opcode the value goes to | Yes, as data |
-| 5 | `ds5_s_ctrl()` / `ds5_g_volatile_ctrl()` — ~40 `case` arms each | transport, encoding, locking, gating, errno | Mostly — down to two executors and four hooks |
+| 5 | `ds5_s_ctrl()` / `ds5_g_volatile_ctrl()` — ~40 `case` arms each | transport, encoding, locking, gating, errno | Mostly — down to two executors and three hooks |
 | 6 | librealsense `RS_CAMERA_CID_*` + `xu_to_cid()` | the SDK's own copy of the CID numbering | No — separate repo |
 
 As with the format descriptor, the decision that shapes everything else is *who actually
@@ -155,7 +154,7 @@ knows the answer*:
 > The camera must therefore describe controls in **firmware and RealSense terms** — register
 > offsets, opcodes, private CID numbers — and names a standard control by the one Linux
 > number the SDK already shares, its V4L2 CID. The driver keeps three small registries,
-> none of them keyed by control (section 10), and four controls keep code
+> none of them keyed by control (section 10), and three controls keep code
 > because honouring them means touching something that is not the camera. Everything else
 > becomes data, and a new private control of a known type costs **no driver change**.
 
@@ -1161,7 +1160,7 @@ USB's errno for it (§8.1, §13.2). A camera
 that publishes its controls therefore gets no host gate for them. Where firmware does not
 refuse, that is a firmware ticket, not a reason to design the gate back into the host.
 
-## 10 · What stays in the driver: Three registries and four hooks
+## 10 · What stays in the driver: Three registries and three hooks
 
 Worth stating plainly, because it bounds the payoff.
 
@@ -1172,19 +1171,20 @@ A flag may state a fact about the **camera**. It may not state a consequence for
 deserializer line-buffer flush, the I2C alias, the serializer ESYNC call and the descriptor
 reload are the host describing its own hardware and lifecycle, and none of them gets a flag.
 
-That line is the one the format descriptor drew for `embedded_metadata_height`, and applying
-it leaves exactly four hooks — of which two are not host facts either, but a payload
-convention between the driver and librealsense (`erb`, `ewb`). The resulting rule is easier
-to defend than a list of special cases: *a control gets driver code only when honouring it
-requires touching something that is not the camera.*
+For published controls, `ds5_ctrl_hooked()` selects exactly three CIDs. The existing
+switch arms in `ds5_s_ctrl()` and `ds5_g_volatile_ctrl()` handle the host reset sequence
+(`hw_reset`) and the librealsense EEPROM payload convention (`erb`, `ewb`). Each arm
+keeps its own locking.
 
-A hook is not a new structure. `ds5_s_ctrl()` and `ds5_g_volatile_ctrl()` already have
-a `case` for each of the four, and dispatch still works the same way: `ds5_ctrl_hooked()`
-looks the CID up in a four-entry list and sends a hooked control to its arm instead of the
-generic executor. The `2c_ae_policy` arm now also applies the descriptor gate
-(`[minimum, maximum]` plus `menu_skip_mask`) before forwarding the write, so this hook owns
-both the 2C mode gate and the descriptor validity gate in one place. Nothing is duplicated,
-and the arms keep their own locking, which is what makes `hw_reset` safe to leave alone.
+**Published `2c_ae_policy` uses the generic REG executor.** `ds5_ctrl_desc_set()`
+checks the published menu bounds and mask before `ds5_ctrl_reg_set()` writes the
+value and waits for the firmware result (§12.3). D585 firmware reports a write
+while streaming as UVC code 1 (`-EBUSY`, A7).
+
+Visibility is separate from dispatch. Without a Device Mode selector, firmware decides
+which controls to publish, as on D535 Passive 2C. On switchable D58x cameras,
+`d500_adjust_device_mode_controls()` calls `d500_refresh_device_mode()` to hide
+`2c_ae_policy` and `2c_passive_depth_mode` if the mode read fails or reports 3C.
 
 **`camera_sync_mode` is not a hook.** Its register write is the camera's, so it runs through
 the generic executor like every other control — under the same lock, waiting for its own
@@ -1211,7 +1211,6 @@ the generic write, it does not replace it.
 | `hw_reset` | `s_ctrl` arm | cooldown · `dser_ops->recover_link` · stop four FW streams · bump reset generation · clear `cached_device_type` and the streaming flags · scratch readiness · send `0x20` · poll · re-alias I2C · `ds5_hw_init()` · per-link line-buffer flush · `ds5_desc_reload_after_reset()` | reaches the deserializer, the I2C alias and the driver's own lifecycle |
 | `erb` | `g_volatile_ctrl` arm | offset and size taken from the caller's payload header; the actual size written back into it | a librealsense payload ABI |
 | `ewb` | `s_ctrl` arm | the same convention, write direction | the same |
-| `2c_ae_policy` | `s_ctrl` arm | on SET, descriptor gate (`minimum/maximum` + `menu_skip_mask`) runs first and returns `-ERANGE` for out-of-range or masked entries, then mode gate in `d500_set_ae_policy()` returns `-EOPNOTSUPP` unless `device_mode_valid && active_device_mode == 2C`; on GET, mode gate runs in `d500_get_ae_policy()`, and then descriptor gate returns `-EBADMSG` if firmware reports an out-of-range or masked value | driver-cached boot state — **removable** if firmware publishes the control only when the camera booted in 2C, since `active_device_mode` is refreshed exactly when the descriptor is (§13). `2c_passive_depth_mode` (A8) is no sixth hook: fixup 3, `d500_adjust_device_mode_controls()`, still runs for a descriptor sensor and disables both controls on a 3C camera through the pointers `ds5_ctrl_find_stored()` resolves by CID |
 
 **No hook exists because of a camera fact.** Each is the host operating hardware the camera
 cannot see, or a convention between the driver and the SDK.
@@ -1242,7 +1241,7 @@ the format tables allocate per-format resolution arrays.
 |---|---|
 | librealsense | `xu_to_cid()` maps selectors to CIDs at compile time; a new control still needs an SDK change to be reachable by selector |
 | Legacy D4xx | every shipping D4xx predates this; built-in tables stay behind the fallback indefinitely |
-| The four hooks, and sync mode's SerDes step | host facts and SDK conventions; this design does not try to publish them |
+| The three hooks, and sync mode's SerDes step | host facts and SDK conventions; this design does not try to publish them |
 | nvidia-oot | one VI patch, `0016-Tegra_channel_runtime_control_changes`: the `ctrls_dirty` mark and its consumer (§12.4), the control-set twin of the format patch `0014` |
 
 ### 10.4 Honest accounting
@@ -1251,14 +1250,14 @@ the format tables allocate per-format resolution arrays.
 |---|---|---|
 | `v4l2_ctrl_config` structs | 37 | 0 — built from records |
 | Registration branching | 4 `sid` arms × `is_d58x` | one loop |
-| Per-SKU fixup passes | 3 functions | 1 — `d500_adjust_device_mode_controls()`, boot-time state the 2C hook gates on |
+| Per-SKU fixup passes | 3 functions | 1 — `d500_adjust_device_mode_controls()`, 2C visibility on switchable cameras and the aligned depth default |
 | Control register `#define`s | ~40, in two parallel D4xx/D58x blocks | 0 |
-| `s_ctrl` / `g_volatile_ctrl` arms | ~40 each | 2 executors + 4 hooks + sync mode's SerDes step |
+| `s_ctrl` / `g_volatile_ctrl` arms | ~40 each | 2 executors + 3 hooks + sync mode's SerDes step |
 | Control name / menu label tables | 7 menus + 37 names | 0 — published |
 
 The parser, the three registries and the post-reset re-sync (§12.4) are new code. As with the
 format descriptor, this adds code before it removes any; it pays off on the SKU after next,
-and the four hooks are the floor.
+and the three hooks are the floor.
 
 ## 11 · Cost: 2744 bytes for a D585
 
@@ -1512,20 +1511,16 @@ if (c && !ds5_ctrl_hooked(ctrl->id)) {
 	return ds5_ctrl_desc_set(state, c, ctrl);  /* takes and drops ds5_dev->lock */
 }
 switch (ctrl->id) {
-	/* the existing arms: the four hooks, and every built-in control */
+	/* the existing arms: the three hooks, and every built-in control */
 ```
 
 The sync-mode SerDes step runs after `ds5_ctrl_desc_set()` returns, so outside
 `ds5_dev->lock`: the GMSL transactions it makes never hold up the camera's other control
 writes. `ds5_ctrl_desc_set()`/`_get()` pick the executor from `c->transport`. A hooked control (§10.1)
 has a record too — firmware publishes it like any other — and the lookup still finds it,
-but generic executor dispatch is bypassed in favor of the existing switch arm. The 2C AE
-hook checks the record's `[min,max]` and `menu_mask` before SET and before publishing a GET
-result: unsupported values return `-ERANGE` on SET or `-EBADMSG` on GET, with the control
-value unchanged on failed GET. Its native data transport and existing 2C/idle guards remain
-in place; no menu index is remapped. Because the arm reads the control's storage the way the
-built-in config declares it (`erb`/`ewb` as a 1020-byte U8 array), a hooked record of
-another shape is not registered at all.
+but dispatch goes to the existing switch arm. The arm expects the built-in storage shape
+(a 1020-byte U8 array for `erb` and `ewb`), so the driver skips registration if the
+record specifies a different shape.
 
 **The record found by CID is used only if it fits the registered control** — same
 `type`, `elems` and `elem_size` — and a menu value is re-checked against the record's
@@ -1656,9 +1651,8 @@ control whose bounds moved reports the new bounds and clamps to them; one the ne
 withdrew answers `-EINVAL` as a disabled control does; one it added is enumerable. The
 `ctrls->*` pointers the driver dereferences are found by CID again after a refresh, and so
 are the probe-time fixups: the refresh re-runs `d500_adjust_device_mode_controls()` for a
-descriptor sensor (and the two per-SKU passes for a built-in one), so `2c_ae_policy` and
-`2c_passive_depth_mode` stay hidden on a 3C camera after a reset or a DFU — the record's
-flags carry no *disabled* bit; the fixup does.
+descriptor sensor (and the two per-SKU passes for a built-in one). After a reset or DFU,
+the refreshed descriptor determines whether the 2C visibility check applies (§10.1).
 
 **The re-sync goes both ways.** A DFU to firmware without control tables (a downgrade, or a
 format-only v1.0 descriptor) removes the records, and the node takes the **built-in** set,
@@ -1737,9 +1731,8 @@ control publishes no strings, because Linux names it.
   allocation, gaps included.
 - **Refuse a write that is not permitted in the current state, and report the outcome** —
   §13.2 and §13.3 list what that takes, control by control.
-- **Publish `2c_ae_policy` only when the camera booted in 2C.** `active_device_mode` is
-  refreshed exactly when the descriptor is fetched, so the §10.1 hook and the
-  `active_device_mode` machinery behind it disappear.
+- **Without a Device Mode selector, publish only the controls the camera supports.**
+  The driver honours the published set without requiring a cached mode (§10.1).
 - **Size the aperture to the blob**; the driver accepts up to 8192 B (§11).
 - **Never change a control's shape** — type, scalar or array, element count and size — against
   its built-in counterpart or across firmware versions. It is the one change the driver cannot
@@ -1771,7 +1764,7 @@ unconditionally, so firmware must reject the write **and leave the register unch
 | A4 | `gyro_sensitivity` | any write while the IMU streams | **present** |
 | A5 | `accel_sensitivity` | the same, at `0x4539` | **present** |
 | A6 | `device_mode` | any write unless the whole camera is idle | **present** |
-| A7 | `2c_ae_policy` | any write unless the camera is idle **and** booted in 2C | **present** for idle; the 2C-boot check stays in the driver hook (§10.1) |
+| A7 | `2c_ae_policy` | any write unless the camera is idle **and** booted in 2C | **present** for idle. On switchable cameras the driver checks the mode when setting control visibility (§10.1) |
 | A8 | `2c_passive_depth_mode` (`BASE+17`, XU `0x4531`, RSDEV-14783) | any write unless the camera is idle and in 2C | **present** — HKR refuses it unless 2C (invalid control) and while any stream is active (busy); published like `2c_ae_policy` and hidden on 3C by the driver |
 
 Status is the D585's (RSDEV-15377, in `HostProxyGmsl.cpp`): A1 and A3 were already refused
@@ -1881,7 +1874,7 @@ control tables has shipped.
 | **Passive depth on a 2C D585.** The rig's D585 boots 3C, where the control is registered and hidden; its writes, refusals and readback in 2C were not exercised | a 2C-only regression | switch the D585 to 2C, then set each mode idle and mid-stream |
 | **An asynchronous burst ahead of a synchronous write (B1d).** Measured only at 30 fps: 20 queued `manual_laser_power` executions delayed the next synchronous write 1.25–1.38 s, inside the 2 s bound; no preset apply (exposure, gain, AE, laser, preset back to back) was timed at a low frame rate | a synchronous write returns `-ETIMEDOUT` although firmware applies it | time a preset apply followed by a synchronous write at the lowest frame rate each D4xx SKU offers, against the 2 s bound |
 | **DS5 result sequence under concurrency (B1a).** Validated one write at a time; two nodes writing the same control block at once, and a write following a timed-out one, were reviewed but not exercised | a result attributed to the wrong write | concurrent writers from the depth, IR and IMU nodes with a refusal mix |
-| **D585 in 2C mode.** All D585 runs were 3C | the `2c_ae_policy` hook and the 2C-only gates are untested | the same probes on a 2C camera |
+| **D585 in 2C mode.** All D585 runs were 3C | `2c_ae_policy` writes and readback in 2C were untested on this rig | the same probes on a 2C camera |
 | **Concurrency under load.** The re-sync, sibling control calls, HW resets and streaming were reviewed but not stress-tested together | a race the reviews missed | a soak: control calls from all nodes while resets and DFUs run |
 | **Malformed blobs.** The parser rules were exercised with valid blobs only | a rule that rejects too little or too much | inject malformed blobs (out-of-range offsets, bad types, oversized extents) through a test firmware or a host harness of `d4xx_desc.c` |
 | **Older drivers with this firmware.** A driver that predates the control tables, the result block or the U16 type was not run against the new firmware | by design it skips what it does not know; not proven | load the previous release driver with the new firmware and check that only the expected records are skipped |
@@ -1890,7 +1883,7 @@ control tables has shipped.
 
 # Appendix A · The inventory
 
-The control set section 1 was derived from, read out of `kernel/realsense/d4xx_main.c` and
+The built-in control set used in §1, read out of `kernel/realsense/d4xx_main.c` and
 verified live on fw-orin-5.
 
 ## A.1 The inventory: 50 control IDs
@@ -2019,7 +2012,7 @@ three (`D40X`, other D4xx, `D58X`) for *controls*.
 | Control | What the driver does around the write | Status |
 |---|---|---|
 | `camera_sync_mode` | writes `0x412C`, then on `External` calls `ser_ops->enable_gpio_tunneling()` and `dser_ops->setup_fsync(fps)`; on any other value disables both. Skipped entirely unless the deserializer is max96712/max96724 | **No.** Serializer and deserializer operations, chosen from the host's own topology |
-| `2c_ae_policy` | under `ds5_dev->lock`: `-EOPNOTSUPP` unless `device_mode_valid && active_device_mode == 2C`, then `-EBUSY` unless the whole camera is idle, then writes `0x4530` | **No.** Gated on the *boot-time* device mode, which is driver state, not the control's current value |
+| `2c_ae_policy` | under `ds5_dev->lock`: `-EOPNOTSUPP` unless `device_mode_valid && active_device_mode == 2C`, then `-EBUSY` unless the whole camera is idle, then writes `0x4530` | **Built-in only.** Published controls use the generic REG executor (§10.1, A7) |
 | `device_mode` | `is_depth` + D58x gates, `-EBUSY` unless camera idle, writes `0x4528`, caches `configured_device_mode` | **Retired** — firmware refuses and reports `BUSY` (A6); the cache was a dead store |
 | `gyro_sensitivity` | lock; `-EBUSY` if IMU streaming; write `0x4538`; **read back**; `0xFF` → `-EOPNOTSUPP`, mismatch → `-EIO` | **Retired** — firmware refuses and reports (A4); a FW without the register publishes no record |
 | `accel_sensitivity` | identical, at `0x4539` | **Retired** — same (A5) |
@@ -2044,7 +2037,7 @@ three (`D40X`, other D4xx, `D58X`) for *controls*.
 
 **`device_mode`'s cache is a dead store.** `configured_device_mode` is written in three
 places — `d500_refresh_device_mode()`, the `s_ctrl` set and the `g_volatile_ctrl` get — and
-**read nowhere**. The value `2c_ae_policy` actually gates on is `active_device_mode`, which
+**read nowhere**. The built-in `2c_ae_policy` arm checks `active_device_mode`, which
 is only ever written at boot. Strip the dead store and `device_mode` is an idle-gated write,
 which the published control result covers through the depth record's result words: no hook.
 
@@ -2059,7 +2052,7 @@ control.
 **Four HWMC getters are one pattern, four times.** `gvd`, `logger` and the two calib getters
 all do send → wait → `RESP_LEN` → bound-check → read `DATA`, differing only in whether they
 skip a 4-byte header — which is why §4 gives `resp_bytes = 0` that meaning. The header
-question is settled by the control's shape (§5). Four hooks for one shape.
+question is settled by the control's shape (§5).
 
 ## A.4 Gaps the inventory exposed
 

@@ -116,6 +116,8 @@ sudo depmod
     | `tegra264-camera-d4xx-overlay-advantech-cams-0-1-2-3-4-5.dtbo` | Advantech board w/ six cameras - four on the left port (i2c9) + two on the bottom right and top right of the right port (i2c12) |
     | `tegra264-camera-d4xx-overlay-advantech-cams-0-1-2-3-4-5-6-7.dtbo` | Advantech board w/ all eight cameras - four on the left port (i2c9) + four on the right port (i2c12) |
 
+    > **max9296 board:** update the driver and the overlay together. The serializer's I2C address in the overlay changed from `0x42` to `0x40`.
+
 4. Edit bootloader configuration
 ```
 cat /boot/extlinux/extlinux.conf

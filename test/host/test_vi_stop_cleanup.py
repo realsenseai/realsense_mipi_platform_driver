@@ -13,6 +13,8 @@ s = (
     else root
     / "sources_6.2.1/nvidia-oot/drivers/media/platform/tegra/camera/vi/channel.c"
 ).read_text()
+# Only the JP7 kernel warns and skips a start or stop that changes nothing.
+is_jp7 = "pad, get_frame_interval" in s
 f = s[
     s.index("int tegra_channel_set_stream(") : s.index(
         "EXPORT_SYMBOL(tegra_channel_set_stream);"
@@ -24,9 +26,18 @@ stubs = r"""
 #include <stdbool.h>
 #include <stdio.h>
 #define ENOIOCTLCMD 515
+struct v4l2_subdev;
+struct video_ops {
+    int (*s_stream)(struct v4l2_subdev *s, int on);
+};
+struct subdev_ops {
+    const struct video_ops *video;
+};
 struct v4l2_subdev {
     const char *name;
     int id;
+    const struct subdev_ops *ops;
+    bool started;
 };
 struct deskew {
     int deskew_lanes;
@@ -43,7 +54,7 @@ struct tegra_channel {
     struct vi *vi;
 };
 static int calls[10], count, fail_id, fail_errno, cleanup_errno, clocks,
-    stop_fail_id = -1;
+    stop_fail_id = -1, warnings;
 #define atomic_read(p) (*(p))
 #define atomic_set(p, v) (*(p) = (v))
 #define trace_tegra_channel_set_stream(n, on) ((void)0)
@@ -57,23 +68,41 @@ static int nvcsi_deskew_apply_check(struct deskew *d) {
     (void)d;
     return 0;
 }
-static int invoke(struct v4l2_subdev *s, bool on) {
+static int invoke(struct v4l2_subdev *s, int on) {
     calls[count++] = (on ? 10 : 20) + s->id;
     return on ? (s->id == fail_id ? fail_errno : 0)
               : ((stop_fail_id < 0 || s->id == stop_fail_id) ? cleanup_errno : 0);
 }
-#define v4l2_subdev_call(s, v, f, on) invoke(s, on)
+static int call_wrapper(struct v4l2_subdev *s, int on) {
+    int ret;
+
+    /* The kernel makes no state check for a subdev without the op. */
+    if (s->id == fail_id && fail_errno == -ENOIOCTLCMD)
+        return invoke(s, on);
+    if (IS_JP7 && s->started == on) {
+        warnings++;
+        return 0;
+    }
+    ret = invoke(s, on);
+    s->started = on && !ret;
+    return ret;
+}
+#define v4l2_subdev_call(s, v, f, on) call_wrapper(s, on)
 """
 tests = r"""
 
 int main(void) {
-    struct v4l2_subdev a = {"CSI", 0}, b = {"sensor", 1};
+    const struct video_ops video = {.s_stream = invoke};
+    const struct subdev_ops ops = {.video = &video};
+    struct v4l2_subdev a = {.name = "CSI", .id = 0, .ops = &ops};
+    struct v4l2_subdev b = {.name = "sensor", .id = 1, .ops = &ops};
     struct deskew d = {0};
     struct vi v = {0};
     struct tegra_channel c = {0, 2, false, false, {&a, &b}, &d, &v};
     for (int id = 0; id < 2; id++)
         for (int stoperror = 0; stoperror < 2; stoperror++) {
-            count = clocks = 0;
+            count = clocks = warnings = 0;
+            a.started = b.started = false;
             fail_id = id;
             fail_errno = -121;
             cleanup_errno = stoperror ? -5 : 0;
@@ -86,8 +115,14 @@ int main(void) {
                 assert(count == 4 && calls[0] == 10 && calls[1] == 11 && calls[2] == 21 &&
                        calls[3] == 20);
             }
+            fail_id = -1;
+            count = 0;
+            assert(tegra_channel_set_stream(&c, true) == 0);
+            assert(count == 2 && calls[0] == 10 && calls[1] == 11);
+            assert(warnings == 0);
         }
     count = clocks = 0;
+    a.started = b.started = false;
     fail_id = 1;
     fail_errno = -ENOIOCTLCMD;
     cleanup_errno = 0;
@@ -100,6 +135,8 @@ int main(void) {
     for (int id = 0; id < 2; id++) {
         count = 0;
         clocks = 1;
+        fail_id = -1;
+        a.started = b.started = true;
         cleanup_errno = -121;
         stop_fail_id = id;
         c.is_streaming = 1;
@@ -112,15 +149,17 @@ int main(void) {
         assert(c.is_streaming && clocks == 1 && count == 2);
         assert(tegra_channel_set_stream(&c, false) == 0 && clocks == 0);
     }
+    assert(warnings == 0);
     puts("PASS: production VI rollback, both failed-start positions, cleanup errors, "
-         "original errno, clock balance, failed stop followed by real restart, normal "
+         "original errno, clock balance, good start after a failed one, failed stop "
+         "followed by real restart, normal "
          "start/stop and duplicate guard");
     return 0;
 }
 """
 with tempfile.TemporaryDirectory() as td:
     p = Path(td) / "test.c"
-    p.write_text(stubs + f + tests)
+    p.write_text(f"#define IS_JP7 {int(is_jp7)}\n" + stubs + f + tests)
     out = Path(td) / "test"
     subprocess.run(
         ["gcc", "-std=gnu99", "-Wall", "-Wextra", "-Werror", str(p), "-o", str(out)],

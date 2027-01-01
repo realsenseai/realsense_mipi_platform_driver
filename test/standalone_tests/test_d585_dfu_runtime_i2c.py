@@ -996,10 +996,13 @@ typedef uint16_t u16;
 #define DS5_DFU_MAGIC_LSW 4
 #define DS5_DFU_RECOVERY 2
 #define DS5_DEVICE_TYPE_D58X 9
-#define DS5_GVD_LEN_D5XX 606
-#define D585_GVD_PID_OFFSET 18
-#define DS5_MUX_PAD_DEPTH 0
-#define DS5_MUX_PAD_COUNT 4
+#define DS5_HW_RESET_MAX_RETRIES 2
+#define DS5_HW_RESET_POLL_INTERVAL_MS 1
+#define msleep(ms) ((void)(ms))
+#define ds5_read_poll ds5_read
+enum ds5_mux_pad { DS5_MUX_PAD_EXTERNAL, DS5_MUX_PAD_DEPTH, DS5_MUX_PAD_RGB,
+                   DS5_MUX_PAD_IR, DS5_MUX_PAD_IMU, DS5_MUX_PAD_COUNT };
+#define DS5_ROLE_ANY DS5_MUX_PAD_COUNT
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define dev_warn(...) ((void)0)
@@ -1007,8 +1010,7 @@ typedef uint16_t u16;
 #define dev_dbg(...) ((void)0)
 #define dev_info(...) ((void)0)
 #define mutex_init(p) (*(p)=0)
-#define mutex_lock(p) ((void)(p))
-#define mutex_unlock(p) ((void)(p))
+#define mutex_unlock(p) do { assert(*(p)); *(p)=0; } while (0)
 #define down_read pthread_rwlock_rdlock
 #define up_read pthread_rwlock_unlock
 #define IS_ERR(p) ((intptr_t)(p)<0)
@@ -1018,10 +1020,15 @@ struct device { struct device_node *of_node; int kobj; };
 struct i2c_client { struct device dev; unsigned int addr; void *data; };
 struct i2c_device_id { int driver_data; };
 struct ds5;
-struct ds5_dev { int lock; u16 d585_product_id; struct ds5 *role_inst[4]; };
+struct ds5_dev {
+ int lock, hwmc_lock;
+ u16 d585_product_id;
+ bool serdes_setup_complete;
+ struct ds5 *ds5_primary, *role_inst[DS5_MUX_PAD_COUNT];
+};
 struct ds5 { int lock; struct i2c_client *client; int *variant; void *vcc,*regmap;
- struct ds5_dev *ds5_dev; int reset_ref_ds5; u16 fw_version,fw_build;
- int is_depth,is_y8,is_rgb,is_imu,control_base,control_status_reg,metadata_enabled;
+ bool ser_primary; struct ds5_dev *ds5_dev; int reset_ref_ds5; u16 fw_version,fw_build;
+ enum ds5_mux_pad role; int metadata_enabled;
  struct { void *ds5_class; int dfu_state_flag; } dfu_dev;
 };
 #define ds5_dfu_read_lock down_read
@@ -1035,6 +1042,15 @@ static enum failure failure;
 static int admission,setup_calls,reads,reg_enabled,chr_created,role,v4l_calls;
 static struct ds5 *allocated;
 static struct ds5_dev shared;
+static bool sibling_first;
+static int pid_reads;
+static void mutex_lock(int *lock) {
+ assert(!*lock);
+ /* A sibling completed its GVD read while this probe waited. */
+ if (lock==&shared.hwmc_lock && sibling_first)
+  shared.d585_product_id=0x0c0a;
+ *lock=1;
+}
 static void held(void) { int ret=pthread_rwlock_trywrlock(&ds5_maintenance_sem);
  if (!ret) pthread_rwlock_unlock(&ds5_maintenance_sem); assert(ret==EBUSY); }
 static int ds5_check_i2c_access(struct ds5 *s,bool maintenance) {
@@ -1058,7 +1074,7 @@ static int ds5_read(struct ds5 *s,int r,u16 *v) { (void)s;held();reads++;*v=0;
  if(r==DS5_FW_BUILD && failure==FW_BUILD)return -EREMOTEIO;
  if(r==DS5_DFU_MAGIC_REG && failure==RECOVERY)*v=DS5_DFU_MAGIC_LSW;return 0; }
 static int of_property_read_string(void *n,const char *p,const char **v) { (void)n;
- if(!strcmp(p,"cam-type")){ const char *roles[]={"Depth","Y8","RGB","IMU"};*v=roles[role];return 0; }
+ if(!strcmp(p,"cam-type")){ const char *roles[]={"","Depth","RGB","Y8","IMU"};*v=roles[role];return 0; }
  *v="1";return failure==METADATA ? -EINVAL : 0; }
 static struct device_node *of_get_child_by_name(void *n,const char *name) { (void)name;return failure==MODE0 ? NULL : n; }
 #define of_node_put(n) ((void)(n))
@@ -1066,11 +1082,18 @@ static int ds5_chrdev_init(void *c,struct ds5 *s) { (void)c;held();if(failure==C
 static void ds5_chrdev_remove(struct ds5 *s) { (void)s;held();chr_created--; }
 static void i2c_set_clientdata(struct i2c_client *c,struct ds5 *s) { c->data=s; }
 static int ds5_wait_device_type(struct ds5 *s,u16 *v) { (void)s;held();*v=DS5_DEVICE_TYPE_D58X;return failure==DEVICE_TYPE ? -EIO : 0; }
-#define kzalloc(n,f) calloc(1,n)
-#define kfree free
-static int ds5_gvd(struct ds5 *s,unsigned char *data,int n) { (void)s;(void)n;held();data[D585_GVD_PID_OFFSET]=7;return 0; }
+static int d500_refresh_product_id_locked(struct ds5 *s) {
+ held();assert(s->ds5_dev->hwmc_lock);
+ pid_reads++;
+ s->ds5_dev->d585_product_id=0x0c07;
+ return 0;
+}
+static void ds5_serdes_cleanup(struct ds5 *s) { (void)s;held(); }
+static void ds5_fast_i2c_check(struct ds5 *s) { (void)s; }
 static int ds5_v4l_init(void *c,struct ds5 *s) { (void)c;(void)s;held();v4l_calls++;return failure==V4L ? -EIO : 0; }
-static int ds5_state_to_pad(struct ds5 *s) { (void)s;return role; }
+static bool ds5_serves(const struct ds5 *s,enum ds5_mux_pad pad) {
+ return s->role==pad || s->role==DS5_ROLE_ANY;
+}
 static int sysfs_create_group(void *k,void *g) { (void)k;(void)g;held();return 0; }
 static const struct i2c_device_id *i2c_client_get_device_id(struct i2c_client *c) __attribute__((unused));
 static const struct i2c_device_id *i2c_client_get_device_id(struct i2c_client *c) { (void)c;static const struct i2c_device_id id={0};return &id; }
@@ -1078,7 +1101,7 @@ static const struct i2c_device_id *i2c_client_get_device_id(struct i2c_client *c
 probe_test = r'''
 static int run(void) {
  struct device_node node={0};struct i2c_client c={.dev.of_node=&node};
- setup_calls=reads=reg_enabled=chr_created=v4l_calls=0;memset(&shared,0,sizeof(shared));
+ pid_reads=setup_calls=reads=reg_enabled=chr_created=v4l_calls=0;memset(&shared,0,sizeof(shared));
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6,3,0)
  const struct i2c_device_id id={0};int ret=ds5_probe(&c,&id);
 #else
@@ -1086,25 +1109,30 @@ static int run(void) {
 #endif
  assert(!pthread_rwlock_trywrlock(&ds5_maintenance_sem));pthread_rwlock_unlock(&ds5_maintenance_sem);
  assert(!pthread_rwlock_trywrlock(&ds5_io_sem));pthread_rwlock_unlock(&ds5_io_sem);
+ assert(!shared.hwmc_lock && !shared.lock);
  free(allocated);allocated=NULL;return ret;
 }
 int main(void) {
  failure=NONE;
- for(role=0;role<4;role++) {
+ for(role=DS5_MUX_PAD_DEPTH;role<DS5_MUX_PAD_COUNT;role++) {
   admission=-EBUSY;assert(run()==-EPROBE_DEFER);
   assert(!setup_calls && !reads && !reg_enabled && !chr_created && !shared.role_inst[role]);
   admission=-EIO;assert(run()==-EIO && !setup_calls && !reads);
   admission=0;assert(run()==0 && setup_calls==1 && reads>0 && shared.role_inst[role]);
+  assert(pid_reads==1 && shared.d585_product_id==0x0c07);
+  sibling_first=true;
+  assert(run()==0 && !pid_reads && shared.d585_product_id==0x0c0a);
+  sibling_first=false;
  }
- role=0;
+ role=DS5_MUX_PAD_DEPTH;
  for(failure=ALLOC;failure<=RECOVERY;failure++) {
   int expected[]={0,-ENOMEM,-EPROBE_DEFER,-EIO,-EIO,-EPROBE_DEFER,
-                  -EIO,0,-EINVAL,-ENOMEM,-EIO,-EIO,0};
+                  -EIO,-EINVAL,-EINVAL,-ENOMEM,-EIO,-EIO,0};
   assert(run()==expected[failure]);
   if(failure!=RECOVERY)assert(!reg_enabled && !chr_created);
  }
  // Fail each post-chardev identity read independently, then retry probe.
- for(role=0;role<4;role++) {
+ for(role=DS5_MUX_PAD_DEPTH;role<DS5_MUX_PAD_COUNT;role++) {
   for(failure=LATE_FW;failure<=FW_BUILD;failure++) {
    assert(run()==(failure==LATE_FW ? -EIO : -EREMOTEIO));
    assert(!reg_enabled && !chr_created && !v4l_calls && !shared.role_inst[role]);

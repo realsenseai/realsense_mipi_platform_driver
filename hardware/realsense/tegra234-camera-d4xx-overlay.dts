@@ -203,6 +203,7 @@
 								compatible = "maxim,max9296";
 								csi-mode = "2x4";
 								max-src = <1>;
+								link-mask = <0x1>;
 								reset-gpios = <&gpio CAM0_RST_L GPIO_ACTIVE_HIGH>;
 							};
 

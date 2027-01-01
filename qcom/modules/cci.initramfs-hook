@@ -1,0 +1,10 @@
+#!/bin/sh
+# The initramfs carries the stock i2c-qcom-cci and loads it before the root
+# filesystem; add the DKMS build, which depmod prefers.
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in
+prereqs) prereqs; exit 0 ;;
+esac
+. /usr/share/initramfs-tools/hook-functions
+manual_add_modules i2c-qcom-cci

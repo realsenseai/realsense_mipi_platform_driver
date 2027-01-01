@@ -52,9 +52,12 @@ struct dser_interface {
 	int (*set_i2c_fast_plus_mode)(struct device *dev, u32 link, bool enable);
 	/* Pipeline management. */
 	int (*get_available_pipe_id)(struct device *dev, int vc_id);
-	/* Reverse the link's VC map: Optional - NULL on
-	 * deserializers that do not remap */
+	/* Reverse the link's VC map, the same VC where nothing is remapped:
+	 * Optional - NULL means the same VC too */
 	int (*get_ser_vc_id)(struct device *dev, u32 link, u32 dser_vc);
+	/* Forward it, serializer VC to deserializer VC: Optional - NULL, and a
+	 * node serving every stream counts up from its vc-id instead */
+	int (*get_dser_vc_id)(struct device *dev, u32 link, u32 ser_vc);
 	/* Allocate/return a sticky multi-VC pipe for a link. Used for MAX96717
 	 * serializers, which funnel all of a camera's VCs through one pipe.
 	 * Optional - NULL, or -EOPNOTSUPP in a mode without one (max96724
@@ -311,6 +314,9 @@ struct ser_interface {
 #define DS5_N_CONTROLS			8
 
 #define DS5_MAX_STREAMS	4
+/* Room for any camera's embedded metadata line, as the Tegra VI's 255 B: a CAMSS
+ * RDI writes the line as it arrives and a narrower format hides its tail. */
+#define DS5_METADATA_BUFSIZE	255
 #define DS5_MAX_GMSL_LINKS	4
 /* No "maxim,gmsl-link-id" on the serializer node: derive it the old way. */
 #define DS5_GMSL_LINK_UNSET	0xFFFFFFFFu
@@ -334,7 +340,7 @@ struct ser_interface {
 #define DS5_HWMC_PFD_OPCODE	0x3b
 /*
  * RSDEV-12089: max wall-clock to wait for an HWMC command to complete. Must cover
- * a worst-case low-fps stream re-arm (ds5_mux_s_stream, bounded by
+ * a worst-case low-fps stream re-arm (ds5_stream_set, bounded by
  * DS5_START_MAX_TIME) that monopolises the shared I2C bus while an HWMC is in
  * flight; a shorter budget makes the HWMC falsely time out (-110 to the host).
  */
@@ -545,6 +551,8 @@ static inline atomic_t *ds5_get_reset_gen(struct ds5 *state)
 /* MAX9296 deserializer interface implementation */
 static const struct dser_interface max9296_interface = {
 	.get_available_pipe_id = max9296_get_available_pipe_id,
+	.get_ser_vc_id = max9296_get_ser_vc_id,
+	.get_dser_vc_id = max9296_get_dser_vc_id,
 	.bind_ser_to_dser_pipe = max9296_bind_ser_to_dser_pipe,
 	.set_pipe = max9296_set_pipe,
 	.release_pipe = max9296_release_pipe,
@@ -560,6 +568,7 @@ static const struct dser_interface max9296_interface = {
 	.name = "max9296",
 };
 
+#ifdef D4XX_HAVE_MAX96712
 /* MAX96712 deserializer interface implementation */
 static const struct dser_interface max96712_interface = {
 	.set_i2c_fast_plus_mode = max96712_set_i2c_fast_plus_mode,
@@ -584,7 +593,9 @@ static const struct dser_interface max96712_interface = {
 	.init_settings = max96712_init_settings,
 	.name = "max96712",
 };
+#endif /* D4XX_HAVE_MAX96712 */
 
+#ifdef D4XX_HAVE_MAX96724
 static const struct dser_interface max96724_interface = {
 	.set_i2c_fast_plus_mode = max96724_set_i2c_fast_plus_mode,
 	.get_available_pipe_id = max96724_get_available_pipe_id,
@@ -610,6 +621,7 @@ static const struct dser_interface max96724_interface = {
 	.init_settings = max96724_init_settings,
 	.name = "max96724",
 };
+#endif /* D4XX_HAVE_MAX96724 */
 
 /* MAX9295 serializer interface implementation */
 static const struct ser_interface max9295_interface = {
@@ -624,6 +636,7 @@ static const struct ser_interface max9295_interface = {
 	.name = "max9295",
 };
 
+#ifdef D4XX_HAVE_MAX96717
 /* MAX96717 serializer interface implementation */
 static const struct ser_interface max96717_interface = {
 	.set_i2c_fast_plus_mode = max96717_set_i2c_fast_plus_mode,
@@ -640,8 +653,45 @@ static const struct ser_interface max96717_interface = {
 	.set_sync_mfps = max96717_set_sync_mfps,
 	.name = "max96717",
 };
+#endif /* D4XX_HAVE_MAX96717 */
 /* Max96717 only has one pipe, and its ID is 2 */
 #define MAX96717_PIPE_ID 2
+
+/* Which SerDes a camera sits behind. Predicates rather than open-coded ops
+ * comparisons, so a build that leaves a driver out needs no #ifdef at the
+ * dozen call sites - an absent part simply never matches.
+ */
+static inline bool ds5_dser_is_max9296(const struct ds5 *state)
+{
+	return state->dser_ops == &max9296_interface;
+}
+
+static inline bool ds5_dser_is_max96712(const struct ds5 *state)
+{
+#ifdef D4XX_HAVE_MAX96712
+	return state->dser_ops == &max96712_interface;
+#else
+	return false;
+#endif
+}
+
+static inline bool ds5_dser_is_max96724(const struct ds5 *state)
+{
+#ifdef D4XX_HAVE_MAX96724
+	return state->dser_ops == &max96724_interface;
+#else
+	return false;
+#endif
+}
+
+static inline bool ds5_ser_is_max96717(const struct ds5 *state)
+{
+#ifdef D4XX_HAVE_MAX96717
+	return state->ser_ops == &max96717_interface;
+#else
+	return false;
+#endif
+}
 
 #else /* !CONFIG_VIDEO_D4XX_SERDES */
 
@@ -687,7 +737,75 @@ static inline bool ds5_is_d58x(struct ds5 *state)
 			DS5_DEVICE_TYPE_D58X;
 }
 
+/* Whether this instance serves @role: its own, or every one when DT pins none. */
+static inline bool ds5_serves(const struct ds5 *state, enum ds5_mux_pad role)
+{
+	return state->role == role || state->role == DS5_ROLE_ANY;
+}
+
+/* The stream an operation on @sensor acts on: the instance's pinned role,
+ * else the sensor's own.
+ */
+static inline enum ds5_mux_pad ds5_role(const struct ds5 *state,
+					const struct ds5_sensor *sensor)
+{
+	if (state->role != DS5_ROLE_ANY || !sensor)
+		return state->role;
+	return sensor->mux_pad;
+}
+
+/* The VC a stream leaves the deserializer on: DT's vc-id on a pinned node. One serving
+ * every stream sends stream k on serializer VC k, which the deserializer's VC map places;
+ * without that op it counts up from vc-id. */
+static inline u16 ds5_output_vc_id(const struct ds5 *state, enum ds5_mux_pad role)
+{
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+	int vc;
+
+	if (state->role != DS5_ROLE_ANY)
+		return state->g_ctx.dst_vc;
+	if (state->dser_ops && state->dser_ops->get_dser_vc_id) {
+		vc = state->dser_ops->get_dser_vc_id(state->dser_dev, state->gmsl_link,
+						     role - DS5_MUX_PAD_DEPTH);
+		if (vc >= 0)
+			return vc;
+	}
+	return state->g_ctx.dst_vc + role - DS5_MUX_PAD_DEPTH;
+#else
+	return role - DS5_MUX_PAD_DEPTH;
+#endif
+}
+
+/* Whether a stream carries embedded metadata: DT's embedded_metadata_height on
+ * a node pinned to it; on one serving every stream, all but the IMU's, as
+ * every shipped node has it.
+ */
+static inline bool ds5_metadata(const struct ds5 *state, enum ds5_mux_pad role)
+{
+	if (state->role != DS5_ROLE_ANY)
+		return state->metadata_enabled;
+	return role != DS5_MUX_PAD_IMU;
+}
+
+static inline struct ds5_sensor *ds5_role_sensor(struct ds5 *state,
+						 enum ds5_mux_pad role)
+{
+	switch (role) {
+	case DS5_MUX_PAD_DEPTH:
+		return &state->depth.sensor;
+	case DS5_MUX_PAD_RGB:
+		return &state->rgb.sensor;
+	case DS5_MUX_PAD_IR:
+		return &state->ir.sensor;
+	case DS5_MUX_PAD_IMU:
+		return &state->imu.sensor;
+	default:
+		return NULL;
+	}
+}
+
 static int ds5_hw_init(struct i2c_client *c, struct ds5 *state);
+static int d500_refresh_product_id_locked(struct ds5 *state);
 
 /* Compares major.minor.patch (fw_build's high byte); refreshed on DFU and HW reset. */
 static inline bool ds5_fw_at_least(struct ds5 *state, u32 fw_ver)
@@ -718,13 +836,15 @@ static bool ds5_is_valid_device_type(u16 dev_type)
 #define ds5_from_depth_sd(sd) container_of(sd, struct ds5, depth.sd)
 #define ds5_from_ir_sd(sd) container_of(sd, struct ds5, ir.sd)
 #define ds5_from_rgb_sd(sd) container_of(sd, struct ds5, rgb.sd)
-#if LINUX_VERSION_CODE > KERNEL_VERSION(5, 15, 136)
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 148)
+/* msleep_range() is NVIDIA's, from camera_common.h: define it wherever that
+ * header is absent (every non-Tegra platform) or did not carry it. */
+#if !defined(CONFIG_TEGRA_CAMERA_PLATFORM) || \
+	(LINUX_VERSION_CODE > KERNEL_VERSION(5, 15, 136) && \
+	 LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 148))
 static inline void msleep_range(unsigned int delay_base)
 {
 	usleep_range(delay_base * 1000, delay_base * 1000 + 500);
 }
-#endif
 #endif
 
 #if defined(CONFIG_TEGRA_CAMERA_PLATFORM) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 8, 0)
@@ -1066,7 +1186,7 @@ static int ds5_dfu_session_end(struct ds5 *state)
 	/* remove() also calls this for RGB/IR/IMU: they must not release
 	 * the depth instance's shared clock ownership.
 	 */
-	if (!state->is_depth || !state->ds5_dev)
+	if (!ds5_serves(state, DS5_MUX_PAD_DEPTH) || !state->ds5_dev)
 		return 0;
 
 	down_write(&ds5_maintenance_sem);
@@ -1132,7 +1252,7 @@ static void ds5_fast_i2c_check(struct ds5 *state)
 	struct i2c_adapter *root;
 	int ret = 0;
 
-	if (!state->is_depth)
+	if (!ds5_serves(state, DS5_MUX_PAD_DEPTH))
 		return;
 	mutex_lock(&ds5_fast_i2c_lock);
 	root = ds5_get_i2c_root_adapter(state);
@@ -2261,28 +2381,27 @@ void ds5_apply_builtin_tables(struct ds5 *state, u16 dev_type)
 /* Get readable sensor name */
 static const char *ds5_get_sensor_name(struct ds5 *state)
 {
-	static const char *sensor_name[] = {"unknown", "RGB", "DEPTH", "Y8", "IMU"};
-	int sensor_id = state->is_rgb * 1 + state->is_depth * 2 + \
-			state->is_y8 * 3 + state->is_imu * 4;
-	if (sensor_id >= (sizeof(sensor_name)/sizeof(*sensor_name)))
-		sensor_id = 0;
+	static const char * const sensor_name[DS5_ROLE_ANY + 1] = {
+		[DS5_MUX_PAD_EXTERNAL] = "unknown",
+		[DS5_ROLE_ANY] = "ANY",
+		[DS5_MUX_PAD_DEPTH] = "DEPTH",
+		[DS5_MUX_PAD_RGB] = "RGB",
+		[DS5_MUX_PAD_IR] = "Y8",
+		[DS5_MUX_PAD_IMU] = "IMU",
+	};
 
-	return sensor_name[sensor_id];
+	return sensor_name[state->role];
 }
 
 static void ds5_set_state_last_set(struct ds5 *state)
 {
+	struct ds5_sensor *sensor = ds5_role_sensor(state, state->role);
+
 	 dev_dbg(&state->client->dev, "%s(): %s\n",
 		__func__, ds5_get_sensor_name(state));
 
-	if (state->is_depth)
-		state->mux.last_set = &state->depth.sensor;
-	else if (state->is_rgb)
-		state->mux.last_set = &state->rgb.sensor;
-	else if (state->is_y8)
-		state->mux.last_set = &state->ir.sensor;
-	else
-		state->mux.last_set = &state->imu.sensor;
+	/* One serving every stream starts on depth, the camera's owner. */
+	state->mux.last_set = sensor ? sensor : &state->depth.sensor;
 }
 
 static u16 ds5_resolution_default_framerate(const struct ds5_resolution *res)
@@ -2621,26 +2740,22 @@ static int ds5_sensor_set_fmt(struct v4l2_subdev *sd,
 
 #ifdef CONFIG_VIDEO_D4XX_SERDES
 /*
- * Resolve the serializer pipe id for the current SerDes topology.
- *
- * The ser_pipe_id mapping depends both on the serializer and deserializer identity:
- *   - MAX96717 serializer:       ser_pipe_id = 2 (fixed)
- *   - MAX9295 + MAX96712/MAX96724 dser: ser_pipe_id = ser_vc_id
- *   - MAX9295 + MAX9296 dser:    ser_pipe_id = dser_pipe_id
+ * Resolve the serializer pipe id for the current SerDes topology:
+ *   - MAX96717 serializer: ser_pipe_id = 2 (fixed)
+ *   - MAX9295 serializer:  ser_pipe_id = the VC the camera sends the stream on
  */
-static int serdes_get_ser_pipe_id(struct ds5 *state, int dser_pipe_id,
-				  int ser_vc_id)
+static int serdes_get_ser_pipe_id(struct ds5 *state, int ser_vc_id)
 {
-	if (state->ser_ops == &max96717_interface)
+	if (ds5_ser_is_max96717(state))
 		return MAX96717_PIPE_ID;
 
-	/* MAX9295 serializer: mapping depends on the deserializer */
-	if (state->dser_ops == &max96712_interface ||
-	    state->dser_ops == &max96724_interface)
-		return ser_vc_id;
+	return ser_vc_id;
+}
 
-	/* MAX9295 + MAX9296 deserializer */
-	return dser_pipe_id;
+/* The VC the camera sends a stream on: a MAX9296 pipe takes only the VC of its number */
+static int ds5_pipe_vc_id(struct ds5 *state, int pipe_id, int ser_vc_id)
+{
+	return ds5_dser_is_max9296(state) ? pipe_id : ser_vc_id;
 }
 
 /* Takes serdes_lock__ itself: the serializer write may wait out a sibling's link
@@ -2652,7 +2767,8 @@ static int ds5_setup_pipeline(struct ds5 *state, u8 data_type1, u8 data_type2,
 	int ret = 0;
 	/* ser_pipe_id depends on both the serializer and the deserializer
 	 * (see serdes_get_ser_pipe_id()). */
-	int ser_pipe_id = serdes_get_ser_pipe_id(state, pipe_id, ser_vc_id);
+	int pipe_vc_id = ds5_pipe_vc_id(state, pipe_id, ser_vc_id);
+	int ser_pipe_id = serdes_get_ser_pipe_id(state, pipe_vc_id);
 
 	mutex_lock(&serdes_lock__);
 	ret |= state->dser_ops->bind_ser_to_dser_pipe(state->dser_dev, pipe_id, ser_pipe_id,
@@ -2670,7 +2786,7 @@ static int ds5_setup_pipeline(struct ds5 *state, u8 data_type1, u8 data_type2,
 	/* The serializer is reached over the link, which a one-shot drops (RSDSO-21053). */
 	ds5_dfu_read_lock(&ds5_io_sem);
 	ret |= state->ser_ops->set_pipe(state->ser_dev, ser_pipe_id,
-				data_type1, data_type2, ser_vc_id);
+				data_type1, data_type2, pipe_vc_id);
 	ds5_dfu_read_unlock(&ds5_io_sem);
 	if (ret)
 		dev_warn(&state->client->dev,
@@ -2705,6 +2821,26 @@ static void ds5_invalidate_sensor(struct ds5 *state, struct ds5_sensor *sensor)
 	sensor->pipe_vc_id = 0xFFFF;
 }
 
+/* A reset stales every stream of the camera. An instance pinned to one drops
+ * its own; one serving every stream has no sibling to drop the others.
+ */
+static void ds5_invalidate_stale(struct ds5 *state, struct ds5_sensor *sensor)
+{
+	enum ds5_mux_pad role;
+
+	if (state->role != DS5_ROLE_ANY) {
+		ds5_invalidate_sensor(state, sensor);
+		sensor->streaming = false;
+		return;
+	}
+
+	for (role = DS5_MUX_PAD_DEPTH; role < DS5_MUX_PAD_COUNT; role++) {
+		sensor = ds5_role_sensor(state, role);
+		ds5_invalidate_sensor(state, sensor);
+		sensor->streaming = false;
+	}
+}
+
 static u8 ds5_wire_data_type(const struct ds5_format *format)
 {
 	return format->override_data_type ? format->override_data_type :
@@ -2717,9 +2853,11 @@ static int ds5_release_pipe_for_reconfigure(struct ds5 *state,
 {
 	int ret;
 
-	if (sensor->pipe_id < 0)
-		return 0;
 	mutex_lock(&serdes_lock__);
+	if (sensor->pipe_id < 0) {
+		mutex_unlock(&serdes_lock__);
+		return 0;
+	}
 	ret = state->dser_ops->release_pipe(state->dser_dev, sensor->pipe_id);
 	mutex_unlock(&serdes_lock__);
 	if (ret < 0)
@@ -2743,7 +2881,8 @@ static bool ds5_reset_oneshot_link(struct ds5 *state)
 }
 #endif
 
-static int ds5_configure(struct ds5 *state, bool *ser_pipe_setup_attempted)
+static int ds5_configure(struct ds5 *state, enum ds5_mux_pad role,
+			 bool *ser_pipe_setup_attempted)
 {
 	struct ds5_sensor *sensor;
 	u16 md_fmt, vc_id;
@@ -2761,7 +2900,7 @@ static int ds5_configure(struct ds5 *state, bool *ser_pipe_setup_attempted)
 	u16 height_value = 0;
 	int ret;
 
-	if (state->is_depth) {
+	if (role == DS5_MUX_PAD_DEPTH) {
 		sensor = &state->depth.sensor;
 		dt_addr = DS5_DEPTH_STREAM_DT;
 		md_addr = DS5_DEPTH_STREAM_MD;
@@ -2769,7 +2908,7 @@ static int ds5_configure(struct ds5 *state, bool *ser_pipe_setup_attempted)
 		fps_addr = DS5_DEPTH_FPS;
 		width_addr = DS5_DEPTH_RES_WIDTH;
 		height_addr = DS5_DEPTH_RES_HEIGHT;
-	} else if (state->is_rgb) {
+	} else if (role == DS5_MUX_PAD_RGB) {
 		sensor = &state->rgb.sensor;
 		dt_addr = DS5_RGB_STREAM_DT;
 		md_addr = DS5_RGB_STREAM_MD;
@@ -2777,7 +2916,7 @@ static int ds5_configure(struct ds5 *state, bool *ser_pipe_setup_attempted)
 		fps_addr = DS5_RGB_FPS;
 		width_addr = DS5_RGB_RES_WIDTH;
 		height_addr = DS5_RGB_RES_HEIGHT;
-	} else if (state->is_y8) {
+	} else if (role == DS5_MUX_PAD_IR) {
 		sensor = &state->ir.sensor;
 		dt_addr = DS5_IR_STREAM_DT;
 		md_addr = DS5_IR_STREAM_MD;
@@ -2785,7 +2924,7 @@ static int ds5_configure(struct ds5 *state, bool *ser_pipe_setup_attempted)
 		fps_addr = DS5_IR_FPS;
 		width_addr = DS5_IR_RES_WIDTH;
 		height_addr = DS5_IR_RES_HEIGHT;
-	} else if (state->is_imu) {
+	} else if (role == DS5_MUX_PAD_IMU) {
 		sensor = &state->imu.sensor;
 		dt_addr = DS5_IMU_STREAM_DT;
 		md_addr = DS5_IMU_STREAM_MD;
@@ -2797,17 +2936,17 @@ static int ds5_configure(struct ds5 *state, bool *ser_pipe_setup_attempted)
 		return -EINVAL;
 	}
 
-	md_fmt = (state->metadata_enabled) ? GMSL_CSI_DT_EMBED : 0x00;
+	md_fmt = ds5_metadata(state, role) ? GMSL_CSI_DT_EMBED : 0x00;
 
 #ifdef CONFIG_VIDEO_D4XX_SERDES
 	data_type1 = ds5_wire_data_type(sensor->config.format);
 	data_type2 = md_fmt;
-	is_calib = (state->is_y8 && (data_type1 == GMSL_CSI_DT_RGB_888));
+	is_calib = (role == DS5_MUX_PAD_IR && (data_type1 == GMSL_CSI_DT_RGB_888));
 
-	vc_id = state->g_ctx.dst_vc;
+	vc_id = ds5_output_vc_id(state, role);
 	/* vc_id is the deserializer-side VC, from DT and used by the VI graph.
-	 * The serializer and the camera's own registers speak the serializer VC,
-	 * which only the deserializer's remap table can resolve. */
+	 * The serializer and the camera speak the serializer VC, which only the
+	 * remap table resolves; on a max9296 it is the pipe's number instead. */
 	ser_vc_id = state->dser_ops->get_ser_vc_id ?
 		state->dser_ops->get_ser_vc_id(state->dser_dev, state->gmsl_link, vc_id) :
 		(int)vc_id;
@@ -2816,7 +2955,17 @@ static int ds5_configure(struct ds5 *state, bool *ser_pipe_setup_attempted)
 			state->gmsl_link, vc_id);
 		return ser_vc_id;
 	}
-	md_vc = ser_vc_id;
+	/* A node serving every stream sends stream k on serializer VC k */
+	if (state->role == DS5_ROLE_ANY && ser_vc_id != (int)(role - DS5_MUX_PAD_DEPTH)) {
+		dev_err(&state->client->dev,
+			"link %u dser vc %u is serializer VC %d, not stream %d's: check the VC remap\n",
+			state->gmsl_link, vc_id, ser_vc_id, (int)(role - DS5_MUX_PAD_DEPTH));
+		return -EINVAL;
+	}
+	/* This start takes a held pipe over, so a camera reset must not free it. */
+	mutex_lock(&serdes_lock__);
+	sensor->pipe_held = false;
+	mutex_unlock(&serdes_lock__);
     if (PIPE_NOT_CONFIGURED == sensor->pipe_id ||
 			sensor->pipe_data_type1 != data_type1 ||
 			sensor->pipe_data_type2 != data_type2 ||
@@ -2834,7 +2983,7 @@ static int ds5_configure(struct ds5 *state, bool *ser_pipe_setup_attempted)
 		 * deserializer keeps one pipe per link where it has the scheme;
 		 * MAX9295, and a mode without it (-EOPNOTSUPP), take one per stream. */
 		pipe_id = -EOPNOTSUPP;
-		if (state->ser_ops == &max96717_interface &&
+		if (ds5_ser_is_max96717(state) &&
 		    state->dser_ops->get_multi_vc_pipe_id)
 			pipe_id =
 				state->dser_ops->get_multi_vc_pipe_id(state->dser_dev,
@@ -2874,8 +3023,10 @@ static int ds5_configure(struct ds5 *state, bool *ser_pipe_setup_attempted)
 				"pipe %d already configured (dt1=0x%x dt2=0x%x vc=%u)\n",
 				sensor->pipe_id, data_type1, data_type2, vc_id);
 	}
+	md_vc = ds5_pipe_vc_id(state, sensor->pipe_id, ser_vc_id);
 #else /* Non-SERDES configuration */
-	vc_id = (state->is_depth) ? 0 : (state->is_rgb) ? 1 : (state->is_y8) ? 2 : 3;
+	vc_id = (role == DS5_MUX_PAD_DEPTH) ? 0 : (role == DS5_MUX_PAD_RGB) ? 1 :
+		(role == DS5_MUX_PAD_IR) ? 2 : 3;
 	md_vc = vc_id;
 #endif
 
@@ -3021,36 +3172,46 @@ static int ds5_prepare_access(struct ds5 *state)
 	return ret;
 }
 
-static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on);
-static int ds5_release_dser_pipe(struct ds5 *state, struct ds5_sensor *sensor,
-				 bool reset_oneshot);
+static int ds5_stream_set(struct ds5 *state, struct ds5_sensor *sensor, int on);
+static int ds5_drop_active_pipe(struct ds5 *state, struct ds5_sensor *sensor);
 
-static int ds5_mux_s_stream_guarded(struct v4l2_subdev *sd, int on)
+static int ds5_stream_set_guarded(struct ds5 *state, struct ds5_sensor *sensor,
+				  int on)
 {
-	struct ds5 *state = container_of(sd, struct ds5, mux.sd.subdev);
 	int ret;
 
 	ds5_dfu_read_lock(&ds5_maintenance_sem);
 	ret = ds5_prepare_access(state);
 	if (!ret) {
-		ret = ds5_mux_s_stream(sd, on);
+		ret = ds5_stream_set(state, sensor, on);
 	} else if (!on) {
-		struct ds5_sensor *sensor = state->mux.last_set;
-
 		/* mux_init/SerDes setup initialize sensor and ops before registration. */
 		/* VI tears down capture even when s_stream(0) returns an error.
-		 * Release its host pipe and defer serializer stop until FW is idle.
+		 * Drop its host pipe and defer serializer stop until FW is idle.
 		 * Retain the camera streaming flag so the link is not flushed.
 		 */
 #ifdef CONFIG_VIDEO_D4XX_SERDES
 		if (sensor->pipe_id >= 0) {
-			(void)ds5_release_dser_pipe(state, sensor, false);
+			(void)ds5_drop_active_pipe(state, sensor);
 		}
 #endif
 		sensor->streaming = false;
 	}
 	ds5_dfu_read_unlock(&ds5_maintenance_sem);
 	return ret;
+}
+
+static int ds5_mux_s_stream_guarded(struct v4l2_subdev *sd, int on)
+{
+	struct ds5 *state = container_of(sd, struct ds5, mux.sd.subdev);
+
+	/* A node streams its role's sensor. One serving every stream is told
+	 * which through enable_streams.
+	 */
+	if (state->role == DS5_ROLE_ANY)
+		return -EINVAL;
+
+	return ds5_stream_set_guarded(state, state->mux.last_set, on);
 }
 
 static const struct v4l2_subdev_video_ops ds5_sensor_video_ops = {
@@ -3080,7 +3241,8 @@ static const struct v4l2_subdev_ops ds5_subdev_ops = {
 
 /* InfraRed stream Y8/Y16 */
 
-static int ds5_hw_set_auto_exposure(struct ds5 *state, u32 base, s32 val)
+static int ds5_hw_set_auto_exposure(struct ds5 *state, enum ds5_mux_pad role,
+				    u32 base, s32 val)
 {
 	if (val != V4L2_EXPOSURE_APERTURE_PRIORITY &&
 		val != V4L2_EXPOSURE_MANUAL)
@@ -3090,13 +3252,13 @@ static int ds5_hw_set_auto_exposure(struct ds5 *state, u32 base, s32 val)
 	 * In firmware color auto exposure setting follow the uvc_menu_info
 	 * exposure_auto_controls numbers, in drivers/media/usb/uvc/uvc_ctrl.c.
 	 */
-	if (state->is_rgb && val == V4L2_EXPOSURE_APERTURE_PRIORITY)
+	if (role == DS5_MUX_PAD_RGB && val == V4L2_EXPOSURE_APERTURE_PRIORITY)
 		val = 8;
 
 	/*
 	 * In firmware depth auto exposure on: 1, off: 0.
 	 */
-	if (!state->is_rgb) {
+	if (role != DS5_MUX_PAD_RGB) {
 		if (val == V4L2_EXPOSURE_APERTURE_PRIORITY)
 			val = 1;
 		else if (val == V4L2_EXPOSURE_MANUAL)
@@ -3111,15 +3273,16 @@ static int ds5_hw_set_auto_exposure(struct ds5 *state, u32 base, s32 val)
  * Depth/Y8: between 100 and 200000 (200ms)
  * Color: between 100 and 1000000 (1s)
  */
-static int ds5_hw_set_exposure(struct ds5 *state, u32 base, s32 val)
+static int ds5_hw_set_exposure(struct ds5 *state, enum ds5_mux_pad role,
+			       u32 base, s32 val)
 {
 	int ret = -1;
 
 	if (val < 1)
 		val = 1;
-	if ((state->is_depth || state->is_y8) && val > MAX_DEPTH_EXP)
+	if ((role == DS5_MUX_PAD_DEPTH || role == DS5_MUX_PAD_IR) && val > MAX_DEPTH_EXP)
 		val = MAX_DEPTH_EXP;
-	if (state->is_rgb && val > MAX_RGB_EXP)
+	if (role == DS5_MUX_PAD_RGB && val > MAX_RGB_EXP)
 		val = MAX_RGB_EXP;
 
 	/*
@@ -3160,13 +3323,33 @@ static int ds5_hw_set_exposure(struct ds5 *state, u32 base, s32 val)
 #define D500_CAMERA_CID_PASSIVE_DEPTH		(DS5_CAMERA_CID_BASE+17)
 #define DS5_CAMERA_CID_VISUAL_PRESET		(DS5_CAMERA_CID_BASE+21)
 
-/* Sync mode public values (RSDEV-6449).  FW maps EXTERNAL → Slave or SlaveFull
- * per platform; the driver passes the public value through unchanged. */
+/* Sync mode public values (RSDEV-6449). FW 5.17.3.20+ maps EXTERNAL to Slave or
+ * SlaveFull per platform; older FW reads 2 Slave, 3 Full Slave, 4 Snapshot.
+ */
 enum ds5_sync_mode {
 	DS5_SYNC_MODE_DEFAULT  = 0,
 	DS5_SYNC_MODE_MASTER   = 1,
 	DS5_SYNC_MODE_EXTERNAL = 2,
 };
+
+/* All four version parts: 5.17.3.19 and 5.17.3.20 differ only in the build. */
+#define DS5_FW_SYNC_PUBLIC_MIN		(DS5_FW_VER(5, 17, 3) << 8 | 20)
+#define DS5_SYNC_WIRE_SLAVE_FULL	3
+#define DS5_SYNC_WIRE_SNAPSHOT		4
+
+/* D41X/D43X/D45X FW before 5.17.3.20 takes External as Full Slave; D40X takes Slave.
+ * Read live: the DFU release's re-read can catch the bootloader's version.
+ */
+static bool ds5_sync_full_slave(struct ds5 *state)
+{
+	u16 type = READ_ONCE(state->ds5_dev->cached_device_type), ver, build;
+
+	return (type == DS5_DEVICE_TYPE_D41X || type == DS5_DEVICE_TYPE_D43X ||
+		type == DS5_DEVICE_TYPE_D45X) &&
+	       !ds5_read(state, DS5_FW_VERSION, &ver) &&
+	       !ds5_read(state, DS5_FW_BUILD, &build) &&
+	       ((u32)ver << 16 | build) < DS5_FW_SYNC_PUBLIC_MIN;
+}
 
 #define DS5_CAMERA_CID_PWM			(DS5_CAMERA_CID_BASE+22)
 #define DS5_CAMERA_CID_SOC_PVT_TEMPERATURE	(DS5_CAMERA_CID_BASE+24)
@@ -3914,7 +4097,8 @@ static void d500_refresh_aligned_depth_default(struct ds5 *state)
 	struct v4l2_ctrl *ctrl = READ_ONCE(state->ctrls.aligned_depth);
 	s32 val;
 
-	if (!state->is_depth || !ctrl || d500_get_aligned_depth(state, &val))
+	if (!ds5_serves(state, DS5_MUX_PAD_DEPTH) || !ctrl ||
+	    d500_get_aligned_depth(state, &val))
 		return;
 
 	WRITE_ONCE(ctrl->default_value, val);
@@ -3987,10 +4171,34 @@ static void ds5_v4l2_ctrl_set_disabled(struct v4l2_ctrl *ctrl, bool disabled)
 		clear_bit(0, &ctrl->flags);
 }
 
+/* Caller holds ds5_dev->lock across the descriptor lookup. */
+static bool d500_has_device_mode_locked(const struct ds5_sensor *depth)
+{
+	unsigned int i;
+
+	if (!depth->desc_ctrls)
+		return true; /* Built-in D58x controls include Device Mode. */
+	for (i = 0; i < depth->n_desc_ctrls; i++)
+		if (depth->desc_ctrls[i].cid == D500_CAMERA_CID_DEVICE_MODE)
+			return true;
+	return false;
+}
+
 static int d500_refresh_device_mode(struct ds5 *state, bool boot_mode)
 {
 	u32 mode;
 	int ret;
+
+	/* Without a selector, firmware owns the published control set.
+	 * Older switchable cameras publish both modes' controls at once.
+	 */
+	mutex_lock(&state->ds5_dev->lock);
+	if (!d500_has_device_mode_locked(&state->depth.sensor)) {
+		state->ds5_dev->device_mode_valid = false;
+		mutex_unlock(&state->ds5_dev->lock);
+		return 0;
+	}
+	mutex_unlock(&state->ds5_dev->lock);
 
 	ret = d500_get_device_mode(state, &mode);
 	mutex_lock(&state->ds5_dev->lock);
@@ -4111,6 +4319,35 @@ static void ds5_reset_streaming_flags(struct ds5_dev *ds5_dev)
 	mutex_unlock(&ds5_dev->lock);
 }
 
+/* Free the pipes ds5_drop_active_pipe() held: the whole camera's once it has
+ * rebooted and so stopped sending, or only this instance's (own) on its removal. */
+static void ds5_free_held_pipes(struct ds5 *state, bool own)
+{
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+	enum ds5_mux_pad role;
+
+	mutex_lock(&serdes_lock__);
+	mutex_lock(&state->ds5_dev->lock);
+	for (role = DS5_MUX_PAD_DEPTH; role < DS5_MUX_PAD_COUNT; role++) {
+		struct ds5 *inst = state->ds5_dev->role_inst[role];
+		struct ds5_sensor *sensor = inst ? ds5_role_sensor(inst, role) : NULL;
+
+		if (!sensor || !sensor->pipe_held || (own && inst != state))
+			continue;
+		sensor->ser_stop_pending = inst->ser_ops->stream_stop != NULL;
+		if (inst->dser_ops->release_pipe(inst->dser_dev, sensor->pipe_id) >= 0) {
+			sensor->pipe_id = PIPE_NOT_CONFIGURED;
+			sensor->pipe_held = false;
+		}
+	}
+	mutex_unlock(&state->ds5_dev->lock);
+	mutex_unlock(&serdes_lock__);
+#else
+	(void)state;
+	(void)own;
+#endif
+}
+
 static int ds5_set_ser_esync_tunneling(struct ds5 *state, bool enable)
 {
 #ifdef CONFIG_VIDEO_D4XX_SERDES
@@ -4119,9 +4356,7 @@ static int ds5_set_ser_esync_tunneling(struct ds5 *state, bool enable)
 
 	if (!state || !state->ser_dev)
 		return -EINVAL;
-	if (state->dser_ops != &max96712_interface
-	    && state->dser_ops != &max96724_interface
-	   )
+	if (!ds5_dser_is_max96712(state) && !ds5_dser_is_max96724(state))
 		return 0;
 
 	dev_dbg(&state->client->dev,
@@ -4153,7 +4388,9 @@ static int ds5_set_ser_esync_tunneling(struct ds5 *state, bool enable)
 			mutex_lock(&state->ds5_dev->lock);
 			if (state->ds5_dev->role_inst[DS5_MUX_PAD_DEPTH])
 				depth = state->ds5_dev->role_inst[DS5_MUX_PAD_DEPTH];
-			if (depth->mux.last_set)
+			if (depth->role == DS5_ROLE_ANY)
+				fps = depth->depth.sensor.config.framerate;
+			else if (depth->mux.last_set)
 				fps = depth->mux.last_set->config.framerate;
 			mutex_unlock(&state->ds5_dev->lock);
 		} else if (state->mux.last_set) {
@@ -4432,7 +4669,7 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 	 *    stream stop, preserving the original reset invalidation point.
 	 *    After HW reset the device loses all configuration, so driver
 	 *    state must be brought in sync, like clearing streaming flags so that
-	 *    ds5_mux_s_stream() won't silently skip the next stream-start.
+	 *    ds5_stream_set() won't silently skip the next stream-start.
 	 *    Also clear cached device type so post-reset readiness polling
 	 *    cannot be satisfied by stale pre-reset values.
 	 *    Covers this instance AND all peer instances of the same camera.
@@ -4602,10 +4839,13 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 			}
 			dev_warn(&state->client->dev,
 				"%s(): Device in DFU/recovery mode after reset\n", __func__);
+			ds5_free_held_pipes(state, false);
 			state->dfu_dev.dfu_state_flag = DS5_DFU_RECOVERY;
 			return 0;
 		}
 	}
+
+	ds5_free_held_pipes(state, false);
 
 #ifdef CONFIG_VIDEO_D4XX_SERDES
 	/* The camera answers, but the serializer setup never completed. */
@@ -4639,6 +4879,13 @@ static int ds5_hw_reset_with_recovery_locked(struct ds5 *state)
 	dev_info(&state->client->dev,
 		"%s(): GMSL link recovered (device type 0x%04x)\n",
 		__func__, dev_type);
+	if (dev_type == DS5_DEVICE_TYPE_D58X) {
+		ret = d500_refresh_product_id_locked(state);
+		if (ret)
+			dev_warn(&state->client->dev,
+				 "%s(): cannot refresh D585 PID after reset (%d)\n",
+				 __func__, ret);
+	}
 
 	return ds5_finish_reset(state, dev_type, d585_proto_reset, post_dfu_reset);
 }
@@ -4799,7 +5046,7 @@ static int ds5_hw_reset_with_recovery(struct ds5 *state)
 
 /* --- Descriptor-published controls: generic executors ---------------------
  * docs/camera-control-descriptor.md §12.3. A control the camera published is
- * operated from its record alone; the four that keep driver code are the
+ * operated from its record alone; the three that keep driver code are the
  * switch arms in ds5_s_ctrl()/ds5_g_volatile_ctrl(), reached by ds5_ctrl_hooked().
  */
 
@@ -4913,8 +5160,7 @@ static bool ds5_ctrl_driver_owned(u32 cid)
 /* Controls that keep driver code (§10.1). Their records register from the
  * blob, but every read and write takes the existing switch arm, which is the
  * hook: hw_reset sequences the SerDes link and the driver's own lifecycle,
- * erb/ewb carry a librealsense payload convention, 2c_ae_policy gates on
- * boot-time device mode.
+ * erb/ewb carry a librealsense payload convention.
  */
 static bool ds5_ctrl_hooked(u32 cid)
 {
@@ -4922,7 +5168,6 @@ static bool ds5_ctrl_hooked(u32 cid)
 	case DS5_CAMERA_CID_HW_RESET:
 	case DS5_CAMERA_CID_ERB:
 	case DS5_CAMERA_CID_EWB:
-	case D500_CAMERA_CID_DUAL_RGB_AE_POLICY:
 		return true;
 	default:
 		return false;
@@ -5324,12 +5569,15 @@ static int ds5_s_ctrl(struct v4l2_ctrl *ctrl)
 	struct ds5 *state = ds5_ctrl_state(ctrl);
 	struct v4l2_subdev *sd = &state->mux.sd.subdev;
 	struct ds5_sensor *sensor = (struct ds5_sensor *)ctrl->priv;
+	enum ds5_mux_pad role = ds5_role(state, sensor);
+	bool is_depth = role == DS5_MUX_PAD_DEPTH;
+	bool is_rgb = role == DS5_MUX_PAD_RGB;
+	bool is_imu = role == DS5_MUX_PAD_IMU;
 	const struct ds5_desc_ctrl *desc_ctrl;
 	const struct d500_dpp_ctrl_desc *dpp_desc;
 	int ret = -EINVAL;
 	u16 base;
 
-	base = state->control_base;
 	v4l2_dbg(3, 1, sd, "ctrl: %s, value: %d\n", ctrl->name, ctrl->val);
 	dev_dbg(&state->client->dev, "%s(): %s - ctrl: %s, value: %d\n",
 		__func__, ds5_get_sensor_name(state), ctrl->name, ctrl->val);
@@ -5343,7 +5591,7 @@ static int ds5_s_ctrl(struct v4l2_ctrl *ctrl)
 		return ret;
 	}
 	/* A control the camera published is operated from its record; the
-	 * four hooked ones are served by their switch arms below.
+	 * three hooked ones are served by their switch arms below.
 	 */
 	desc_ctrl = ds5_ctrl_record(state, sensor, ctrl->id);
 	if (desc_ctrl && !ds5_ctrl_hooked(ctrl->id)) {
@@ -5357,6 +5605,8 @@ static int ds5_s_ctrl(struct v4l2_ctrl *ctrl)
 		ret = -EIO;
 		goto unlock;
 	}
+	/* Block base of the built-in arms (legacy layout); no hooked arm uses it */
+	base = is_rgb ? DS5_RGB_CONTROL_BASE : DS5_DEPTH_CONTROL_BASE;
 	dpp_desc = d500_dpp_ctrl_desc(ctrl->id);
 	if (dpp_desc) {
 		const struct d500_dpp_xu_control *control =
@@ -5412,29 +5662,29 @@ unlock_dpp:
 		break;
 
 	case V4L2_CID_EXPOSURE_AUTO:
-		ret = ds5_hw_set_auto_exposure(state, base, ctrl->val);
+		ret = ds5_hw_set_auto_exposure(state, role, base, ctrl->val);
 		break;
 
 	case V4L2_CID_EXPOSURE_ABSOLUTE:
-		ret = ds5_hw_set_exposure(state, base, ctrl->val);
+		ret = ds5_hw_set_exposure(state, role, base, ctrl->val);
 		break;
 	case V4L2_CID_BRIGHTNESS:
-		if (state->is_rgb)
+		if (is_rgb)
 			ret = ds5_write(state, base | DS5_RGB_BRIGHTNESS,
 					(u16)(s16)ctrl->val);
 		break;
 	case V4L2_CID_CONTRAST:
-		if (state->is_rgb)
+		if (is_rgb)
 			ret = ds5_write(state, base | DS5_RGB_CONTRAST,
 					ctrl->val);
 		break;
 	case V4L2_CID_GAMMA:
-		if (state->is_rgb)
+		if (is_rgb)
 			ret = ds5_write(state, base | DS5_RGB_GAMMA,
 					ctrl->val);
 		break;
 	case V4L2_CID_SATURATION:
-		if (state->is_rgb)
+		if (is_rgb)
 			ret = ds5_write(state, base |
 				ds5_rgb_ctrl_offset(state,
 						    DS5_RGB_SATURATION,
@@ -5442,7 +5692,7 @@ unlock_dpp:
 					ctrl->val);
 		break;
 	case V4L2_CID_SHARPNESS:
-		if (state->is_rgb)
+		if (is_rgb)
 			ret = ds5_write(state, base |
 				ds5_rgb_ctrl_offset(state,
 						    DS5_RGB_SHARPNESS,
@@ -5450,7 +5700,7 @@ unlock_dpp:
 					ctrl->val);
 		break;
 	case V4L2_CID_WHITE_BALANCE_TEMPERATURE:
-		if (state->is_rgb)
+		if (is_rgb)
 			ret = ds5_write(state, base |
 				ds5_rgb_ctrl_offset(state,
 						    DS5_RGB_WHITE_BALANCE_TEMP,
@@ -5458,12 +5708,12 @@ unlock_dpp:
 					ctrl->val);
 		break;
 	case V4L2_CID_HUE:
-		if (state->is_rgb && ds5_is_d58x(state))
+		if (is_rgb && ds5_is_d58x(state))
 			ret = ds5_write(state, base | D58X_RGB_HUE,
 					(u16)(s16)ctrl->val);
 		break;
 	case V4L2_CID_AUTO_WHITE_BALANCE:
-		if (state->is_rgb)
+		if (is_rgb)
 			ret = ds5_write(state, base |
 				ds5_rgb_ctrl_offset(state,
 						    DS5_RGB_AUTO_WHITE_BALANCE,
@@ -5471,7 +5721,7 @@ unlock_dpp:
 					ctrl->val);
 		break;
 	case V4L2_CID_POWER_LINE_FREQUENCY:
-		if (state->is_rgb)
+		if (is_rgb)
 			ret = ds5_write(state, base |
 				ds5_rgb_ctrl_offset(state,
 						    DS5_RGB_POWER_LINE_FREQ,
@@ -5479,7 +5729,7 @@ unlock_dpp:
 					ctrl->val);
 		break;
 	case V4L2_CID_EXPOSURE_AUTO_PRIORITY:
-		if (state->is_rgb)
+		if (is_rgb)
 			ret = ds5_write(state, base |
 				ds5_rgb_ctrl_offset(state,
 						    DS5_RGB_AE_PRIORITY,
@@ -5487,12 +5737,12 @@ unlock_dpp:
 					ctrl->val);
 		break;
 	case DS5_CAMERA_CID_LASER_POWER:
-		if (!state->is_rgb)
+		if (!is_rgb)
 			ret = ds5_write(state, base | DS5_LASER_POWER,
 					ctrl->val);
 		break;
 	case DS5_CAMERA_CID_MANUAL_LASER_POWER:
-		if (!state->is_rgb)
+		if (!is_rgb)
 			ret = ds5_write(state, base | DS5_MANUAL_LASER_POWER,
 					ctrl->val);
 		break;
@@ -5796,75 +6046,73 @@ unlock_dpp:
 		ret = ds5_hw_reset_with_recovery(state);
 		break;
 	case DS5_CAMERA_CID_VISUAL_PRESET:
-		if (state->is_depth)
+		if (is_depth)
 			ret = ds5_write(state, base | DS5_VISUAL_PRESET,
 					ctrl->val);
 		break;
 	case DS5_CAMERA_CID_SYNC_MODE:
 		dev_info(&state->client->dev, "%s(): XU SYNC_MODE control received, value: %d\n",
 			__func__, ctrl->val);
-		if (state->is_depth) {
-			ret = ds5_write(state, base | DS5_CAMERA_SYNC_MODE, ctrl->val);
+		if (is_depth) {
+			u16 wire = ctrl->val == DS5_SYNC_MODE_EXTERNAL &&
+				   ds5_sync_full_slave(state) ?
+				   DS5_SYNC_WIRE_SLAVE_FULL : ctrl->val;
+
+			ret = ds5_write(state, base | DS5_CAMERA_SYNC_MODE, wire);
 			dev_info(&state->client->dev, "%s(): SYNC_MODE command passed to FW, addr: 0x%x, value: %d, ret: %d\n",
-				__func__, base | DS5_CAMERA_SYNC_MODE, ctrl->val, ret);
+				__func__, base | DS5_CAMERA_SYNC_MODE, wire, ret);
 			if (!ret)
 				ret = ds5_sync_mode_serdes(state, ctrl, ctrl->val);
 		}
 		break;
 	case D500_CAMERA_CID_DEVICE_MODE:
-		if (state->is_depth &&
+		if (is_depth &&
 		    READ_ONCE(state->ds5_dev->cached_device_type) ==
 			    DS5_DEVICE_TYPE_D58X)
 			ret = d500_set_device_mode(state, ctrl->val);
 		break;
 	case D500_CAMERA_CID_DUAL_RGB_AE_POLICY:
-		if (desc_ctrl &&
-		    (ctrl->val < desc_ctrl->min || ctrl->val > desc_ctrl->max ||
-		     (desc_ctrl->menu_mask & BIT(ctrl->val)))) {
-			ret = -ERANGE;
-			break;
-		}
-		if (state->is_depth &&
+		if (is_depth &&
 		    READ_ONCE(state->ds5_dev->cached_device_type) ==
 			    DS5_DEVICE_TYPE_D58X)
 			ret = d500_set_ae_policy(state, ctrl->val);
 		break;
 	case D500_CAMERA_CID_GYRO_SENSITIVITY:
-		if (state->is_imu &&
+		if (is_imu &&
 		    READ_ONCE(state->ds5_dev->cached_device_type) ==
 			    DS5_DEVICE_TYPE_D58X)
 			ret = d500_set_gyro_sensitivity(state, ctrl->val);
 		break;
 	case D500_CAMERA_CID_ACCEL_SENSITIVITY:
-		if (state->is_imu &&
+		if (is_imu &&
 		    READ_ONCE(state->ds5_dev->cached_device_type) ==
 			    DS5_DEVICE_TYPE_D58X)
 			ret = d500_set_accel_sensitivity(state, ctrl->val);
 		break;
 	case D500_CAMERA_CID_ALIGNED_DEPTH:
-		if (state->is_depth &&
+		if (is_depth &&
 		    READ_ONCE(state->ds5_dev->cached_device_type) ==
 			    DS5_DEVICE_TYPE_D58X)
 			ret = d500_set_aligned_depth(state, ctrl->val);
 		break;
 	case D500_CAMERA_CID_PASSIVE_DEPTH:
-		if (state->is_depth &&
+		if (is_depth &&
 		    READ_ONCE(state->ds5_dev->cached_device_type) ==
 			    DS5_DEVICE_TYPE_D58X)
 			ret = d500_set_passive_depth(state, ctrl->val);
 		break;
 	case D500_CAMERA_CID_OD_DISTANCE:
-		if (state->is_depth &&
+		if (is_depth &&
 		    READ_ONCE(state->ds5_dev->cached_device_type) ==
 			    DS5_DEVICE_TYPE_D58X)
 			ret = d500_set_od_distance(state, ctrl->val);
 		break;
 	case DS5_CAMERA_CID_PWM:
-		if (state->is_depth)
+		if (is_depth)
 			ret = ds5_write(state, base | DS5_PWM_FREQUENCY, ctrl->val);
 		break;
 	case DS5_CAMERA_CID_READOUT_SHAPING:
-		if (state->is_depth) {
+		if (is_depth) {
 			ret = ds5_write(state, base | DS5_READOUT_SHAPING, ctrl->val);
 			dev_dbg(&state->client->dev, "%s(): readout_shaping addr: 0x%x, value: %d, ret: %d\n",
 				__func__, base | DS5_READOUT_SHAPING, ctrl->val, ret);
@@ -5920,13 +6168,14 @@ static int ds5_get_calibration_data(struct ds5 *state, enum table_id id,
 	return 0;
 }
 
-static int ds5_gvd(struct ds5 *state, unsigned char *data, u32 buf_len)
+/* Caller holds hwmc_lock, including the reset recovery path. */
+static int ds5_gvd_locked(struct ds5 *state, unsigned char *data, u32 buf_len)
 {
 	u16 length = 0;
 	int ret;
 
-	ret = ds5_hwmc_xfer(state, sizeof(gvd), &gvd, data, buf_len,
-			    &length, false, false);
+	ret = ds5_hwmc_xfer_locked(state, sizeof(gvd), &gvd, data, buf_len,
+				   &length, false, false);
 	if (ret)
 		return ret;
 	/* Native GVD controls have a fixed product-specific size. Do not expose
@@ -5939,9 +6188,52 @@ static int ds5_gvd(struct ds5 *state, unsigned char *data, u32 buf_len)
 	return 0;
 }
 
+static int ds5_gvd(struct ds5 *state, unsigned char *data, u32 buf_len)
+{
+	int ret;
+
+	mutex_lock(&state->ds5_dev->hwmc_lock);
+	ret = ds5_gvd_locked(state, data, buf_len);
+	mutex_unlock(&state->ds5_dev->hwmc_lock);
+	return ret;
+}
+
+static int d500_refresh_product_id_locked(struct ds5 *state)
+{
+	unsigned char *data;
+	u16 pid;
+	int ret = -ENOMEM;
+
+	data = kzalloc(DS5_GVD_LEN_D5XX, GFP_KERNEL);
+	if (!data)
+		goto out;
+	ret = ds5_gvd_locked(state, data, DS5_GVD_LEN_D5XX);
+	if (ret)
+		goto out;
+
+	pid = data[D585_GVD_PID_OFFSET] |
+	      (data[D585_GVD_PID_OFFSET + 1] << 8);
+	if (!pid || pid == 0xffff) {
+		ret = -ENODATA;
+		goto out;
+	}
+
+	/* Keep the last valid hardware PID for reset recovery and ESYNC. */
+	WRITE_ONCE(state->ds5_dev->d585_product_id, pid);
+	dev_info(&state->client->dev, "%s(): D585 PID 0x%04x\n",
+		 __func__, pid);
+out:
+	kfree(data);
+	return ret;
+}
+
 static int ds5_g_volatile_ctrl_impl(struct ds5 *state, struct v4l2_ctrl *ctrl,
 				  struct ds5_sensor *sensor)
 {
+	enum ds5_mux_pad role = ds5_role(state, sensor);
+	bool is_depth = role == DS5_MUX_PAD_DEPTH;
+	bool is_rgb = role == DS5_MUX_PAD_RGB;
+	bool is_imu = role == DS5_MUX_PAD_IMU;
 	u32 data;
 	const struct ds5_desc_ctrl *desc_ctrl;
 	const struct d500_dpp_ctrl_desc *dpp_desc;
@@ -5949,13 +6241,13 @@ static int ds5_g_volatile_ctrl_impl(struct ds5 *state, struct v4l2_ctrl *ctrl,
 	u16 base;
 	u16 reg;
 
-	base = state->control_base;
-
 	desc_ctrl = ds5_ctrl_record(state, sensor, ctrl->id);
 	if (desc_ctrl && !ds5_ctrl_hooked(ctrl->id))
 		return ds5_ctrl_desc_get(state, desc_ctrl, ctrl);
 	if (!ds5_ctrl_arm_fits(ctrl))
 		return -EIO;
+	/* Block base of the built-in arms (legacy layout); no hooked arm uses it */
+	base = is_rgb ? DS5_RGB_CONTROL_BASE : DS5_DEPTH_CONTROL_BASE;
 
 	dev_dbg(&state->client->dev, "%s(): %s - ctrl: %s \n",
 		__func__, ds5_get_sensor_name(state), ctrl->name);
@@ -5969,31 +6261,31 @@ static int ds5_g_volatile_ctrl_impl(struct ds5 *state, struct v4l2_ctrl *ctrl,
 	switch (ctrl->id) {
 
 	case V4L2_CID_ANALOGUE_GAIN:
-		if (state->is_imu)
+		if (is_imu)
 			return -EINVAL;
 		ret = ds5_read(state, base | DS5_MANUAL_GAIN, ctrl->p_new.p_u16);
 		break;
 
 	case V4L2_CID_EXPOSURE_AUTO:
-		if (state->is_imu)
+		if (is_imu)
 			return -EINVAL;
 		ds5_read(state, base | DS5_AUTO_EXPOSURE_MODE, &reg);
 		*ctrl->p_new.p_u16 = reg;
 		/* see ds5_hw_set_auto_exposure */
-		if (!state->is_rgb) {
+		if (!is_rgb) {
 			if (reg == 1)
 				*ctrl->p_new.p_u16 = V4L2_EXPOSURE_APERTURE_PRIORITY;
 			else if (reg == 0)
 				*ctrl->p_new.p_u16 = V4L2_EXPOSURE_MANUAL;
 		}
 
-		if (state->is_rgb && reg == 8)
+		if (is_rgb && reg == 8)
 			*ctrl->p_new.p_u16 = V4L2_EXPOSURE_APERTURE_PRIORITY;
 
 		break;
 
 	case V4L2_CID_EXPOSURE_ABSOLUTE:
-		if (state->is_imu)
+		if (is_imu)
 			return -EINVAL;
 		/* see ds5_hw_set_exposure */
 		ds5_read(state, base | DS5_MANUAL_EXPOSURE_MSB, &reg);
@@ -6004,28 +6296,28 @@ static int ds5_g_volatile_ctrl_impl(struct ds5 *state, struct v4l2_ctrl *ctrl,
 		break;
 
 	case V4L2_CID_BRIGHTNESS:
-		if (!state->is_rgb)
+		if (!is_rgb)
 			return -EINVAL;
 		ret = ds5_read(state, base | DS5_RGB_BRIGHTNESS, &reg);
 		if (!ret)
 			*ctrl->p_new.p_s32 = (s16)reg;
 		break;
 	case V4L2_CID_CONTRAST:
-		if (!state->is_rgb)
+		if (!is_rgb)
 			return -EINVAL;
 		ret = ds5_read(state, base | DS5_RGB_CONTRAST, &reg);
 		if (!ret)
 			*ctrl->p_new.p_s32 = reg;
 		break;
 	case V4L2_CID_GAMMA:
-		if (!state->is_rgb)
+		if (!is_rgb)
 			return -EINVAL;
 		ret = ds5_read(state, base | DS5_RGB_GAMMA, &reg);
 		if (!ret)
 			*ctrl->p_new.p_s32 = reg;
 		break;
 	case V4L2_CID_SATURATION:
-		if (state->is_rgb)
+		if (is_rgb)
 			ret = ds5_read(state, base |
 				ds5_rgb_ctrl_offset(state,
 						    DS5_RGB_SATURATION,
@@ -6033,7 +6325,7 @@ static int ds5_g_volatile_ctrl_impl(struct ds5 *state, struct v4l2_ctrl *ctrl,
 					ctrl->p_new.p_u16);
 		break;
 	case V4L2_CID_SHARPNESS:
-		if (state->is_rgb)
+		if (is_rgb)
 			ret = ds5_read(state, base |
 				ds5_rgb_ctrl_offset(state,
 						    DS5_RGB_SHARPNESS,
@@ -6041,7 +6333,7 @@ static int ds5_g_volatile_ctrl_impl(struct ds5 *state, struct v4l2_ctrl *ctrl,
 					ctrl->p_new.p_u16);
 		break;
 	case V4L2_CID_WHITE_BALANCE_TEMPERATURE:
-		if (state->is_rgb)
+		if (is_rgb)
 			ret = ds5_read(state, base |
 				ds5_rgb_ctrl_offset(state,
 						    DS5_RGB_WHITE_BALANCE_TEMP,
@@ -6049,14 +6341,14 @@ static int ds5_g_volatile_ctrl_impl(struct ds5 *state, struct v4l2_ctrl *ctrl,
 					ctrl->p_new.p_u16);
 		break;
 	case V4L2_CID_HUE:
-		if (state->is_rgb && ds5_is_d58x(state)) {
+		if (is_rgb && ds5_is_d58x(state)) {
 			ret = ds5_read(state, base | D58X_RGB_HUE, &reg);
 			if (!ret)
 				*ctrl->p_new.p_s32 = (s16)reg;
 		}
 		break;
 	case V4L2_CID_AUTO_WHITE_BALANCE:
-		if (state->is_rgb)
+		if (is_rgb)
 			ret = ds5_read(state, base |
 				ds5_rgb_ctrl_offset(state,
 						    DS5_RGB_AUTO_WHITE_BALANCE,
@@ -6064,7 +6356,7 @@ static int ds5_g_volatile_ctrl_impl(struct ds5 *state, struct v4l2_ctrl *ctrl,
 					ctrl->p_new.p_u16);
 		break;
 	case V4L2_CID_POWER_LINE_FREQUENCY:
-		if (state->is_rgb)
+		if (is_rgb)
 			ret = ds5_read(state, base |
 				ds5_rgb_ctrl_offset(state,
 						    DS5_RGB_POWER_LINE_FREQ,
@@ -6072,7 +6364,7 @@ static int ds5_g_volatile_ctrl_impl(struct ds5 *state, struct v4l2_ctrl *ctrl,
 					ctrl->p_new.p_u16);
 		break;
 	case V4L2_CID_EXPOSURE_AUTO_PRIORITY:
-		if (state->is_rgb)
+		if (is_rgb)
 			ret = ds5_read(state, base |
 				ds5_rgb_ctrl_offset(state,
 						    DS5_RGB_AE_PRIORITY,
@@ -6081,12 +6373,12 @@ static int ds5_g_volatile_ctrl_impl(struct ds5 *state, struct v4l2_ctrl *ctrl,
 		break;
 
 	case DS5_CAMERA_CID_LASER_POWER:
-		if (!state->is_rgb)
+		if (!is_rgb)
 			ds5_read(state, base | DS5_LASER_POWER, ctrl->p_new.p_u16);
 		break;
 
 	case DS5_CAMERA_CID_MANUAL_LASER_POWER:
-		if (!state->is_rgb)
+		if (!is_rgb)
 			ds5_read(state, base | DS5_MANUAL_LASER_POWER, ctrl->p_new.p_u16);
 		break;
 
@@ -6237,35 +6529,35 @@ static int ds5_g_volatile_ctrl_impl(struct ds5 *state, struct v4l2_ctrl *ctrl,
 		}
 		break;
 	case DS5_CAMERA_CID_VISUAL_PRESET:
-		if (state->is_depth && ctrl->p_new.p_s32) {
+		if (is_depth && ctrl->p_new.p_s32) {
 			ret = ds5_read(state, base | DS5_VISUAL_PRESET, &reg);
 			if (!ret)
 				*ctrl->p_new.p_s32 = reg;
 		}
 		break;
 	case DS5_CAMERA_CID_SOC_PVT_TEMPERATURE:
-		if (!state->is_depth)
+		if (!is_depth)
 			return -EINVAL;
 		ret = ds5_read(state, base | DS5_SOC_PVT_TEMPERATURE, &reg);
 		if (!ret)
 			*ctrl->p_new.p_s32 = (s16)reg;
 		break;
 	case DS5_CAMERA_CID_OHM_TEMPERATURE:
-		if (!state->is_depth)
+		if (!is_depth)
 			return -EINVAL;
 		ret = ds5_read(state, base | DS5_OHM_TEMPERATURE, &reg);
 		if (!ret)
 			*ctrl->p_new.p_s32 = (s16)reg;
 		break;
 	case DS5_CAMERA_CID_PROJECTOR_TEMPERATURE:
-		if (!state->is_depth)
+		if (!is_depth)
 			return -EINVAL;
 		ret = ds5_read(state, base | DS5_PROJECTOR_TEMPERATURE, &reg);
 		if (!ret)
 			*ctrl->p_new.p_s32 = (s16)reg;
 		break;
 	case DS5_CAMERA_CID_ERROR_CODE:
-		if (!state->is_depth)
+		if (!is_depth)
 			return -EINVAL;
 		{
 			u16 dev_type = state->ds5_dev ?
@@ -6284,11 +6576,16 @@ static int ds5_g_volatile_ctrl_impl(struct ds5 *state, struct v4l2_ctrl *ctrl,
 			break;
 		}
 	case DS5_CAMERA_CID_SYNC_MODE:
-		if (state->is_depth)
-			ds5_read(state, base | DS5_CAMERA_SYNC_MODE, ctrl->p_new.p_u16);
+		/* Only old FW reports 3 or 4; FW 5.17.3.20+ reads back 0-2. */
+		if (is_depth &&
+		    !ds5_read(state, base | DS5_CAMERA_SYNC_MODE, &reg))
+			*ctrl->p_new.p_s32 = reg > DS5_SYNC_MODE_EXTERNAL &&
+					     reg <= DS5_SYNC_WIRE_SNAPSHOT &&
+					     ds5_sync_full_slave(state) ?
+					     DS5_SYNC_MODE_EXTERNAL : reg;
 		break;
 	case D500_CAMERA_CID_DEVICE_MODE:
-		if (state->is_depth && ctrl->p_new.p_s32 &&
+		if (is_depth && ctrl->p_new.p_s32 &&
 		    READ_ONCE(state->ds5_dev->cached_device_type) ==
 			    DS5_DEVICE_TYPE_D58X) {
 			u32 mode;
@@ -6303,22 +6600,18 @@ static int ds5_g_volatile_ctrl_impl(struct ds5 *state, struct v4l2_ctrl *ctrl,
 		}
 		break;
 	case D500_CAMERA_CID_DUAL_RGB_AE_POLICY:
-		if (state->is_depth && ctrl->p_new.p_s32 &&
+		if (is_depth && ctrl->p_new.p_s32 &&
 		    READ_ONCE(state->ds5_dev->cached_device_type) ==
 			    DS5_DEVICE_TYPE_D58X) {
 			u32 policy;
 
 			ret = d500_get_ae_policy(state, &policy);
-			if (!ret && desc_ctrl &&
-			    (policy < desc_ctrl->min || policy > desc_ctrl->max ||
-			     (desc_ctrl->menu_mask & BIT(policy))))
-				ret = -EBADMSG;
 			if (!ret)
 				*ctrl->p_new.p_s32 = policy;
 		}
 		break;
 	case D500_CAMERA_CID_GYRO_SENSITIVITY:
-		if (state->is_imu && ctrl->p_new.p_s32 &&
+		if (is_imu && ctrl->p_new.p_s32 &&
 		    READ_ONCE(state->ds5_dev->cached_device_type) ==
 			    DS5_DEVICE_TYPE_D58X) {
 			u32 sensitivity;
@@ -6329,7 +6622,7 @@ static int ds5_g_volatile_ctrl_impl(struct ds5 *state, struct v4l2_ctrl *ctrl,
 		}
 		break;
 	case D500_CAMERA_CID_ACCEL_SENSITIVITY:
-		if (state->is_imu && ctrl->p_new.p_s32 &&
+		if (is_imu && ctrl->p_new.p_s32 &&
 		    READ_ONCE(state->ds5_dev->cached_device_type) ==
 			    DS5_DEVICE_TYPE_D58X) {
 			u32 sensitivity;
@@ -6340,13 +6633,13 @@ static int ds5_g_volatile_ctrl_impl(struct ds5 *state, struct v4l2_ctrl *ctrl,
 		}
 		break;
 	case D500_CAMERA_CID_ALIGNED_DEPTH:
-		if (state->is_depth &&
+		if (is_depth &&
 		    READ_ONCE(state->ds5_dev->cached_device_type) ==
 			    DS5_DEVICE_TYPE_D58X)
 			ret = d500_get_aligned_depth(state, &ctrl->val);
 		break;
 	case D500_CAMERA_CID_PASSIVE_DEPTH:
-		if (state->is_depth && ctrl->p_new.p_s32 &&
+		if (is_depth && ctrl->p_new.p_s32 &&
 		    READ_ONCE(state->ds5_dev->cached_device_type) ==
 			    DS5_DEVICE_TYPE_D58X) {
 			u32 mode;
@@ -6357,17 +6650,17 @@ static int ds5_g_volatile_ctrl_impl(struct ds5 *state, struct v4l2_ctrl *ctrl,
 		}
 		break;
 	case D500_CAMERA_CID_OD_DISTANCE:
-		if (state->is_depth &&
+		if (is_depth &&
 		    READ_ONCE(state->ds5_dev->cached_device_type) ==
 			    DS5_DEVICE_TYPE_D58X)
 			ret = d500_get_od_distance(state, &ctrl->val);
 		break;
 	case DS5_CAMERA_CID_PWM:
-		if (state->is_depth)
+		if (is_depth)
 			ds5_read(state, base | DS5_PWM_FREQUENCY, ctrl->p_new.p_u16);
 		break;
 	case DS5_CAMERA_CID_READOUT_SHAPING:
-		if (state->is_depth)
+		if (is_depth)
 			ds5_read(state, base | DS5_READOUT_SHAPING, ctrl->p_new.p_u16);  /* FW may return 0xFFFF if register uninitialised; surfaced as-is to userspace */
 		break;
 	}
@@ -7223,8 +7516,10 @@ static int ds5_board_setup(struct ds5 *state)
 	 * nodes with link suffixes (e.g. max9295_a, max9295_b) are recognized. */
 	if (!strncmp(ser_node->name, "max9295", strlen("max9295"))) {
 		state->ser_ops = &max9295_interface;
+#ifdef D4XX_HAVE_MAX96717
 	} else if (!strncmp(ser_node->name, "max96717", strlen("max96717"))) {
 		state->ser_ops = &max96717_interface;
+#endif
 	} else {
 		dev_err(dev, "%s: Unsupported serializer = %s\n", __func__, ser_node->name);
 		err = -ENODEV;
@@ -7259,11 +7554,15 @@ static int ds5_board_setup(struct ds5 *state)
 	 * nodes with suffixes (e.g. max96712_a) are recognized. */
 	if (!strncmp(dser_node->name, "max9296", strlen("max9296"))) {
 		state->dser_ops = &max9296_interface;
+#ifdef D4XX_HAVE_MAX96712
 	} else if (!strncmp(dser_node->name, "max96712", strlen("max96712"))) {
 		state->dser_ops = &max96712_interface;
+#endif
+#ifdef D4XX_HAVE_MAX96724
 	} else if (!strncmp(dser_node->name, "max96724",
 			    strlen("max96724"))) {
 		state->dser_ops = &max96724_interface;
+#endif
 	} else {
 		dev_err(dev, "%s: Unsupported deserializer = %s\n", __func__, dser_node->name);
 		/* Should not be used, this is just to make sure we don't have NULL pointers */
@@ -7537,7 +7836,7 @@ static int ds5_gmsl_serdes_setup(struct ds5 *state)
 		 * if the chip is still booting after XCLR deassert the write fails.
 		 */
 		msleep(600);
-		if (state->ser_ops == &max96717_interface) {
+		if (ds5_ser_is_max96717(state)) {
 			/* Longer boot time for max96717 based products */
 			msleep(600);
 		}
@@ -7572,7 +7871,7 @@ static int ds5_gmsl_serdes_setup(struct ds5 *state)
 	state->ser_control_setup = true;
 
 	/* Reference-counted backends acquire control once per physical camera. */
-	if (state->dser_primary || state->dser_ops != &max96712_interface) {
+	if (state->dser_primary || !ds5_dser_is_max96712(state)) {
 		des_err = state->dser_ops->setup_control(state->dser_dev, &state->client->dev);
 		if (des_err) {
 			dev_err(dev, "gmsl deserializer setup failed\n");
@@ -7720,8 +8019,6 @@ static bool ds5_ctrl_hooked_shape_ok(const struct ds5_desc_ctrl *c)
 	switch (c->cid) {
 	case DS5_CAMERA_CID_HW_RESET:
 		return c->type == V4L2_CTRL_TYPE_BUTTON;
-	case D500_CAMERA_CID_DUAL_RGB_AE_POLICY:
-		return c->type == V4L2_CTRL_TYPE_MENU;
 	case DS5_CAMERA_CID_ERB:
 		return c->type == V4L2_CTRL_TYPE_U8 &&
 		       c->elems == ds5_ctrl_erb.dims[0];
@@ -7799,7 +8096,6 @@ static const struct {
 	size_t slot;	/* offset of the pointer in struct ds5_ctrls */
 } ds5_ctrl_stored_tbl[] = {
 	{ DS5_CAMERA_CID_SYNC_MODE, offsetof(struct ds5_ctrls, sync_mode) },
-	{ D500_CAMERA_CID_DEVICE_MODE, offsetof(struct ds5_ctrls, device_mode) },
 	{ D500_CAMERA_CID_DUAL_RGB_AE_POLICY,
 	  offsetof(struct ds5_ctrls, dual_rgb_ae_policy) },
 	{ D500_CAMERA_CID_PASSIVE_DEPTH,
@@ -8074,9 +8370,8 @@ static void ds5_ctrl_add_builtin(struct ds5 *state, struct ds5_ctrls *ctrls,
 	if (sid == DEPTH_SID) {
 		ctrls->sync_mode = v4l2_ctrl_new_custom(hdl, &ds5_ctrl_sync_mode, sensor);
 		if (is_d58x) {
-			ctrls->device_mode =
-				v4l2_ctrl_new_custom(hdl, &ds5_ctrl_device_mode_d58x,
-						     sensor);
+			v4l2_ctrl_new_custom(hdl, &ds5_ctrl_device_mode_d58x,
+					     sensor);
 			ctrls->dual_rgb_ae_policy =
 				v4l2_ctrl_new_custom(hdl,
 						     &ds5_ctrl_dual_rgb_ae_policy_d58x,
@@ -8232,6 +8527,8 @@ static int ds5_sensor_init(struct i2c_client *c, struct ds5 *state,
 	char suffix = dpdata->suffix;
 #endif
 	sensor->pipe_id = PIPE_NOT_CONFIGURED;
+	/* 0 is a real value: the IMU's MD word on VC 0 */
+	ds5_config_cache_clear(sensor);
 	v4l2_i2c_subdev_init(sd, c, ops);
 	// See tegracam_v4l2.c tegracam_v4l2subdev_register()
 	// Set owner to NULL so we can unload the driver module
@@ -8329,15 +8626,63 @@ static int ds5_imu_init(struct i2c_client *c, struct ds5 *state)
 /* The sensor a node streams from, per its DT cam-type; NULL without one. */
 static struct v4l2_subdev *ds5_role_sd(struct ds5 *state)
 {
-	if (state->is_imu)
-		return &state->imu.sensor.sd;
-	if (state->is_y8)
-		return &state->ir.sensor.sd;
-	if (state->is_depth)
-		return &state->depth.sensor.sd;
-	if (state->is_rgb)
-		return &state->rgb.sensor.sd;
+	struct ds5_sensor *sensor = ds5_role_sensor(state, state->role);
+
+	return sensor ? &sensor->sd : NULL;
+}
+
+/* The stream a pad op names; kernels before the streams API have only stream 0. */
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+#define ds5_arg_stream(arg)	((arg)->stream)
+#else
+#define ds5_arg_stream(arg)	0
+#endif
+
+/*
+ * The sensor a mux pad and stream stand for. A node pinned to one stream
+ * answers for it on every pad. One serving every stream answers by pad: a
+ * sink pad is its sensor's, and the source pad carries the sensors' streams
+ * in pad order.
+ */
+static struct ds5_sensor *ds5_mux_sensor(struct ds5 *state, u32 pad, u32 stream)
+{
+	if (state->role != DS5_ROLE_ANY)
+		return ds5_role_sensor(state, state->role);
+
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+	if (pad == DS5_MUX_PAD_EXTERNAL)
+		return stream < DS5_MAX_STREAMS ?
+		       ds5_role_sensor(state, DS5_MUX_PAD_DEPTH + stream) : NULL;
+
+	return stream ? NULL : ds5_role_sensor(state, pad);
+#else
 	return NULL;
+#endif
+}
+
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+/* Whether a pad and stream of a node serving every stream are the embedded
+ * metadata of one of its sensors: stream 1 of its sink pad, routed to a
+ * source-pad stream above the sensors' own.
+ */
+static bool ds5_mux_is_metadata(struct ds5 *state, u32 pad, u32 stream)
+{
+	if (state->role != DS5_ROLE_ANY)
+		return false;
+
+	if (pad != DS5_MUX_PAD_EXTERNAL)
+		return stream == 1 && pad < DS5_MUX_PAD_COUNT &&
+		       ds5_metadata(state, pad);
+
+	return stream >= DS5_MAX_STREAMS && stream < 2 * DS5_MAX_STREAMS &&
+	       ds5_metadata(state, DS5_MUX_PAD_DEPTH + stream - DS5_MAX_STREAMS);
+}
+#endif
+
+/* A pinned node has always answered with its role's pad, whichever was asked. */
+static u32 ds5_mux_reply_pad(struct ds5 *state, u32 pad)
+{
+	return state->role != DS5_ROLE_ANY ? state->role : pad;
 }
 
 /* Every pad lists the node's own sensor; a mux without a role has none. */
@@ -8351,36 +8696,25 @@ static int ds5_mux_enum_mbus_code(struct v4l2_subdev *sd,
 {
 	struct ds5 *state = container_of(sd, struct ds5, mux.sd.subdev);
 	struct v4l2_subdev_mbus_code_enum tmp = *mce;
-	struct v4l2_subdev *remote_sd = ds5_role_sd(state);
+	struct ds5_sensor *sensor = ds5_mux_sensor(state, mce->pad,
+						   ds5_arg_stream(mce));
 	int ret;
 
 	dev_dbg(&state->client->dev, "%s(): %s \n", __func__, sd->name);
-	if (!remote_sd)
+	if (!sensor)
 		return -EINVAL;
 
 	tmp.pad = 0;
 	/* Locks internally */
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 10)
-	ret = ds5_sensor_enum_mbus_code(remote_sd, cfg, &tmp);
+	ret = ds5_sensor_enum_mbus_code(&sensor->sd, cfg, &tmp);
 #else
-	ret = ds5_sensor_enum_mbus_code(remote_sd, v4l2_state, &tmp);
+	ret = ds5_sensor_enum_mbus_code(&sensor->sd, v4l2_state, &tmp);
 #endif
 	if (!ret)
 		mce->code = tmp.code;
 
 	return ret;
-}
-static int ds5_state_to_pad(struct ds5 *state) {
-	int pad = -1;
-	if (state->is_depth)
-		pad = DS5_MUX_PAD_DEPTH;
-	if (state->is_y8)
-		pad = DS5_MUX_PAD_IR;
-	if (state->is_rgb)
-		pad = DS5_MUX_PAD_RGB;
-	if (state->is_imu)
-		pad = DS5_MUX_PAD_IMU;
-	return pad;
 }
 
 /* No locking needed */
@@ -8394,47 +8728,18 @@ static int ds5_mux_enum_frame_size(struct v4l2_subdev *sd,
 {
 	struct ds5 *state = container_of(sd, struct ds5, mux.sd.subdev);
 	struct v4l2_subdev_frame_size_enum tmp = *fse;
-	struct v4l2_subdev *remote_sd;
-	u32 pad = fse->pad;
-	int ret = -1;
+	struct ds5_sensor *sensor = ds5_mux_sensor(state, fse->pad,
+						   ds5_arg_stream(fse));
+	u32 pad = ds5_mux_reply_pad(state, fse->pad);
+	int ret;
+
+	if (!sensor)
+		return -EINVAL;
 
 	tmp.pad = 0;
-	pad = ds5_state_to_pad(state);
-
-	switch (pad) {
-	case DS5_MUX_PAD_IR:
-		remote_sd = &state->ir.sensor.sd;
-		break;
-	case DS5_MUX_PAD_DEPTH:
-		remote_sd = &state->depth.sensor.sd;
-		break;
-	case DS5_MUX_PAD_RGB:
-		remote_sd = &state->rgb.sensor.sd;
-		break;
-	case DS5_MUX_PAD_IMU:
-		remote_sd = &state->imu.sensor.sd;
-		break;
-	case DS5_MUX_PAD_EXTERNAL:
-		/*
-		 * Assume, that different sensors don't support the same formats
-		 * Try the Depth sensor first, then the Motion Tracker
-		 */
-		remote_sd = &state->depth.sensor.sd;
-		ret = ds5_sensor_enum_frame_size(remote_sd, NULL, &tmp);
-		if (!ret) {
-			*fse = tmp;
-			fse->pad = pad;
-			return 0;
-		}
-
-		remote_sd = &state->ir.sensor.sd;
-		break;
-	default:
-		return -EINVAL;
-	}
 
 	/* Locks internally */
-	ret = ds5_sensor_enum_frame_size(remote_sd, NULL, &tmp);
+	ret = ds5_sensor_enum_frame_size(&sensor->sd, NULL, &tmp);
 	if (!ret) {
 		*fse = tmp;
 		fse->pad = pad;
@@ -8454,55 +8759,93 @@ static int ds5_mux_enum_frame_interval(struct v4l2_subdev *sd,
 {
 	struct ds5 *state = container_of(sd, struct ds5, mux.sd.subdev);
 	struct v4l2_subdev_frame_interval_enum tmp = *fie;
-	struct v4l2_subdev *remote_sd;
-	u32 pad = fie->pad;
-	int ret = -1;
+	struct ds5_sensor *sensor = ds5_mux_sensor(state, fie->pad,
+						   ds5_arg_stream(fie));
+	u32 pad = ds5_mux_reply_pad(state, fie->pad);
+	int ret;
 
 	tmp.pad = 0;
 
 	dev_dbg(state->depth.sensor.sd.dev,
 			"%s(): pad %d code %x width %d height %d\n",
-			__func__, pad, tmp.code, tmp.width, tmp.height);
+			__func__, fie->pad, tmp.code, tmp.width, tmp.height);
 
-	pad = ds5_state_to_pad(state);
-
-	switch (pad) {
-	case DS5_MUX_PAD_IR:
-		remote_sd = &state->ir.sensor.sd;
-		break;
-	case DS5_MUX_PAD_DEPTH:
-		remote_sd = &state->depth.sensor.sd;
-		break;
-	case DS5_MUX_PAD_RGB:
-		remote_sd = &state->rgb.sensor.sd;
-		break;
-	case DS5_MUX_PAD_IMU:
-		remote_sd = &state->imu.sensor.sd;
-		break;
-	case DS5_MUX_PAD_EXTERNAL:
-		/* Similar to ds5_mux_enum_frame_size() above */
-		if (state->is_rgb)
-			remote_sd = &state->rgb.sensor.sd;
-		else
-			remote_sd = &state->ir.sensor.sd;
-		ret = ds5_sensor_enum_frame_interval(remote_sd, NULL, &tmp);
-		if (!ret) {
-			*fie = tmp;
-			fie->pad = pad;
-			return 0;
-		}
-
-		remote_sd = &state->ir.sensor.sd;
-		break;
-	default:
+	if (!sensor)
 		return -EINVAL;
-	}
 
 	/* Locks internally */
-	ret = ds5_sensor_enum_frame_interval(remote_sd, NULL, &tmp);
+	ret = ds5_sensor_enum_frame_interval(&sensor->sd, NULL, &tmp);
 	if (!ret) {
 		*fie = tmp;
 		fie->pad = pad;
+	}
+
+	return ret;
+}
+
+/* No locking needed */
+static int ds5_mux_get_fmt(struct v4l2_subdev *sd,
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 10)
+		struct v4l2_subdev_pad_config *cfg,
+#else
+		struct v4l2_subdev_state *v4l2_state,
+#endif
+		struct v4l2_subdev_format *fmt)
+{
+	struct ds5 *state = container_of(sd, struct ds5, mux.sd.subdev);
+	struct v4l2_subdev_format tmp;
+	struct ds5_sensor *sensor;
+	u32 pad;
+	int ret = 0;
+
+	if (!state) return -EINVAL;
+	if (!fmt) return -EINVAL;
+
+	sensor = ds5_mux_sensor(state, fmt->pad, ds5_arg_stream(fmt));
+	pad = ds5_mux_reply_pad(state, fmt->pad);
+	tmp = *fmt;
+
+	dev_dbg(sd->dev, "%s(): %u %s %p\n", __func__, pad, ds5_get_sensor_name(state), state->mux.last_set);
+
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+	if (ds5_mux_is_metadata(state, fmt->pad, fmt->stream)) {
+		memset(&fmt->format, 0, sizeof(fmt->format));
+		fmt->format.code = MEDIA_BUS_FMT_METADATA_FIXED;
+		fmt->format.width = DS5_METADATA_BUFSIZE;
+		fmt->format.height = 1;
+		fmt->format.field = V4L2_FIELD_NONE;
+		return 0;
+	}
+#endif
+
+	if (!sensor)
+		return -EINVAL;
+
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+	/* The sensor has one pad and keeps no try format of its own, and the
+	 * mux state holds routes, not formats: every read is the active one.
+	 */
+	if (state->role == DS5_ROLE_ANY) {
+		tmp.pad = 0;
+		tmp.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+		v4l2_state = NULL;
+	}
+#endif
+
+	dev_dbg(sd->dev, "%s(): fmt->pad:%d, sensor->mux_pad:%u size:%d-%d, code:0x%x field:%d, color:%d\n",
+		__func__, fmt->pad, pad,
+		fmt->format.width, fmt->format.height, fmt->format.code,
+		fmt->format.field, fmt->format.colorspace);
+	/* Locks internally */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 10)
+	ret = ds5_sensor_get_fmt(&sensor->sd, cfg, &tmp);
+#else
+	ret = ds5_sensor_get_fmt(&sensor->sd, v4l2_state, &tmp);
+#endif
+	if (!ret) {
+		tmp.which = fmt->which;
+		*fmt = tmp;
+		fmt->pad = pad;
 	}
 
 	return ret;
@@ -8519,118 +8862,53 @@ static int ds5_mux_set_fmt(struct v4l2_subdev *sd,
 {
 	struct ds5 *state = container_of(sd, struct ds5, mux.sd.subdev);
 	struct v4l2_subdev_format tmp;
-	struct v4l2_subdev *remote_sd;
+	struct ds5_sensor *sensor;
 	u32 pad;
 	int ret = 0;
 
 	if (!state) return -EINVAL;
 	if (!fmt) return -EINVAL;
 
-	pad = ds5_state_to_pad(state);
+	sensor = ds5_mux_sensor(state, fmt->pad, ds5_arg_stream(fmt));
+	pad = ds5_mux_reply_pad(state, fmt->pad);
 	tmp = *fmt;
 
 	dev_dbg(sd->dev, "%s(): pad: %x %x: %ux%u\n",
 			__func__, pad, fmt->format.code,
 			fmt->format.width, fmt->format.height);
 
-	switch (pad) {
-	case DS5_MUX_PAD_IR:
-		remote_sd = &state->ir.sensor.sd;
-		break;
-	case DS5_MUX_PAD_DEPTH:
-		remote_sd = &state->depth.sensor.sd;
-		break;
-	case DS5_MUX_PAD_RGB:
-		remote_sd = &state->rgb.sensor.sd;
-		break;
-	case DS5_MUX_PAD_IMU:
-		remote_sd = &state->imu.sensor.sd;
-		break;
-	case DS5_MUX_PAD_EXTERNAL:
-		if (state->is_rgb)
-			remote_sd = &state->rgb.sensor.sd;
-		else
-			remote_sd = &state->mux.last_set->sd;
-		break;
-	default:
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+	/* A stream's format is set where it enters, on its sensor's sink pad;
+	 * the source pad, a metadata stream and a try request only report
+	 * what is set.
+	 */
+	if (state->role == DS5_ROLE_ANY &&
+	    (!sensor || fmt->pad == DS5_MUX_PAD_EXTERNAL ||
+	     fmt->which == V4L2_SUBDEV_FORMAT_TRY))
+		return ds5_mux_get_fmt(sd, v4l2_state, fmt);
+#endif
+
+	if (!sensor)
 		return -EINVAL;
-	}
+
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+	/* The format lives in the sensor; the mux state holds routes only */
+	if (state->role == DS5_ROLE_ANY)
+		v4l2_state = NULL;
+#endif
 
 	tmp.pad = 0;
 
 	/* Locks internally */
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 10)
-	ret = ds5_sensor_set_fmt(remote_sd, cfg, &tmp);
+	ret = ds5_sensor_set_fmt(&sensor->sd, cfg, &tmp);
 #else
-	ret = ds5_sensor_set_fmt(remote_sd, v4l2_state, &tmp);
+	ret = ds5_sensor_set_fmt(&sensor->sd, v4l2_state, &tmp);
 #endif
 	if (!ret) {
 		*fmt = tmp;
 		fmt->pad = pad;
 	}
-	return ret;
-}
-
-/* No locking needed */
-static int ds5_mux_get_fmt(struct v4l2_subdev *sd,
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 10)
-		struct v4l2_subdev_pad_config *cfg,
-#else
-		struct v4l2_subdev_state *v4l2_state,
-#endif
-		struct v4l2_subdev_format *fmt)
-{
-	struct ds5 *state = container_of(sd, struct ds5, mux.sd.subdev);
-	struct v4l2_subdev_format tmp;
-	struct v4l2_subdev *remote_sd;
-	u32 pad;
-	int ret = 0;
-	struct ds5_sensor *sensor;
-
-	if (!state) return -EINVAL;
-	if (!fmt) return -EINVAL;
-
-	sensor = state->mux.last_set;
-	tmp = *fmt;
-	pad = ds5_state_to_pad(state);
-
-	dev_dbg(sd->dev, "%s(): %u %s %p\n", __func__, pad, ds5_get_sensor_name(state), state->mux.last_set);
-
-	switch (pad) {
-	case DS5_MUX_PAD_IR:
-		remote_sd = &state->ir.sensor.sd;
-		break;
-	case DS5_MUX_PAD_DEPTH:
-		remote_sd = &state->depth.sensor.sd;
-		break;
-	case DS5_MUX_PAD_EXTERNAL:
-		remote_sd = &state->mux.last_set->sd;
-		break;
-	case DS5_MUX_PAD_RGB:
-		remote_sd = &state->rgb.sensor.sd;
-		break;
-	case DS5_MUX_PAD_IMU:
-		remote_sd = &state->imu.sensor.sd;
-		break;
-	default:
-		return -EINVAL;
-	}
-
-	dev_dbg(sd->dev, "%s(): fmt->pad:%d, sensor->mux_pad:%u size:%d-%d, code:0x%x field:%d, color:%d\n",
-		__func__, fmt->pad, pad,
-		fmt->format.width, fmt->format.height, fmt->format.code,
-		fmt->format.field, fmt->format.colorspace);
-	/* Locks internally */
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 10)
-	ret = ds5_sensor_get_fmt(remote_sd, cfg, &tmp);
-#else
-	ret = ds5_sensor_get_fmt(remote_sd, v4l2_state, &tmp);
-#endif
-	if (!ret) {
-		*fmt = tmp;
-		fmt->pad = pad;
-	}
-
 	return ret;
 }
 
@@ -8648,6 +8926,12 @@ static int ds5_mux_g_frame_interval(struct v4l2_subdev *sd,
 		return -EINVAL;
 
 	sensor = ds5_state->mux.last_set;
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+	if (ds5_state->role == DS5_ROLE_ANY)
+		sensor = ds5_mux_sensor(ds5_state, fi->pad, fi->stream);
+	if (!sensor)
+		return -EINVAL;
+#endif
 
 	fi->interval.numerator = 1;
 	fi->interval.denominator = sensor->config.framerate;
@@ -8686,6 +8970,12 @@ static int ds5_mux_s_frame_interval(struct v4l2_subdev *sd,
 		return -EINVAL;
 
 	sensor = ds5_state->mux.last_set;
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+	if (ds5_state->role == DS5_ROLE_ANY)
+		sensor = ds5_mux_sensor(ds5_state, fi->pad, fi->stream);
+	if (!sensor)
+		return -EINVAL;
+#endif
 
 	framerate = fi->interval.denominator / fi->interval.numerator;
 	framerate = __ds5_probe_framerate(sensor->config.resolution, framerate);
@@ -8742,9 +9032,10 @@ static int ds5_release_dser_pipe(struct ds5 *state, struct ds5_sensor *sensor,
 				 sensor->pipe_id, ret);
 		} else {
 			sensor->pipe_id = PIPE_NOT_CONFIGURED;
+			sensor->pipe_held = false;
 		}
 	}
-	if (reset_oneshot && state->is_y8 &&
+	if (reset_oneshot && ds5_role(state, sensor) == DS5_MUX_PAD_IR &&
 	    state->ir.sensor.config.format->data_type == GMSL_CSI_DT_RGB_888 &&
 	    !ds5_reset_oneshot_link(state))
 		state->dser_ops->reset_oneshot(state->dser_dev);
@@ -8757,6 +9048,25 @@ static int ds5_release_dser_pipe(struct ds5 *state, struct ds5_sensor *sensor,
 	return ret;
 }
 
+/* Drop the pipe of a stream the camera may still be sending. A MAX9296 pipe's
+ * number is the VC the camera sends on, so no other stream may take that pipe
+ * until the camera is idle (next start) or rebooted (ds5_free_held_pipes()). */
+static int ds5_drop_active_pipe(struct ds5 *state, struct ds5_sensor *sensor)
+{
+#ifdef CONFIG_VIDEO_D4XX_SERDES
+	if (ds5_dser_is_max9296(state)) {
+		mutex_lock(&serdes_lock__);
+		sensor->pipe_held = sensor->pipe_id >= 0;
+		mutex_unlock(&serdes_lock__);
+		dev_warn(&state->client->dev,
+			 "stop not confirmed, pipe %d stays reserved until the next start or camera reset\n",
+			 sensor->pipe_id);
+		return 0;
+	}
+#endif
+	return ds5_release_dser_pipe(state, sensor, false);
+}
+
 /* Release host SerDes resources and retry any pending serializer stop. */
 static int ds5_stop_serdes(struct ds5 *state, struct ds5_sensor *sensor, u16 vc_id,
 			   bool reset_oneshot)
@@ -8767,6 +9077,10 @@ static int ds5_stop_serdes(struct ds5 *state, struct ds5_sensor *sensor, u16 vc_
 
 	if (sensor->pipe_id < 0 && !sensor->ser_stop_pending && !reset_oneshot)
 		return 0;
+	/* The camera reports idle before its last frame is out, and the other
+	 * camera may remap a freed MAX9296 pipe at once: let the frame out first. */
+	if (ds5_dser_is_max9296(state))
+		msleep_range(100);
 	ret = ds5_release_dser_pipe(state, sensor, reset_oneshot);
 
 	if (sensor->ser_stop_pending) {
@@ -8791,14 +9105,16 @@ static int ds5_stop_serdes(struct ds5 *state, struct ds5_sensor *sensor, u16 vc_
 		if (!ret)
 			ret = err;
 	}
-	msleep_range(100);
+	if (!ds5_dser_is_max9296(state))
+		msleep_range(100);
 #endif
 	return ret;
 }
 
-static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on)
+/* Start or stop @sensor's stream; the caller picks which one. */
+static int ds5_stream_set(struct ds5 *state, struct ds5_sensor *sensor, int on)
 {
-	struct ds5 *state = container_of(sd, struct ds5, mux.sd.subdev);
+	enum ds5_mux_pad role = ds5_role(state, sensor);
 	u16 streaming, status;
 	int ret = 0;
 	unsigned int i = 0, ds5_config_retries = MAX_DS5_CONFIG_RETRIES;
@@ -8806,7 +9122,6 @@ static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on)
 	int restore_val = 0;
 	u16 stream_cmd;
 	u16 config_status_base, stream_status_base, stream_id, vc_id;
-	struct ds5_sensor *sensor = state->mux.last_set;
 	u16 expected_streaming_state;
 	bool ds5_config_done = !on; /* for stop, skip config */
 	bool ser_pipe_setup_attempted = false;
@@ -8821,31 +9136,30 @@ static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on)
 	 * guard so a reset-killed stream is not mistaken for "already off".
 	 */
 	if (state->reset_ref_ds5 != cur_ds5) {
-		ds5_invalidate_sensor(state, sensor);
-		sensor->streaming = false;
+		ds5_invalidate_stale(state, sensor);
 		reset_invalidated = true;
 		state->reset_ref_ds5 = cur_ds5;
 	}
 
-	if (state->is_depth) {
+	if (role == DS5_MUX_PAD_DEPTH) {
 		config_status_base = DS5_DEPTH_CONFIG_STATUS;
 		stream_status_base = DS5_DEPTH_STREAM_STATUS;
 		stream_id = DS5_STREAM_DEPTH;
 		vc_id = 0;
 		streaming_flag = &state->ds5_dev->depth_streaming;
-	} else if (state->is_rgb) {
+	} else if (role == DS5_MUX_PAD_RGB) {
 		config_status_base = DS5_RGB_CONFIG_STATUS;
 		stream_status_base = DS5_RGB_STREAM_STATUS;
 		stream_id = DS5_STREAM_RGB;
 		vc_id = 1;
 		streaming_flag = &state->ds5_dev->rgb_streaming;
-	} else if (state->is_y8) {
+	} else if (role == DS5_MUX_PAD_IR) {
 		config_status_base = DS5_IR_CONFIG_STATUS;
 		stream_status_base = DS5_IR_STREAM_STATUS;
 		stream_id = DS5_STREAM_IR;
 		vc_id = 2;
 		streaming_flag = &state->ds5_dev->ir_streaming;
-	} else if (state->is_imu) {
+	} else if (role == DS5_MUX_PAD_IMU) {
 		config_status_base = DS5_IMU_CONFIG_STATUS;
 		stream_status_base = DS5_IMU_STREAM_STATUS;
 		stream_id = DS5_STREAM_IMU;
@@ -8856,14 +9170,13 @@ static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on)
 	}
 	/* Only a DFU-blocked or timed-out stop leaves host capture off but
 	 * firmware active. Reset invalidation keeps its original recovery
-	 * behaviour below.
+	 * behaviour below, except for a pipe still held: that reset failed.
 	 */
-	fw_stop_pending = !reset_invalidated && !sensor->streaming && *streaming_flag;
+	fw_stop_pending = !sensor->streaming &&
+			  ((!reset_invalidated && *streaming_flag) || sensor->pipe_held);
 
-#ifdef CONFIG_TEGRA_CAMERA_PLATFORM
 #ifdef CONFIG_VIDEO_D4XX_SERDES
-	vc_id = state->g_ctx.dst_vc;
-#endif
+	vc_id = ds5_output_vc_id(state, role);
 #endif
 	/* A duplicate stop does not confirm FW idle; do not reset the link. */
 	if (sensor->streaming == on && !fw_stop_pending)
@@ -9000,7 +9313,7 @@ static int ds5_mux_s_stream(struct v4l2_subdev *sd, int on)
 			time_before(jiffies, timeout); i++, msleep_range(i*DS5_START_POLL_TIME))
 	{
 		if (!ds5_config_done) {
-			ret = ds5_configure(state, &ser_pipe_setup_attempted);
+			ret = ds5_configure(state, role, &ser_pipe_setup_attempted);
 			if (ret < 0) {
 				if (ret == -ENOSR) {
 					/* No recovery can help if no resources are available */
@@ -9108,7 +9421,7 @@ restore_streaming:
 	if (!on) {
 		/* Serializer re-arm waits while the FW stop is still pending. */
 		int cleanup_ret = *streaming_flag ?
-				  ds5_release_dser_pipe(state, sensor, false) :
+				  ds5_drop_active_pipe(state, sensor) :
 				  ds5_stop_serdes(state, sensor, vc_id, true);
 
 		if (!ret)
@@ -9122,10 +9435,142 @@ restore_streaming:
 	return ret;
 }
 
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+/* Streams above the sensors' own are the embedded metadata of the first
+ * three, which the camera sends with the image: nothing to start or stop.
+ */
+static int ds5_mux_set_streams(struct v4l2_subdev *sd, u32 pad,
+			       u64 streams_mask, int on)
+{
+	struct ds5 *state = container_of(sd, struct ds5, mux.sd.subdev);
+	struct ds5_sensor *sensor;
+	unsigned int stream;
+	int err;
+
+	for (stream = 0; stream < DS5_MAX_STREAMS; stream++) {
+		if (!(streams_mask & BIT_ULL(stream)))
+			continue;
+
+		sensor = ds5_mux_sensor(state, pad, stream);
+		err = sensor ? ds5_stream_set_guarded(state, sensor, on) : -EINVAL;
+		if (!err)
+			continue;
+
+		/*
+		 * A failed stop returns 0 so the core clears the stream: an error would
+		 * keep it enabled and refuse the next start, which finishes the stop.
+		 */
+		if (!on) {
+			dev_warn(&state->client->dev, "stream %u stop failed: %d\n",
+				 stream, err);
+			continue;
+		}
+
+		while (stream--) {
+			if (streams_mask & BIT_ULL(stream))
+				ds5_stream_set_guarded(state,
+						       ds5_mux_sensor(state, pad, stream), 0);
+		}
+
+		return err;
+	}
+
+	return 0;
+}
+
+static int ds5_mux_enable_streams(struct v4l2_subdev *sd,
+				  struct v4l2_subdev_state *v4l2_state,
+				  u32 pad, u64 streams_mask)
+{
+	return ds5_mux_set_streams(sd, pad, streams_mask, 1);
+}
+
+static int ds5_mux_disable_streams(struct v4l2_subdev *sd,
+				   struct v4l2_subdev_state *v4l2_state,
+				   u32 pad, u64 streams_mask)
+{
+	return ds5_mux_set_streams(sd, pad, streams_mask, 0);
+}
+
+/* Sink pad k stream 0 is sensor k's image and stream 1 its metadata; on the
+ * source pad they are streams k - 1 and DS5_MAX_STREAMS + k - 1.
+ */
+static int ds5_mux_init_state(struct v4l2_subdev *sd,
+			      struct v4l2_subdev_state *v4l2_state)
+{
+	struct ds5 *state = container_of(sd, struct ds5, mux.sd.subdev);
+	struct v4l2_subdev_route routes[2 * DS5_MAX_STREAMS] = { };
+	struct v4l2_subdev_krouting routing = { .routes = routes };
+	enum ds5_mux_pad role;
+
+	if (!(sd->flags & V4L2_SUBDEV_FL_STREAMS))
+		return 0;
+
+	for (role = DS5_MUX_PAD_DEPTH; role < DS5_MUX_PAD_COUNT; role++) {
+		unsigned int stream = role - DS5_MUX_PAD_DEPTH;
+		struct v4l2_subdev_route *route = &routes[routing.num_routes++];
+
+		route->sink_pad = role;
+		route->source_pad = DS5_MUX_PAD_EXTERNAL;
+		route->source_stream = stream;
+		route->flags = V4L2_SUBDEV_ROUTE_FL_ACTIVE;
+
+		if (!ds5_metadata(state, role))
+			continue;
+
+		route = &routes[routing.num_routes++];
+		route->sink_pad = role;
+		route->sink_stream = 1;
+		route->source_pad = DS5_MUX_PAD_EXTERNAL;
+		route->source_stream = DS5_MAX_STREAMS + stream;
+		route->flags = V4L2_SUBDEV_ROUTE_FL_ACTIVE;
+	}
+
+	return v4l2_subdev_set_routing(sd, v4l2_state, &routing);
+}
+#endif
+
 static int ds5_mux_get_frame_desc(struct v4l2_subdev *sd,
 	unsigned int pad, struct v4l2_mbus_frame_desc *desc)
 {
 	unsigned int i;
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+	struct ds5 *state = container_of(sd, struct ds5, mux.sd.subdev);
+	enum ds5_mux_pad role;
+
+	/* One CSI-2 entry per stream, so the receiver can demultiplex them */
+	if (state->role == DS5_ROLE_ANY) {
+		desc->type = V4L2_MBUS_FRAME_DESC_TYPE_CSI2;
+
+		mutex_lock(&state->lock);
+		for (role = DS5_MUX_PAD_DEPTH; role < DS5_MUX_PAD_COUNT; role++) {
+			struct ds5_sensor *sensor = ds5_role_sensor(state, role);
+			unsigned int stream = role - DS5_MUX_PAD_DEPTH;
+			struct v4l2_mbus_frame_desc_entry *entry;
+
+			if (!sensor->config.format)
+				continue;
+
+			entry = &desc->entry[desc->num_entries++];
+			entry->stream = stream;
+			entry->pixelcode = sensor->config.format->mbus_code;
+			entry->bus.csi2.vc = ds5_output_vc_id(state, role);
+			entry->bus.csi2.dt = ds5_wire_data_type(sensor->config.format);
+
+			if (!ds5_metadata(state, role))
+				continue;
+
+			entry = &desc->entry[desc->num_entries++];
+			entry->stream = DS5_MAX_STREAMS + stream;
+			entry->pixelcode = MEDIA_BUS_FMT_METADATA_FIXED;
+			entry->bus.csi2.vc = ds5_output_vc_id(state, role);
+			entry->bus.csi2.dt = GMSL_CSI_DT_EMBED;
+		}
+		mutex_unlock(&state->lock);
+
+		return 0;
+	}
+#endif
 
 	desc->num_entries = V4L2_FRAME_DESC_ENTRY_MAX;
 
@@ -9152,6 +9597,10 @@ static const struct v4l2_subdev_pad_ops ds5_mux_pad_ops = {
 	.get_fmt		= ds5_mux_get_fmt,
 	.set_fmt		= ds5_mux_set_fmt,
 	.get_frame_desc		= ds5_mux_get_frame_desc,
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+	.enable_streams		= ds5_mux_enable_streams,
+	.disable_streams	= ds5_mux_disable_streams,
+#endif
 };
 
 #ifdef CONFIG_TEGRA_CAMERA_PLATFORM
@@ -9576,6 +10025,9 @@ static const struct v4l2_subdev_internal_ops ds5_mux_internal_ops = {
 	.close = ds5_mux_close,
 	.registered = ds5_mux_registered,
 	.unregistered = ds5_mux_unregistered,
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+	.init_state = ds5_mux_init_state,
+#endif
 };
 
 static int ds5_mux_register(struct i2c_client *c, struct ds5 *state)
@@ -9702,6 +10154,16 @@ static int ds5_mux_init(struct i2c_client *c, struct ds5 *state)
 	if (ret < 0)
 		return ret;
 
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+	/* One instance carries every stream, each a route to the source pad */
+	if (state->role == DS5_ROLE_ANY) {
+		sd->flags |= V4L2_SUBDEV_FL_STREAMS;
+		ret = v4l2_subdev_init_finalize(sd);
+		if (ret < 0)
+			goto e_entity;
+	}
+#endif
+
 	/*set for mux*/
 	ret = ds5_ctrl_init(state, MUX_SID);
 	if (ret < 0)
@@ -9710,28 +10172,28 @@ static int ds5_mux_init(struct i2c_client *c, struct ds5 *state)
 	/*set for depth*/
 	ret = ds5_ctrl_init(state, DEPTH_SID);
 	if (ret < 0)
-		return ret;
+		goto e_entity;
 	/*set for rgb*/
 	ret = ds5_ctrl_init(state, RGB_SID);
 	if (ret < 0)
-		return ret;
+		goto e_entity;
 	/*set for y8*/
 	ret = ds5_ctrl_init(state, IR_SID);
 	if (ret < 0)
-		return ret;
+		goto e_entity;
 	/*set for imu*/
 	ret = ds5_ctrl_init(state, IMU_SID);
 	if (ret < 0)
-		return ret;
+		goto e_entity;
 
 	ds5_set_state_last_set(state);
 
 #ifdef CONFIG_TEGRA_CAMERA_PLATFORM
-	if (state->is_imu)
+	if (state->role == DS5_MUX_PAD_IMU)
 		v4l2_ctrl_add_handler(&state->ctrls.handler,
 				      &state->ctrls.handler_imu, NULL, true);
 
-	if (state->is_depth) {
+	if (state->role == DS5_MUX_PAD_DEPTH) {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 20, 0)
 		v4l2_ctrl_add_handler(&state->ctrls.handler,
 					&state->ctrls.handler_depth, NULL);
@@ -9741,7 +10203,7 @@ static int ds5_mux_init(struct i2c_client *c, struct ds5 *state)
 #endif
 		state->mux.last_set = &state->depth.sensor;
 	}
-	else if (state->is_rgb) {
+	else if (state->role == DS5_MUX_PAD_RGB) {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 20, 0)
 		v4l2_ctrl_add_handler(&state->ctrls.handler,
 					&state->ctrls.handler_rgb, NULL);
@@ -9751,7 +10213,7 @@ static int ds5_mux_init(struct i2c_client *c, struct ds5 *state)
 #endif
 		state->mux.last_set = &state->rgb.sensor;
 	}
-	else if (state->is_y8) {
+	else if (state->role == DS5_MUX_PAD_IR) {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 20, 0)
 		v4l2_ctrl_add_handler(&state->ctrls.handler,
 					&state->ctrls.handler_y8, NULL);
@@ -9761,8 +10223,6 @@ static int ds5_mux_init(struct i2c_client *c, struct ds5 *state)
 #endif
 		state->mux.last_set = &state->ir.sensor;
 	}
-	else
-		state->mux.last_set = &state->imu.sensor;
 
 	state->mux.sd.dev = &c->dev;
 	ret = camera_common_initialize(&state->mux.sd, "d4xx");
@@ -9779,6 +10239,9 @@ e_ctrl:
 	v4l2_ctrl_handler_free(sd->ctrl_handler);
 #endif
 e_entity:
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+	v4l2_subdev_cleanup(sd);
+#endif
 	media_entity_cleanup(entity);
 
 	return ret;
@@ -9825,7 +10288,7 @@ static int ds5_fixed_configuration(struct i2c_client *client, struct ds5 *state)
 #ifdef CONFIG_VIDEO_D4XX_SERDES
 	/* A MAX96712 always runs its links in PIXEL mode, a MAX96724 per its DT. */
 	state->d58x_pixel_mode = (dev_type == DS5_DEVICE_TYPE_D58X) &&
-				 (state->dser_ops == &max96712_interface ||
+				 (ds5_dser_is_max96712(state) ||
 				  (state->dser_ops->pixel_mode &&
 				   state->dser_ops->pixel_mode(state->dser_dev)));
 	/* The FW serves only the formats valid for the serdes link mode, which
@@ -9913,6 +10376,9 @@ static void ds5_mux_remove(struct ds5 *state)
 #endif
 	v4l2_async_unregister_subdev(&state->mux.sd.subdev);
 	v4l2_ctrl_handler_free(state->mux.sd.subdev.ctrl_handler);
+#ifdef CONFIG_VIDEO_D4XX_STREAMS
+	v4l2_subdev_cleanup(&state->mux.sd.subdev);
+#endif
 	media_entity_cleanup(&state->mux.sd.subdev.entity);
 }
 
@@ -10320,6 +10786,7 @@ static int ds5_dfu_redetect(struct ds5 *state)
 		/* Back in the bootloader: stream state and in-flight HWMC commands are stale. */
 		atomic_inc(ds5_get_reset_gen(state));
 		ds5_reset_streaming_flags(dev);
+		ds5_free_held_pipes(state, false);
 		state->dfu_dev.dfu_state_flag = DS5_DFU_RECOVERY;
 	} else if (!ret && magic != DS5_DFU_MAGIC_LSW &&
 		   state->dfu_dev.dfu_state_flag == DS5_DFU_RECOVERY) {
@@ -10484,9 +10951,7 @@ static void d500_adjust_device_mode_controls(struct i2c_client *client,
 {
 	int ret;
 
-	if (!state->ctrls.device_mode ||
-	    READ_ONCE(state->ds5_dev->cached_device_type) !=
-		    DS5_DEVICE_TYPE_D58X)
+	if (READ_ONCE(state->ds5_dev->cached_device_type) != DS5_DEVICE_TYPE_D58X)
 		return;
 
 	ret = d500_refresh_device_mode(state, true);
@@ -10559,8 +11024,8 @@ static int ds5_v4l_init(struct i2c_client *c, struct ds5 *state)
 	/* Per-SKU fixups of the built-in controls, after ds5_mux_init() has
 	 * registered them. A camera that published its own carries the sync
 	 * mode mask and the SKU differences in the blob, so those two passes
-	 * would only overwrite it; the device-mode refresh is boot state the
-	 * 2c_ae_policy hook needs either way.
+	 * would only overwrite it. Switchable cameras can still publish
+	 * controls for both modes, so check for a selector separately.
 	 */
 	if (!state->depth.sensor.desc_ctrls)
 		ds5_adjust_sync_mode_control(c, state);
@@ -10957,28 +11422,17 @@ static int ds5_probe(struct i2c_client *c
 		goto e_regulator;
 	}
 
-	state->is_depth = 0;
-	state->is_y8 = 0;
-	state->is_rgb = 0;
-	state->is_imu = 0;
+	state->role = DS5_ROLE_ANY;
 #ifdef CONFIG_OF
 	ret = of_property_read_string(c->dev.of_node, "cam-type", &str);
-	if (!ret && !strncmp(str, "Depth", strlen("Depth"))) {
-		state->is_depth = 1;
-		state->control_base = DS5_DEPTH_CONTROL_BASE;
-	}
-	if (!ret && !strncmp(str, "Y8", strlen("Y8"))) {
-		state->is_y8 = 1;
-		state->control_base = DS5_DEPTH_CONTROL_BASE;
-	}
-	if (!ret && !strncmp(str, "RGB", strlen("RGB"))) {
-		state->is_rgb = 1;
-		state->control_base = DS5_RGB_CONTROL_BASE;
-	}
-	if (!ret && !strncmp(str, "IMU", strlen("IMU"))) {
-		state->is_imu = 1;
-		state->control_base = DS5_DEPTH_CONTROL_BASE;
-	}
+	if (!ret && !strncmp(str, "Depth", strlen("Depth")))
+		state->role = DS5_MUX_PAD_DEPTH;
+	if (!ret && !strncmp(str, "Y8", strlen("Y8")))
+		state->role = DS5_MUX_PAD_IR;
+	if (!ret && !strncmp(str, "RGB", strlen("RGB")))
+		state->role = DS5_MUX_PAD_RGB;
+	if (!ret && !strncmp(str, "IMU", strlen("IMU")))
+		state->role = DS5_MUX_PAD_IMU;
 
 	mode0_node = of_get_child_by_name(state->client->dev.of_node, "mode0");
 	if (mode0_node) {
@@ -10989,6 +11443,9 @@ static int ds5_probe(struct i2c_client *c
 				state->metadata_enabled = 0;
 		}
 		of_node_put(mode0_node);
+	} else if (state->role == DS5_ROLE_ANY) {
+		/* No stream to take a mode from; see ds5_metadata() */
+		ret = 0;
 	} else {
 		dev_err(&state->client->dev, "No mode0 provided\n");
 		ret = -EINVAL;
@@ -11001,15 +11458,11 @@ static int ds5_probe(struct i2c_client *c
 	}
 	dev_dbg(&state->client->dev, "metadata_enabled = %d\n", state->metadata_enabled);
 #else
-	state->is_depth = 1;
-	state->control_base = DS5_DEPTH_CONTROL_BASE;
+	state->role = DS5_MUX_PAD_DEPTH;
 #endif
 
-	if (!state->control_base)
-		state->control_base = DS5_DEPTH_CONTROL_BASE;
-
 	/* create DFU chardev once */
-	if (state->is_depth) {
+	if (ds5_serves(state, DS5_MUX_PAD_DEPTH)) {
 		ret = ds5_chrdev_init(c, state);
 		if (ret < 0)
 			goto e_regulator;
@@ -11051,26 +11504,17 @@ static int ds5_probe(struct i2c_client *c
 		goto e_chardev;
 	}
 
-	if (rec_state == DS5_DEVICE_TYPE_D58X &&
-	    !READ_ONCE(state->ds5_dev->d585_product_id)) {
-		unsigned char *gvd_data = kzalloc(DS5_GVD_LEN_D5XX, GFP_KERNEL);
-
-		if (gvd_data) {
-			ret = ds5_gvd(state, gvd_data, DS5_GVD_LEN_D5XX);
-			if (ret) {
-				dev_warn(&c->dev,
-					 "%s(): cannot cache D585 PID from GVD (%d)\n",
-					 __func__, ret);
-			} else {
-				u16 pid = gvd_data[D585_GVD_PID_OFFSET] |
-					  (gvd_data[D585_GVD_PID_OFFSET + 1] << 8);
-
-				WRITE_ONCE(state->ds5_dev->d585_product_id, pid);
-				dev_info(&c->dev, "%s(): D585 PID 0x%04x\n",
-					 __func__, pid);
-			}
-			kfree(gvd_data);
-		}
+	if (rec_state == DS5_DEVICE_TYPE_D58X) {
+		mutex_lock(&state->ds5_dev->hwmc_lock);
+		/* A sibling probe may have populated the PID while we waited. */
+		ret = 0;
+		if (!state->ds5_dev->d585_product_id)
+			ret = d500_refresh_product_id_locked(state);
+		mutex_unlock(&state->ds5_dev->hwmc_lock);
+		if (ret)
+			dev_warn(&c->dev,
+				 "%s(): cannot cache D585 PID from GVD (%d)\n",
+				 __func__, ret);
 	}
 
 	/* Do not use the early-return macros while holding maintenance_sem. */
@@ -11082,6 +11526,9 @@ static int ds5_probe(struct i2c_client *c
 				ds5_get_sensor_name(state),
 				(state->fw_version >> 8) & 0xff, state->fw_version & 0xff,
 				(state->fw_build >> 8) & 0xff, state->fw_build & 0xff);
+		if (ds5_serves(state, DS5_MUX_PAD_DEPTH) && ds5_sync_full_slave(state))
+			dev_info(&c->dev, "sync mode External Sync written as %d (Full Slave)\n",
+				 DS5_SYNC_WIRE_SLAVE_FULL);
 
 		ret = ds5_v4l_init(c, state);
 	}
@@ -11092,11 +11539,12 @@ static int ds5_probe(struct i2c_client *c
 	 * reload can reach its VI channel. Done last, after every failure path.
 	 */
 	if (state->ds5_dev) {
-		int role_pad = ds5_state_to_pad(state);
+		enum ds5_mux_pad role;
 
 		mutex_lock(&state->ds5_dev->lock);
-		if (role_pad >= DS5_MUX_PAD_DEPTH && role_pad < DS5_MUX_PAD_COUNT)
-			state->ds5_dev->role_inst[role_pad] = state;
+		for (role = DS5_MUX_PAD_DEPTH; role < DS5_MUX_PAD_COUNT; role++)
+			if (ds5_serves(state, role))
+				state->ds5_dev->role_inst[role] = state;
 #ifdef CONFIG_VIDEO_D4XX_SERDES
 		/* Siblings may use the primary only after its entire probe succeeds. */
 		if (state->ser_primary && state->ds5_dev->ds5_primary == state)
@@ -11156,14 +11604,14 @@ static void ds5_remove(struct i2c_client *c)
 
 	/* Drop this instance from the reload registry before it is freed. */
 	if (state->ds5_dev) {
-		int pad = ds5_state_to_pad(state);
+		enum ds5_mux_pad role;
 
-		if (pad >= DS5_MUX_PAD_DEPTH && pad < DS5_MUX_PAD_COUNT) {
-			mutex_lock(&state->ds5_dev->lock);
-			if (state->ds5_dev->role_inst[pad] == state)
-				state->ds5_dev->role_inst[pad] = NULL;
-			mutex_unlock(&state->ds5_dev->lock);
-		}
+		ds5_free_held_pipes(state, true);
+		mutex_lock(&state->ds5_dev->lock);
+		for (role = DS5_MUX_PAD_DEPTH; role < DS5_MUX_PAD_COUNT; role++)
+			if (state->ds5_dev->role_inst[role] == state)
+				state->ds5_dev->role_inst[role] = NULL;
+		mutex_unlock(&state->ds5_dev->lock);
 	}
 
 #ifdef CONFIG_VIDEO_D4XX_SERDES
@@ -11176,7 +11624,7 @@ static void ds5_remove(struct i2c_client *c)
 #endif
 #endif /* CONFIG_VIDEO_D4XX_SERDES */
 #ifndef CONFIG_TEGRA_CAMERA_PLATFORM
-	state->is_depth = 1;
+	state->role = DS5_MUX_PAD_DEPTH;
 #endif
 	dev_info(&c->dev, "D4XX remove %s\n",
 			ds5_get_sensor_name(state));
@@ -11190,7 +11638,7 @@ static void ds5_remove(struct i2c_client *c)
 		ds5_mux_remove(state);
 	}
 
-	if (state->is_depth && state->dfu_dev.ds5_class) {
+	if (ds5_serves(state, DS5_MUX_PAD_DEPTH) && state->dfu_dev.ds5_class) {
 		ds5_chrdev_remove(state);
 	}
 
@@ -11261,4 +11709,4 @@ MODULE_AUTHOR("Guennadi Liakhovetski <guennadi.liakhovetski@intel.com>,\n\
 				Shikun Ding <shikun.ding@intel.com>,\n\
 				Dmitry Perchanov <dmitry.perchanov@intel.com>");
 MODULE_LICENSE("GPL v2");
-MODULE_VERSION("1.0.9.6");
+MODULE_VERSION("1.0.9.9");
