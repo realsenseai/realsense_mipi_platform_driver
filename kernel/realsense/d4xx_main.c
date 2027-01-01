@@ -3012,6 +3012,10 @@ static int ds5_configure(struct ds5 *state, enum ds5_mux_pad role,
 			dev_err(&state->client->dev, "No free pipe in %s\n",state->dser_ops->name);
 			return -ENOSR;
 		}
+		/* Keep the new allocation for cleanup, but do not reuse the
+		 * previous VC until both ends of this pipe are configured.
+		 */
+		sensor->pipe_vc_id = 0xFFFF;
 		sensor->pipe_id = pipe_id;
 		ret = ds5_setup_pipeline(state, data_type1, data_type2,
 					 sensor->pipe_id, vc_id, ser_vc_id,

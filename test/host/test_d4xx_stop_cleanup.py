@@ -220,6 +220,7 @@ static int map_vc(struct device *d, unsigned link, unsigned vc) {
 }
 static int serdes_lock__, scenario, release_ret, stop_ret, released, stopped, reset_count,
     fw_on, configured, configure_ret, access_ret, allocated, pipe_setups, fw_starts;
+static int setup_failures;
 static bool pipe_enabled;
 static bool fail_reconfigure_release;
 enum configure_mode {
@@ -263,6 +264,10 @@ static int ds5_setup_pipeline(struct ds5 *s, u16 dt1, u16 dt2, int pipe,
     assert(pipe == 0 && vc == 0 && ser_vc == 0);
     *armed = true;
     pipe_setups++;
+    if (setup_failures) {
+        setup_failures--;
+        return -EREMOTEIO;
+    }
     pipe_enabled = true;
     return 0;
 }
@@ -766,6 +771,21 @@ int main(void) {
     assert(ds5_mux_s_stream(&sd, 1) == 0 && pipe_enabled && fw_on);
     assert(allocated == 1 && pipe_setups == 1 && fw_starts == 1);
     assert(ds5_mux_s_stream(&sd, 0) == 0 && real_sensor->pipe_id == -1);
+
+    /* A new allocation must not inherit the last successful VC if RX re-arm fails. */
+    released = allocated = pipe_setups = fw_starts = 0;
+    setup_failures = 1;
+    assert(ds5_mux_s_stream(&sd, 1) == 0 && pipe_enabled && fw_on);
+    assert(allocated == 2 && released == 1 && pipe_setups == 2 && fw_starts == 1);
+    assert(ds5_mux_s_stream(&sd, 0) == 0 && real_sensor->pipe_id == -1);
+
+    /* Persistent setup errors must exhaust the budget without sending START. */
+    released = allocated = pipe_setups = fw_starts = 0;
+    setup_failures = DS5_START_MAX_TIME;
+    assert(ds5_mux_s_stream(&sd, 1) < 0);
+    assert(pipe_setups > 1 && allocated == pipe_setups && released == allocated);
+    assert(real_sensor->pipe_id == -1 && !real_sensor->streaming);
+    assert(!pipe_enabled && !fw_on && !fw_starts);
 
     puts("PASS: serializer retry on second stop/next start, failed-start rollback, "
          "DFU-blocked stop/restart, mapped VC retry, optional serializer callback");
