@@ -26,6 +26,8 @@ stubs = r"""
 #define WRITE_ONCE(v, x) ((v) = (x))
 #define D585F_PID 0x0c06
 #define DS5_I2C_RETRY_COUNT 5
+#define DS5_I2C_RETRY_DELAY_US 5000
+#define dev_warn_ratelimited(...) ((void)0)
 #define dev_notice(...) do { (void)func; (void)reg; (void)start; } while (0)
 #define dev_info(...) ((void)0)
 #define DS5_DEVICE_TYPE_D58X 9
@@ -61,6 +63,12 @@ static int ds5_io_sem, serdes_lock__;
 static struct ds5_dev dev;
 static int access_error, translation, init_error, setup_error, finish_error;
 static int checks, inits, setups, finishes, generations, invalidations;
+static int read_errors, sleeps;
+static inline void usleep_range(int low, int high) {
+    assert(dev.hwmc_lock && !serdes_lock__ && !ds5_io_sem);
+    assert(low == DS5_I2C_RETRY_DELAY_US && high == low + 500);
+    sleeps++;
+}
 static const int max96712_interface;
 #define ds5_get_reset_gen(s) (&generations)
 #define atomic_inc(p) (++*(p))
@@ -80,6 +88,10 @@ static void mutex_unlock(int *lock) { assert(*lock); *lock = 0; }
 static int check(void *ser) {
     assert(ser == dev.ds5_primary && dev.hwmc_lock && serdes_lock__ && ds5_io_sem);
     checks++;
+    if (read_errors) {
+        read_errors--;
+        return -ETIMEDOUT;
+    }
     return translation;
 }
 static int init(void *ser) {
@@ -140,15 +152,16 @@ int main(void) {
     dser.users = 1;
     translation = -EREMOTEIO;
     expect_pending(&peer, -EREMOTEIO);
-    assert(!inits && !setups && !finishes);
+    assert(!inits && !setups && !finishes && !sleeps);
 
     translation = -ENOLINK;
-    init_error = -EIO;
-    expect_pending(&peer, -EIO);
-    assert(!setups);
+    init_error = -ETIMEDOUT;
+    expect_pending(&peer, -ETIMEDOUT);
+    assert(inits == 1 && !setups && !sleeps);
     init_error = 0;
     setup_error = -ENXIO;
     expect_pending(&peer, -ENXIO);
+    assert(setups == 1 && !sleeps);
     setup_error = 0;
     ready = 0xad;
     expect_pending(&peer, -EAGAIN);
@@ -189,12 +202,29 @@ int main(void) {
     access_error = -EBUSY;
     assert(ds5_prepare_access(&peer, false) == -EBUSY && checks == 1);
     access_error = 0;
+    /* A failed translation read must not trigger a serializer rewrite. */
+    checks = 0;
+    read_errors = 2;
+    assert(ds5_prepare_access(&primary, false) == 0);
+    assert(checks == 3 && sleeps == 2 && !dev.d585f_check && !generations);
+    assert(inits == 3 && setups == 2 && finishes == 2);
+    checks = sleeps = 0;
+    translation = -EIO;
+    assert(ds5_prepare_access(&peer, true) == -EIO);
+    assert(checks == 1 && !sleeps && dev.d585f_check);
+    checks = 0;
+    read_errors = 1;
     translation = -EREMOTEIO;
     assert(ds5_prepare_access(&primary, false) == -EREMOTEIO);
+    assert(checks == 3 && sleeps == 2);
     assert(dev.d585f_check && !dev.d585f_reconnect && !generations && inits == 3);
+    /* A real mismatch on the next read still enters recovery immediately. */
+    sleeps = 0;
+    read_errors = 1;
     translation = -ENOLINK;
     ready = 1;
     expect_pending(&peer, -EAGAIN);
+    assert(sleeps == 1);
     assert(generations == 1 && invalidations == 1 && !translation && inits == 4);
     ready = 0;
     assert(ds5_prepare_access(&primary, false) == 0);
@@ -205,14 +235,16 @@ int main(void) {
     assert(ds5_prepare_access(&peer, true) == 0);
     assert(!translation && finishes == 4 && generations == 2 && invalidations == 2);
     assert(ds5_prepare_access(&primary, true) == 0 && inits == 5 && finishes == 4);
-    puts("PASS: USB return, terminal NACK, silent restart, topology and shared recovery");
+    puts("PASS: USB return, bounded mapping reads, terminal NACK, silent restart, topology and shared recovery");
 }
 """
 
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / "reconnect.c"
     exe = path.with_suffix("")
-    path.write_text(stubs + function("ds5_nack", "bool", "int ret") +
+    attempts = next(line for line in source.splitlines()
+                    if line.startswith("#define DS5_D585F_CHECK_ATTEMPTS"))
+    path.write_text(stubs + attempts + "\n" + function("ds5_nack", "bool", "int ret") +
                     function("ds5_i2c_window_note", "void") +
                     function("ds5_d585f_supported", "bool") + function("ds5_d585f_control") +
                     function("ds5_d585f_reconnect") + function("ds5_prepare_access") + tests)

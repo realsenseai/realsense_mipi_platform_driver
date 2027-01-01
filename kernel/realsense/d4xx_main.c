@@ -4489,6 +4489,7 @@ static int ds5_d585_serdes_retry(struct ds5 *primary, bool force)
 #define DS5_CAMERA_CID_BOOT_PRIORITY	(DS5_CAMERA_CID_BASE + 76)
 #define DS5_D585F_USB_FIRST		1
 #define DS5_D585F_LINK_CHECK_MS		2000
+#define DS5_D585F_CHECK_ATTEMPTS	3
 
 static const struct ds5_desc_ctrl *
 ds5_ctrl_record(struct ds5 *state, const struct ds5_sensor *sensor, u32 cid);
@@ -5006,7 +5007,7 @@ static int ds5_d585f_reconnect(struct ds5 *state, bool verify)
 {
 	struct ds5_dev *dev = state->ds5_dev;
 	u16 status, type;
-	int ret = 0;
+	int attempt, ret = 0;
 
 	/* STREAMON and GVD can be the first operation after a silent restart. */
 	if (!READ_ONCE(dev->d585f_reconnect) &&
@@ -5020,7 +5021,20 @@ static int ds5_d585f_reconnect(struct ds5 *state, bool verify)
 			goto out;
 		/* Consume before checking so a concurrent NACK is not lost. */
 		WRITE_ONCE(dev->d585f_check, false);
-		ret = ds5_d585f_control(state, false);
+		/* Recheck only the read-only mapping. Drop the SerDes and
+		 * I/O locks between attempts while keeping HWMC serialized.
+		 */
+		for (attempt = 1; ; attempt++) {
+			ret = ds5_d585f_control(state, false);
+			if ((ret != -ETIMEDOUT && ret != -EREMOTEIO) ||
+			    attempt == DS5_D585F_CHECK_ATTEMPTS)
+				break;
+			dev_warn_ratelimited(&state->client->dev,
+					     "D585F mapping read failed (%d), retry %d\n",
+					     ret, attempt);
+			usleep_range(DS5_I2C_RETRY_DELAY_US,
+				     DS5_I2C_RETRY_DELAY_US + 500);
+		}
 		if (ret != -ENOLINK) {
 			if (ret)
 				WRITE_ONCE(dev->d585f_check, true);
