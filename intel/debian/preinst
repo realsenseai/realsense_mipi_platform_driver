@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+# The same modules, installed by hand from Intel's package, would hide or break ours
+old=$(dkms status 2>/dev/null | sed -n 's#^\(ipu-camera-sensor\|intel-mipi-gmsl\)/\([^,:]*\).*#\1/\2#p' | sort -u | head -n1)
+if [ -n "$old" ]; then
+	echo "Intel's own camera drivers are installed. Remove them, then install again:" >&2
+	echo "  sudo dkms remove $old --all" >&2
+	exit 1
+fi

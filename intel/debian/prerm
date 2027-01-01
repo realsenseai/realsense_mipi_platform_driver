@@ -1,0 +1,5 @@
+#!/bin/sh
+set -e
+if [ -n "$(dkms status -m @PKG@ -v @VERSION@ 2>/dev/null)" ]; then
+	dkms remove -m @PKG@ -v @VERSION@ --all
+fi

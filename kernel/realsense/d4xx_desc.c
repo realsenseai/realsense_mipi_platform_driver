@@ -1436,7 +1436,16 @@ static void ds5_mark_channel_ctrls_dirty(struct ds5 *inst)
 }
 #else
 static inline void ds5_mark_channel_fmts_dirty(struct ds5 *inst) { }
-static inline void ds5_mark_channel_ctrls_dirty(struct ds5 *inst) { }
+
+/* Only the Tegra VI calls back on a control ioctl. The reload holds the handler
+ * lock the re-sync needs, so elsewhere a work item runs it.
+ */
+static void ds5_mark_channel_ctrls_dirty(struct ds5 *inst)
+{
+	inst->ctrl_refresh_tries = 0;
+	schedule_delayed_work(&inst->ctrl_refresh,
+			      msecs_to_jiffies(DS5_CTRL_REFRESH_DELAY_MS));
+}
 #endif
 
 /* After a HW reset re-fetch the descriptor and re-apply every node's table (the
@@ -1532,12 +1541,12 @@ void ds5_desc_reload_after_reset(struct ds5 *state, u16 dev_type)
 	if (have_desc)
 		dev_info(&state->client->dev,
 			 "descriptor tables re-applied after HW reset (crc 0x%08x); nodes refreshed%s\n",
-			 crc, changed ? ", controls re-sync at next control ioctl" : "");
+			 crc, changed ? ", controls re-sync pending" : "");
 	else
 		dev_info(&state->client->dev,
 			 "built-in tables re-applied after HW reset (fw %x); nodes refreshed%s\n",
 			 state->fw_version,
-			 changed ? ", built-in controls at next control ioctl" : "");
+			 changed ? ", built-in controls pending" : "");
 }
 
 /* Module exit: the parsed tables outlive every instance, so they are freed

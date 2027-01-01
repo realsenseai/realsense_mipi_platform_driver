@@ -1,0 +1,216 @@
+Subject: [PATCH] maxim-serdes: allow the format of an idle stream to change
+
+- set_fmt was refused while any stream ran; refuse only a stream that runs
+- tell the capture driver when a serializer's camera unbinds, so its video nodes
+  drop the camera's controls before they are freed
+- carry the metadata line (DT 0x12) a camera sends on an image's virtual channel
+  along with that image, through the same pipe, unless it has a route of its own
+---
+--- a/drivers/media/i2c/maxim-serdes/max_des.c
++++ b/drivers/media/i2c/maxim-serdes/max_des.c
+@@ -13,6 +13,7 @@
+ #include <linux/regulator/consumer.h>
+ 
+ #include <media/mipi-csi2.h>
++#include <media/rs-ipu.h>
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-fwnode.h>
+@@ -720,6 +721,7 @@ static int max_des_populate_mode_context
+ 	u32 undoubled_bpps_phys[MAX_DES_NUM_PHYS] = { 0 };
+ 	u32 bpps_pipes[MAX_DES_NUM_PIPES] = { 0 };
+ 	struct max_des *des = priv->des;
++	bool embedded = false;
+ 	struct v4l2_subdev_route *route;
+ 	unsigned int i;
+ 	int ret;
+@@ -766,6 +768,10 @@ static int max_des_populate_mode_context
+ 			return ret;
+ 
+ 		bpps_pipes[hw.pipe->index] |= BIT(bpp);
++		if (hw.entry.flags & V4L2_MBUS_FRAME_DESC_FL_EMBEDDED) {
++			bpps_pipes[hw.pipe->index] |= BIT(8);
++			embedded = true;
++		}
+ 	}
+ 
+ 	for_each_active_route(&state->routing, route) {
+@@ -799,8 +805,17 @@ static int max_des_populate_mode_context
+ 		} else {
+ 			undoubled_bpps_phys[phy_id] |= BIT(bpp);
+ 		}
++		if (hw.entry.flags & V4L2_MBUS_FRAME_DESC_FL_EMBEDDED) {
++			context->phys_double_bpps[phy_id] |= BIT(8);
++			context->pipes_double_bpps[pipe_id] |= BIT(8);
++		}
+ 
+-		if (min_bpp == 8 && max_bpp > 8) {
++		/*
++		 * Embedded data beside a 16 bpp image pads its pipe to 16 bpp,
++		 * and a PHY takes 8 bpp padded or not, never both: pad every
++		 * pipe then, also one that has 8 bpp alone.
++		 */
++		if (min_bpp == 8 && (max_bpp > 8 || embedded)) {
+ 			context->phys_bpp8_shared_with_16[phy_id] = true;
+ 			context->pipes_bpp8_shared_with_16[pipe_id] = true;
+ 		} else if (min_bpp == 8 && max_bpp == 8) {
+@@ -1380,6 +1395,15 @@ static int max_des_get_pipe_remaps(struc
+ 					 hw.entry.bus.csi2.dt);
+ 		if (ret)
+ 			return ret;
++
++		if (hw.entry.flags & V4L2_MBUS_FRAME_DESC_FL_EMBEDDED) {
++			ret = max_des_add_remap(des, remaps, num_remaps,
++						hw.phy->index, src_vc_id,
++						dst_vc_id,
++						MIPI_CSI2_DT_EMBEDDED_8B);
++			if (ret)
++				return ret;
++		}
+ 	}
+ 
+ 	/*
+@@ -2106,7 +2130,9 @@ static int max_des_set_fmt(struct v4l2_s
+ 	struct v4l2_mbus_framefmt *fmt;
+ 	int ret;
+ 
+-	if (format->which == V4L2_SUBDEV_FORMAT_ACTIVE && des->active)
++	/* Each stream has its own format: another one may be running */
++	if (format->which == V4L2_SUBDEV_FORMAT_ACTIVE && des->active &&
++	    (priv->streams_masks[format->pad] & BIT_ULL(format->stream)))
+ 		return -EBUSY;
+ 
+ 	/* No transcoding, source and sink formats must match. */
+--- a/drivers/media/i2c/maxim-serdes/max_ser.c
++++ b/drivers/media/i2c/maxim-serdes/max_ser.c
+@@ -13,6 +13,7 @@
+ #include <linux/module.h>
+ 
+ #include <media/mipi-csi2.h>
++#include <media/rs-ipu.h>
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-fwnode.h>
+@@ -226,6 +227,19 @@ static int max_ser_tpg_route_to_hw(struc
+ 					      route->sink_pad);
+ }
+ 
++static bool max_ser_stream_is_routed(struct v4l2_subdev_state *state,
++				     u32 sink_pad, u32 sink_stream)
++{
++	struct v4l2_subdev_route *route;
++
++	for_each_active_route(&state->routing, route)
++		if (route->sink_pad == sink_pad &&
++		    route->sink_stream == sink_stream)
++			return true;
++
++	return false;
++}
++
+ static int max_ser_route_to_hw(struct max_ser_priv *priv,
+ 			       struct v4l2_subdev_state *state,
+ 			       struct v4l2_subdev_route *route,
+@@ -234,7 +248,7 @@ static int max_ser_route_to_hw(struct ma
+ 	struct max_ser *ser = priv->ser;
+ 	struct v4l2_mbus_frame_desc fd;
+ 	struct max_ser_phy *phy;
+-	unsigned int i;
++	unsigned int i, bpp;
+ 	int ret;
+ 
+ 	memset(hw, 0, sizeof(*hw));
+@@ -269,6 +283,20 @@ static int max_ser_route_to_hw(struct ma
+ 
+ 	hw->entry = fd.entry[i];
+ 
++	/* Embedded data that has no route of its own goes along with its image,
++	 * but 8 bpp cannot share a pipe with more than 16
++	 */
++	ret = max_serdes_get_fd_bpp(&hw->entry, &bpp);
++	if (ret || bpp > 16)
++		return 0;
++
++	for (i = 0; i < fd.num_entries; i++)
++		if (fd.entry[i].bus.csi2.dt == MIPI_CSI2_DT_EMBEDDED_8B &&
++		    fd.entry[i].bus.csi2.vc == hw->entry.bus.csi2.vc &&
++		    !max_ser_stream_is_routed(state, route->sink_pad,
++					      fd.entry[i].stream))
++			hw->entry.flags |= V4L2_MBUS_FRAME_DESC_FL_EMBEDDED;
++
+ 	return 0;
+ }
+ 
+@@ -524,7 +552,9 @@ static int max_ser_set_fmt(struct v4l2_s
+ 	struct v4l2_mbus_framefmt *fmt;
+ 	int ret;
+ 
+-	if (format->which == V4L2_SUBDEV_FORMAT_ACTIVE && ser->active)
++	/* Each stream has its own format: another one may be running */
++	if (format->which == V4L2_SUBDEV_FORMAT_ACTIVE && ser->active &&
++	    (priv->streams_masks[format->pad] & BIT_ULL(format->stream)))
+ 		return -EBUSY;
+ 
+ 	/* No transcoding, source and sink formats must match. */
+@@ -889,6 +919,19 @@ static int max_ser_set_routing(struct v4
+ 	return __max_ser_set_routing(sd, state, routing);
+ }
+ 
++static void max_ser_add_dt(unsigned int *dts, unsigned int *num_dts,
++			   unsigned int max_dts, unsigned int dt)
++{
++	unsigned int i;
++
++	for (i = 0; i < *num_dts; i++)
++		if (dts[i] == dt)
++			return;
++
++	if (*num_dts < max_dts)
++		dts[(*num_dts)++] = dt;
++}
++
+ static int max_ser_get_pipe_vcs_dts(struct max_ser_priv *priv,
+ 				    struct v4l2_subdev_state *state,
+ 				    struct max_ser_pipe *pipe,
+@@ -929,16 +972,10 @@ static int max_ser_get_pipe_vcs_dts(stru
+ 
+ 		*vcs |= BIT(vc);
+ 
+-		/* Skip already added DT. */
+-		for (i = 0; i < *num_dts; i++)
+-			if (dts[i] == dt)
+-				break;
+-
+-		if (i < *num_dts)
+-			continue;
+-
+-		dts[*num_dts] = dt;
+-		(*num_dts)++;
++		max_ser_add_dt(dts, num_dts, ser->ops->num_dts_per_pipe, dt);
++		if (hw.entry.flags & V4L2_MBUS_FRAME_DESC_FL_EMBEDDED)
++			max_ser_add_dt(dts, num_dts, ser->ops->num_dts_per_pipe,
++				       MIPI_CSI2_DT_EMBEDDED_8B);
+ 	}
+ 
+ 	/*
+@@ -1022,6 +1059,8 @@ static int max_ser_get_pipe_mode(struct
+ 			return ret;
+ 
+ 		bpps |= BIT(bpp);
++		if (hw.entry.flags & V4L2_MBUS_FRAME_DESC_FL_EMBEDDED)
++			bpps |= BIT(8);
+ 	}
+ 
+ 	ret = max_serdes_process_bpps(priv->dev, bpps, priv->double_bpps, &doubled_bpp);
+@@ -1898,9 +1937,11 @@ static void max_ser_notify_unbind(struct
+ 				  struct v4l2_subdev *subdev,
+ 				  struct v4l2_async_connection *base_asc)
+ {
++	struct max_ser_priv *priv = nf_to_priv(nf);
+ 	struct max_serdes_asc *asc = asc_to_max(base_asc);
+ 	struct max_serdes_source *source = asc->source;
+ 
++	v4l2_subdev_notify(&priv->sd, V4L2_DEVICE_NOTIFY_CAMERA_LEAVING, subdev);
+ 	source->sd = NULL;
+ }
+ 

@@ -111,6 +111,7 @@
 
 		port {
 			d4xx_a_ep: endpoint {
+				data-lanes = <1 2>;
 				remote-endpoint = <&gmsl_a_csiphy_ep>;
 			};
 		};

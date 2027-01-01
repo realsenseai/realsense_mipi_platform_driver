@@ -1,0 +1,2093 @@
+Subject: [PATCH] ipu7: a camera's streams on their own video nodes
+
+An application needs only the video node, as on Jetson:
+- when a D4xx binds, its streams are routed to the receiver's video nodes, in
+  order; no other sensor's routes, links or formats are touched
+- S_FMT, S_PARM and the ENUM ioctls on such a node act on the camera's stream
+- the node carries the camera's controls, taken at open and dropped when the
+  camera unbinds (0003 tells it), and a read-only "Sensor" control with the name
+  of the stream's subdevice, by which librealsense's rs-enum.sh names the node
+- a node that is routed to another sensor afterwards is set up through the
+  subdevices, as any other node
+- its formats are a table of their own, so Intel's D4XX rows, which also changed
+  YUYV for every other camera, are not applied (dkms.conf)
+- an image whose camera sends metadata has a metadata node: the line is a second
+  output pin of the image's firmware stream, copied to the node with the image's
+  timestamp and sequence
+---
+--- a/dkms.conf
++++ b/dkms.conf
+@@ -85,12 +85,6 @@ PATCH_MATCH[$j]="^(6.1[8])"
+ PATCH[$((++j))]="7.0/0063-media-mc-Add-INTERNAL-pad-flag.patch"
+ PATCH_MATCH[$j]="^(7\.[03])"
+ 
+-PATCH[$((++j))]="0006-media-pci-ipu7-Add-D4XX-support-to-IPU7.patch"
+-PATCH_MATCH[$j]="^(6.1[7])"
+-PATCH[$((++j))]="6.18/0006-media-pci-ipu7-Add-D4XX-support-to-IPU7.patch"
+-PATCH_MATCH[$j]="^(6.1[8])"
+-PATCH[$((++j))]="7.0/0006-media-pci-ipu7-Add-D4XX-support-to-IPU7.patch"
+-PATCH_MATCH[$j]="^(7\.[03])"
+ 
+ i=0
+ 
+--- /dev/null
++++ b/include/media/rs-ipu.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* What the RealSense patches share between the IPU and GMSL drivers. */
++#ifndef MEDIA_RS_IPU_H
++#define MEDIA_RS_IPU_H
++
++#include <linux/bits.h>
++#include <linux/ioctl.h>
++
++/*
++ * v4l2_subdev_notify() from a serializer whose camera is unbinding, with the
++ * camera's v4l2_subdev: the video nodes must drop its controls before it frees
++ * them.
++ */
++#define V4L2_DEVICE_NOTIFY_CAMERA_LEAVING	_IO('v', 0x80)
++
++/*
++ * Flag of a frame descriptor entry: the camera sends embedded data (DT 0x12) on
++ * the virtual channel of this image, and the link carries it along. Every
++ * subdev on the way passes the flag on with the entry.
++ */
++#define V4L2_MBUS_FRAME_DESC_FL_EMBEDDED	BIT(8)
++
++#endif /* MEDIA_RS_IPU_H */
+--- a/ipu7-drivers/drivers/media/pci/intel/ipu7/Makefile
++++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/Makefile
+@@ -20,7 +20,9 @@ intel-ipu7-objs				+= ipu7.o \
+ obj-$(CONFIG_VIDEO_INTEL_IPU7)		+= intel-ipu7.o
+ 
+ intel-ipu7-isys-objs			+= ipu7-isys.o \
++					   ipu7-isys-camera.o \
+ 					   ipu7-isys-csi2.o \
++					   ipu7-isys-meta.o \
+ 					   ipu7-isys-csi-phy.o \
+ 					   ipu7-fw-isys.o \
+ 					   ipu7-isys-video.o \
+--- a/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys.c
++++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys.c
+@@ -32,6 +32,7 @@
+ 
+ #include <media/ipu-bridge.h>
+ #include <media/media-entity.h>
++#include <media/rs-ipu.h>
+ #include <media/v4l2-async.h>
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-fwnode.h>
+@@ -46,6 +47,7 @@
+ #include "ipu7-fw-isys.h"
+ #include "ipu7-mmu.h"
+ #include "ipu7-isys.h"
++#include "ipu7-isys-camera.h"
+ #include "ipu7-isys-csi2.h"
+ #include "ipu7-isys-csi-phy.h"
+ #include "ipu7-isys-csi2-regs.h"
+@@ -220,6 +222,8 @@ static int isys_notifier_complete(struct
+ 	dev_info(&isys->adev->auxdev.dev,
+ 		 "All sensor registration completed.\n");
+ 
++	ipu7_isys_camera_setup(isys);
++
+ 	return v4l2_device_register_subdev_nodes(&isys->v4l2_dev);
+ }
+ 
+@@ -484,6 +488,21 @@ static void isys_v4l2_notify(struct v4l2
+ }
+ #endif
+ 
++static void isys_notify(struct v4l2_subdev *sd, unsigned int notification,
++			void *arg)
++{
++	struct ipu7_isys *isys =
++		container_of(sd->v4l2_dev, struct ipu7_isys, v4l2_dev);
++
++	if (notification == V4L2_DEVICE_NOTIFY_CAMERA_LEAVING) {
++		ipu7_isys_camera_leaving(isys, arg);
++		return;
++	}
++#ifdef CONFIG_VIDEO_INTEL_IPU7_ISYS_RESET
++	isys_v4l2_notify(sd, notification, arg);
++#endif
++}
++
+ static int isys_register_devices(struct ipu7_isys *isys)
+ {
+ 	struct device *dev = &isys->adev->auxdev.dev;
+@@ -503,9 +522,7 @@ static int isys_register_devices(struct
+ 	isys->v4l2_dev.mdev = &isys->media_dev;
+ 	isys->v4l2_dev.ctrl_handler = NULL;
+ 
+-#ifdef CONFIG_VIDEO_INTEL_IPU7_ISYS_RESET
+-	isys->v4l2_dev.notify = isys_v4l2_notify;
+-#endif
++	isys->v4l2_dev.notify = isys_notify;
+ 	ret = v4l2_device_register(dev, &isys->v4l2_dev);
+ 	if (ret < 0)
+ 		goto out_media_device_unregister;
+@@ -1303,7 +1320,8 @@ int isys_isr_one(struct ipu7_bus_device
+ 		 * firmware only release the capture msg until software
+ 		 * get pin_data_ready event
+ 		 */
+-		ipu7_put_fw_msg_buf(ipu7_bus_get_drvdata(adev), resp->buf_id);
++		if (!stream->meta)
++			ipu7_put_fw_msg_buf(isys, resp->buf_id);
+ 		if (resp->pin_id < IPU_INSYS_OUTPUT_PINS &&
+ 		    stream->output_pins[resp->pin_id].pin_ready)
+ 			stream->output_pins[resp->pin_id].pin_ready(stream,
+@@ -1319,6 +1337,9 @@ int isys_isr_one(struct ipu7_bus_device
+ 		break;
+ 	case IPU_INSYS_RESP_TYPE_STREAM_START_AND_CAPTURE_DONE:
+ 	case IPU_INSYS_RESP_TYPE_STREAM_CAPTURE_DONE:
++		/* With a second pin the message is in use until both are done */
++		if (stream->meta)
++			ipu7_put_fw_msg_buf(isys, resp->buf_id);
+ 		break;
+ 	case IPU_INSYS_RESP_TYPE_FRAME_SOF:
+ 		if (csi2)
+--- a/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys.h
++++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys.h
+@@ -45,7 +45,7 @@ struct dentry;
+ #define IPU_ISYS_NUM_RECV_QUEUE		1U
+ 
+ #define IPU_ISYS_MIN_WIDTH		2U
+-#define IPU_ISYS_MIN_HEIGHT		2U
++#define IPU_ISYS_MIN_HEIGHT		1U
+ #define IPU_ISYS_MAX_WIDTH		8160U
+ #define IPU_ISYS_MAX_HEIGHT		8190U
+ 
+@@ -96,6 +96,7 @@ struct ipu7_isys_abi_ops {
+  * @stream_mutex: serialise stream start and stop, queueing requests
+  * @pdata: platform data pointer
+  * @csi2: CSI-2 receivers
++ * @leaving_camera: a camera that is unbinding, under the graph mutex
+  */
+ struct ipu7_isys {
+ 	struct media_device media_dev;
+@@ -124,6 +125,7 @@ struct ipu7_isys {
+ 	struct ipu7_isys_pdata *pdata;
+ 
+ 	struct ipu7_isys_csi2 *csi2;
++	struct v4l2_subdev *leaving_camera;
+ 	struct isys_fw_log *fw_log;
+ 
+ 	struct list_head requests;
+--- /dev/null
++++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-camera.c
+@@ -0,0 +1,896 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Video nodes of a camera that sends several streams over GMSL (RealSense
++ * D4xx): the paths are fixed when the camera binds, and a node configures its
++ * own stream, so an application needs nothing but the node.
++ */
++
++#include <linux/array_size.h>
++#include <linux/device.h>
++#include <linux/limits.h>
++#include <linux/list.h>
++#include <linux/math.h>
++#include <linux/mutex.h>
++#include <linux/string.h>
++
++#include <media/media-device.h>
++#include <media/media-entity.h>
++#include <media/mipi-csi2.h>
++#include <media/rs-formats.h>
++#include <media/rs-ipu.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-dev.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-event.h>
++#include <media/v4l2-fh.h>
++#include <media/v4l2-ioctl.h>
++#include <media/v4l2-subdev.h>
++#include <media/videobuf2-v4l2.h>
++
++#include "abi/ipu7_fw_isys_abi.h"
++
++#include "ipu7-bus.h"
++#include "ipu7-isys.h"
++#include "ipu7-isys-camera.h"
++#include "ipu7-isys-csi2.h"
++#include "ipu7-isys-meta.h"
++#include "ipu7-isys-subdev.h"
++#include "ipu7-isys-video.h"
++
++/* CSI-2 receiver, deserializer, serializer, camera, and some room */
++#define CAMERA_MAX_HOPS		6
++/* maxim-serdes: a deserializer has four pipes, and stream IDs of two bits */
++#define CAMERA_MAX_STREAMS	4
++/* The driver of the cameras this file is for */
++#define CAMERA_DRIVER		"d4xx"
++/* Bounds a walk of a sensor's codes and sizes */
++#define CAMERA_MAX_ENUM		64
++
++/*
++ * The camera's formats. Each media bus code has one row, so the code alone
++ * tells depth from colour. The camera sends YUYV and Y8I in UYVY byte order.
++ */
++static const struct ipu7_isys_pixelformat camera_pfmts[] = {
++	{V4L2_PIX_FMT_Z16, 16, 16, MEDIA_BUS_FMT_UYVY8_1X16,
++	 IPU_INSYS_FRAME_FORMAT_UYVY},
++	{V4L2_PIX_FMT_YUYV, 16, 16, MEDIA_BUS_FMT_RS_YUYV8_1X16,
++	 IPU_INSYS_FRAME_FORMAT_UYVY},
++	{V4L2_PIX_FMT_GREY, 8, 8, MEDIA_BUS_FMT_Y8_1X8,
++	 IPU_INSYS_FRAME_FORMAT_RAW8},
++	{V4L2_PIX_FMT_Y8I, 16, 16, MEDIA_BUS_FMT_RS_Y8I_1X16,
++	 IPU_INSYS_FRAME_FORMAT_UYVY},
++	{V4L2_PIX_FMT_Y12I, 32, 24, MEDIA_BUS_FMT_RGB888_1X24,
++	 IPU_INSYS_FRAME_FORMAT_RGBA888},
++};
++
++/* One subdev between the node and the sensor, by the sink pad it takes the
++ * node's stream on
++ */
++struct camera_hop {
++	struct v4l2_subdev *sd;
++	u32 pad;
++	u32 stream;
++};
++
++/* From the CSI-2 receiver (hop 0) to the subdev that owns the stream */
++struct camera_path {
++	struct camera_hop hop[CAMERA_MAX_HOPS];
++	unsigned int num_hops;
++	struct v4l2_subdev *sensor;
++	u32 pad;
++};
++
++const struct ipu7_isys_pixelformat *ipu7_isys_camera_format(u32 pixelformat)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(camera_pfmts); i++)
++		if (camera_pfmts[i].pixelformat == pixelformat)
++			return &camera_pfmts[i];
++
++	return NULL;
++}
++
++static const struct ipu7_isys_pixelformat *camera_code_format(u32 code)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(camera_pfmts); i++)
++		if (camera_pfmts[i].code == code)
++			return &camera_pfmts[i];
++
++	return NULL;
++}
++
++static bool is_camera(const struct v4l2_subdev *sd)
++{
++	return sd->dev && !strcmp(dev_driver_string(sd->dev), CAMERA_DRIVER);
++}
++
++/*
++ * Follow the node's stream upstream through the links and routes as they are
++ * now. Called with the media graph mutex held.
++ *
++ * Return 0, or -ENOTTY when it does not lead to a D4xx: the user routed another
++ * sensor here, and the node is then set up as any other.
++ */
++static int camera_find_path(struct ipu7_isys_video *av,
++			    struct camera_path *path)
++{
++	struct media_pad *src = media_pad_remote_pad_first(&av->pad);
++	bool camera = false;
++	u32 stream = 0;
++
++	path->num_hops = 0;
++	while (src && is_media_entity_v4l2_subdev(src->entity)) {
++		struct v4l2_subdev *sd = media_entity_to_v4l2_subdev(src->entity);
++		struct v4l2_subdev_state *state;
++		struct camera_hop *hop;
++		int ret;
++
++		if (sd == av->isys->leaving_camera)
++			break;
++		camera |= is_camera(sd);
++
++		if (!(sd->flags & V4L2_SUBDEV_FL_STREAMS) ||
++		    !v4l2_subdev_get_unlocked_active_state(sd)) {
++			path->sensor = sd;
++			path->pad = src->index;
++			return camera ? 0 : -ENOTTY;
++		}
++
++		if (path->num_hops == CAMERA_MAX_HOPS)
++			break;
++		hop = &path->hop[path->num_hops++];
++		hop->sd = sd;
++
++		state = v4l2_subdev_lock_and_get_active_state(sd);
++		ret = v4l2_subdev_routing_find_opposite_end(&state->routing,
++							    src->index, stream,
++							    &hop->pad,
++							    &hop->stream);
++		v4l2_subdev_unlock_state(state);
++		if (ret)
++			break;
++
++		stream = hop->stream;
++		src = media_pad_remote_pad_first(&sd->entity.pads[hop->pad]);
++	}
++
++	return -ENOTTY;
++}
++
++/* The index-th format of the sensor's stream that a node can capture */
++static const struct ipu7_isys_pixelformat *
++camera_sensor_format(const struct camera_path *path, unsigned int index)
++{
++	struct v4l2_subdev_mbus_code_enum mce = {
++		.pad = path->pad,
++		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
++	};
++	const struct ipu7_isys_pixelformat *pfmt;
++
++	for (mce.index = 0; mce.index < CAMERA_MAX_ENUM; mce.index++) {
++		if (v4l2_subdev_call_state_active(path->sensor, pad,
++						  enum_mbus_code, &mce))
++			break;
++		pfmt = camera_code_format(mce.code);
++		if (pfmt && !index--)
++			return pfmt;
++	}
++
++	return NULL;
++}
++
++/* The format asked for if the sensor's stream has it, else its first */
++static const struct ipu7_isys_pixelformat *
++camera_pick_format(const struct camera_path *path, u32 pixelformat)
++{
++	const struct ipu7_isys_pixelformat *pfmt;
++	unsigned int i;
++
++	for (i = 0; (pfmt = camera_sensor_format(path, i)); i++)
++		if (pfmt->pixelformat == pixelformat)
++			return pfmt;
++
++	return camera_sensor_format(path, 0);
++}
++
++/* The sensor's size nearest in area to the one asked for, as it picks it */
++static void camera_pick_size(const struct camera_path *path, u32 code,
++			     u32 *width, u32 *height)
++{
++	struct v4l2_subdev_frame_size_enum fse = {
++		.pad = path->pad,
++		.code = code,
++		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
++	};
++	u64 want = (u64)*width * *height, best = U64_MAX;
++
++	for (fse.index = 0; fse.index < CAMERA_MAX_ENUM; fse.index++) {
++		u64 area, delta;
++
++		if (v4l2_subdev_call_state_active(path->sensor, pad,
++						  enum_frame_size, &fse))
++			break;
++		area = (u64)fse.max_width * fse.max_height;
++		delta = area > want ? area - want : want - area;
++		if (delta < best) {
++			best = delta;
++			*width = fse.max_width;
++			*height = fse.max_height;
++		}
++	}
++}
++
++int ipu7_isys_camera_try_fmt(struct ipu7_isys_video *av, struct v4l2_format *f)
++{
++	struct media_device *mdev = &av->isys->media_dev;
++	const struct ipu7_isys_pixelformat *pfmt;
++	struct camera_path path;
++	int ret;
++
++	mutex_lock(&mdev->graph_mutex);
++	ret = camera_find_path(av, &path);
++	if (!ret) {
++		pfmt = camera_pick_format(&path, f->fmt.pix.pixelformat);
++		if (pfmt) {
++			f->fmt.pix.pixelformat = pfmt->pixelformat;
++			camera_pick_size(&path, pfmt->code, &f->fmt.pix.width,
++					 &f->fmt.pix.height);
++		}
++	}
++	mutex_unlock(&mdev->graph_mutex);
++
++	return ret;
++}
++
++/* Give every subdev from the sensor to the CSI-2 receiver the sensor's format */
++static int camera_propagate_format(const struct camera_path *path,
++				   const struct v4l2_mbus_framefmt *format)
++{
++	unsigned int i;
++	int ret;
++
++	for (i = path->num_hops; i--; ) {
++		struct v4l2_subdev_format fmt = {
++			.which = V4L2_SUBDEV_FORMAT_ACTIVE,
++			.pad = path->hop[i].pad,
++			.stream = path->hop[i].stream,
++			.format = *format,
++		};
++
++		ret = v4l2_subdev_call_state_active(path->hop[i].sd, pad,
++						    set_fmt, &fmt);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++/*
++ * Set the format of the node's stream along its whole path, and return in @f
++ * the size and format the sensor took. The graph mutex keeps another node's
++ * pipeline from being validated half way.
++ */
++int ipu7_isys_camera_set_fmt(struct ipu7_isys_video *av, struct v4l2_format *f)
++{
++	struct media_device *mdev = &av->isys->media_dev;
++	struct v4l2_subdev_format fmt = {
++		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
++		.format.width = f->fmt.pix.width,
++		.format.height = f->fmt.pix.height,
++		.format.field = V4L2_FIELD_NONE,
++	};
++	const struct ipu7_isys_pixelformat *pfmt;
++	struct camera_path path;
++	int ret;
++
++	mutex_lock(&mdev->graph_mutex);
++	ret = camera_find_path(av, &path);
++	if (ret)
++		goto unlock;
++
++	pfmt = camera_pick_format(&path, f->fmt.pix.pixelformat);
++	if (!pfmt) {
++		ret = -EINVAL;
++		goto unlock;
++	}
++
++	fmt.pad = path.pad;
++	fmt.format.code = pfmt->code;
++	ret = v4l2_subdev_call_state_active(path.sensor, pad, set_fmt, &fmt);
++	if (!ret)
++		ret = camera_propagate_format(&path, &fmt.format);
++	if (ret)
++		goto unlock;
++
++	pfmt = camera_code_format(fmt.format.code);
++	if (!pfmt) {
++		ret = -EINVAL;
++		goto unlock;
++	}
++	f->fmt.pix.pixelformat = pfmt->pixelformat;
++	f->fmt.pix.width = fmt.format.width;
++	f->fmt.pix.height = fmt.format.height;
++
++unlock:
++	mutex_unlock(&mdev->graph_mutex);
++
++	return ret;
++}
++
++int ipu7_isys_camera_enum_fmt(struct ipu7_isys_video *av,
++			      struct v4l2_fmtdesc *f)
++{
++	struct media_device *mdev = &av->isys->media_dev;
++	const struct ipu7_isys_pixelformat *pfmt;
++	struct camera_path path;
++	int ret;
++
++	mutex_lock(&mdev->graph_mutex);
++	ret = camera_find_path(av, &path);
++	if (!ret) {
++		pfmt = camera_sensor_format(&path, f->index);
++		if (pfmt)
++			f->pixelformat = pfmt->pixelformat;
++		else
++			ret = -EINVAL;
++	}
++	mutex_unlock(&mdev->graph_mutex);
++
++	return ret;
++}
++
++int ipu7_isys_camera_enum_framesizes(struct ipu7_isys_video *av,
++				     struct v4l2_frmsizeenum *fsize)
++{
++	struct media_device *mdev = &av->isys->media_dev;
++	struct v4l2_subdev_frame_size_enum fse = {
++		.index = fsize->index,
++		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
++	};
++	const struct ipu7_isys_pixelformat *pfmt;
++	struct camera_path path;
++	int ret;
++
++	mutex_lock(&mdev->graph_mutex);
++	ret = camera_find_path(av, &path);
++	if (ret)
++		goto unlock;
++
++	pfmt = camera_pick_format(&path, fsize->pixel_format);
++	if (!pfmt || pfmt->pixelformat != fsize->pixel_format) {
++		ret = -EINVAL;
++		goto unlock;
++	}
++
++	fse.pad = path.pad;
++	fse.code = pfmt->code;
++	ret = v4l2_subdev_call_state_active(path.sensor, pad, enum_frame_size,
++					    &fse);
++	if (ret)
++		goto unlock;
++
++	fsize->type = V4L2_FRMSIZE_TYPE_DISCRETE;
++	fsize->discrete.width = fse.max_width;
++	fsize->discrete.height = fse.max_height;
++
++unlock:
++	mutex_unlock(&mdev->graph_mutex);
++
++	return ret;
++}
++
++int ipu7_isys_vidioc_enum_frameintervals(struct file *file, void *fh,
++					 struct v4l2_frmivalenum *fival)
++{
++	struct ipu7_isys_video *av = video_drvdata(file);
++	struct media_device *mdev = &av->isys->media_dev;
++	struct v4l2_subdev_frame_interval_enum fie = {
++		.index = fival->index,
++		.width = fival->width,
++		.height = fival->height,
++		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
++	};
++	const struct ipu7_isys_pixelformat *pfmt;
++	struct camera_path path;
++	int ret;
++
++	if (!av->camera)
++		return -ENOTTY;
++
++	mutex_lock(&mdev->graph_mutex);
++	ret = camera_find_path(av, &path);
++	if (ret)
++		goto unlock;
++
++	pfmt = camera_pick_format(&path, fival->pixel_format);
++	if (!pfmt || pfmt->pixelformat != fival->pixel_format) {
++		ret = -EINVAL;
++		goto unlock;
++	}
++
++	fie.pad = path.pad;
++	fie.code = pfmt->code;
++	ret = v4l2_subdev_call_state_active(path.sensor, pad,
++					    enum_frame_interval, &fie);
++	if (ret)
++		goto unlock;
++
++	fival->type = V4L2_FRMIVAL_TYPE_DISCRETE;
++	fival->discrete = fie.interval;
++
++unlock:
++	mutex_unlock(&mdev->graph_mutex);
++
++	return ret;
++}
++
++static int camera_parm(struct ipu7_isys_video *av, struct v4l2_streamparm *a,
++		       bool set)
++{
++	struct media_device *mdev = &av->isys->media_dev;
++	struct v4l2_fract *tpf = &a->parm.capture.timeperframe;
++	struct v4l2_subdev_frame_interval fi = {
++		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
++	};
++	struct camera_path path;
++	int ret;
++
++	if (!av->camera)
++		return -ENOTTY;
++	if (a->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
++		return -EINVAL;
++
++	mutex_lock(&mdev->graph_mutex);
++	ret = camera_find_path(av, &path);
++	if (ret)
++		goto unlock;
++
++	fi.pad = path.pad;
++	/* A zero interval asks for the current one */
++	if (set && tpf->numerator && tpf->denominator) {
++		fi.interval = *tpf;
++		ret = v4l2_subdev_call_state_active(path.sensor, pad,
++						    set_frame_interval, &fi);
++	} else {
++		ret = v4l2_subdev_call_state_active(path.sensor, pad,
++						    get_frame_interval, &fi);
++	}
++	if (ret)
++		goto unlock;
++
++	memset(&a->parm, 0, sizeof(a->parm));
++	a->parm.capture.capability = V4L2_CAP_TIMEPERFRAME;
++	*tpf = fi.interval;
++
++unlock:
++	mutex_unlock(&mdev->graph_mutex);
++
++	return ret;
++}
++
++int ipu7_isys_vidioc_g_parm(struct file *file, void *fh,
++			    struct v4l2_streamparm *a)
++{
++	return camera_parm(video_drvdata(file), a, false);
++}
++
++int ipu7_isys_vidioc_s_parm(struct file *file, void *fh,
++			    struct v4l2_streamparm *a)
++{
++	struct ipu7_isys_video *av = video_drvdata(file);
++
++	if (av->camera && vb2_is_busy(&av->aq.vbq))
++		return -EBUSY;
++
++	return camera_parm(av, a, true);
++}
++
++/* -----------------------------------------------------------------------------
++ * Controls
++ *
++ * A node's handler refers to its sensor's controls. It takes them when the node
++ * is opened, so controls the camera added since show up, and drops them when
++ * the camera leaves. av->ctrl_lock keeps the two apart.
++ */
++
++static void camera_drop_controls(struct ipu7_isys_video *av)
++{
++	v4l2_ctrl_handler_free(&av->ctrl_handler);
++	v4l2_ctrl_handler_init(&av->ctrl_handler, 0);
++}
++
++/* The camera and stream of a node, as "D4XX depth 16-0010" */
++#define CAMERA_CID_SENSOR	(V4L2_CID_USER_BASE + 0x1f04)
++
++static const struct v4l2_ctrl_config camera_sensor_ctrl = {
++	.id = CAMERA_CID_SENSOR,
++	.name = "Sensor",
++	.type = V4L2_CTRL_TYPE_STRING,
++	.flags = V4L2_CTRL_FLAG_READ_ONLY,
++	.max = sizeof_field(struct v4l2_subdev, name) - 1,
++	.step = 1,
++};
++
++static int camera_name_sensor(struct ipu7_isys_video *av,
++			      const struct v4l2_subdev *sensor)
++{
++	struct v4l2_ctrl *ctrl;
++
++	ctrl = v4l2_ctrl_find(&av->ctrl_handler, CAMERA_CID_SENSOR);
++	if (!ctrl)
++		ctrl = v4l2_ctrl_new_custom(&av->ctrl_handler,
++					    &camera_sensor_ctrl, NULL);
++	if (!ctrl)
++		return av->ctrl_handler.error;
++
++	return v4l2_ctrl_s_ctrl_string(ctrl, sensor->name);
++}
++
++static void camera_take_controls(struct ipu7_isys_video *av)
++{
++	struct media_device *mdev = &av->isys->media_dev;
++	struct camera_path path;
++	int ret;
++
++	mutex_lock(&mdev->graph_mutex);
++	ret = camera_find_path(av, &path);
++	if (!ret)
++		ret = v4l2_ctrl_add_handler(&av->ctrl_handler,
++					    path.sensor->ctrl_handler, NULL,
++					    true);
++	if (!ret)
++		ret = camera_name_sensor(av, path.sensor);
++	mutex_unlock(&mdev->graph_mutex);
++
++	if (ret && ret != -ENOTTY)
++		dev_warn(&av->isys->adev->auxdev.dev,
++			 "%s: camera controls not taken: %d\n", av->vdev.name,
++			 ret);
++}
++
++int ipu7_isys_video_open(struct file *file)
++{
++	struct ipu7_isys_video *av = video_drvdata(file);
++	int ret;
++
++	mutex_lock(&av->ctrl_lock);
++	if (av->camera) {
++		/* The node may have been routed to another sensor since */
++		if (list_empty(&av->vdev.fh_list))
++			camera_drop_controls(av);
++		camera_take_controls(av);
++	}
++	ret = v4l2_fh_open(file);
++	mutex_unlock(&av->ctrl_lock);
++
++	return ret;
++}
++
++/* A closing handle unsubscribes from the events of the controls it saw */
++int ipu7_isys_video_release(struct file *file,
++			    int (*release)(struct file *file))
++{
++	struct ipu7_isys_video *av = video_drvdata(file);
++	int ret;
++
++	mutex_lock(&av->ctrl_lock);
++	ret = release(file);
++	mutex_unlock(&av->ctrl_lock);
++
++	return ret;
++}
++
++void ipu7_isys_camera_leaving(struct ipu7_isys *isys, struct v4l2_subdev *sd)
++{
++	const struct ipu7_isys_internal_csi2_pdata *csi2_pdata =
++		&isys->pdata->ipdata->csi2;
++	struct media_device *mdev = &isys->media_dev;
++	unsigned int i, j;
++
++	/* An open from here on finds no path to it. Another camera's node drops its
++	 * controls too, and takes them again at its next open.
++	 */
++	mutex_lock(&mdev->graph_mutex);
++	isys->leaving_camera = sd;
++	mutex_unlock(&mdev->graph_mutex);
++
++	for (i = 0; i < csi2_pdata->nports; i++) {
++		for (j = 0; j < IPU7_NR_OF_CSI2_SRC_PADS; j++) {
++			struct ipu7_isys_video *av = &isys->csi2[i].av[j];
++
++			struct v4l2_fh *fh;
++
++			if (!av->camera)
++				continue;
++
++			mutex_lock(&av->ctrl_lock);
++			/* The ioctls that use the handler hold it */
++			mutex_lock(&av->mutex);
++			/* Open handles come and go under ctrl_lock only */
++			list_for_each_entry(fh, &av->vdev.fh_list, list)
++				v4l2_event_unsubscribe_all(fh);
++			camera_drop_controls(av);
++			mutex_unlock(&av->mutex);
++			mutex_unlock(&av->ctrl_lock);
++		}
++	}
++}
++
++/* -----------------------------------------------------------------------------
++ * Paths
++ */
++
++static int camera_set_routes(struct v4l2_subdev *sd,
++			     struct v4l2_subdev_route *routes,
++			     unsigned int num_routes)
++{
++	struct v4l2_subdev_krouting routing = {
++		.len_routes = num_routes,
++		.num_routes = num_routes,
++		.routes = routes,
++	};
++
++	return v4l2_subdev_call_state_active(sd, pad, set_routing,
++					     V4L2_SUBDEV_FORMAT_ACTIVE,
++					     &routing);
++}
++
++static struct v4l2_subdev *camera_streams_subdev(const struct media_pad *pad)
++{
++	struct v4l2_subdev *sd;
++
++	if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
++		return NULL;
++
++	sd = media_entity_to_v4l2_subdev(pad->entity);
++	if (!(sd->flags & V4L2_SUBDEV_FL_STREAMS) ||
++	    !v4l2_subdev_get_unlocked_active_state(sd))
++		return NULL;
++
++	return sd;
++}
++
++/*
++ * The D4xx behind a serializer, if there is one that sends several images: its
++ * image streams go to @streams, in the order it lists them, and the serializer
++ * pad it feeds to @sink.
++ */
++static struct v4l2_subdev *camera_behind(struct v4l2_subdev *ser, u32 *sink,
++					 u32 *streams, unsigned int *num)
++{
++	struct v4l2_mbus_frame_desc fd;
++	struct media_pad *src;
++	struct v4l2_subdev *sd;
++	unsigned int i, p;
++
++	for (p = 0; p < ser->entity.num_pads; p++) {
++		if (!(ser->entity.pads[p].flags & MEDIA_PAD_FL_SINK))
++			continue;
++
++		src = media_pad_remote_pad_first(&ser->entity.pads[p]);
++		sd = camera_streams_subdev(src);
++		if (!sd || !is_camera(sd))
++			continue;
++
++		memset(&fd, 0, sizeof(fd));
++		if (v4l2_subdev_call(sd, pad, get_frame_desc, src->index, &fd) ||
++		    fd.type != V4L2_MBUS_FRAME_DESC_TYPE_CSI2)
++			continue;
++
++		for (*num = 0, i = 0; i < fd.num_entries; i++)
++			if (fd.entry[i].bus.csi2.dt != MIPI_CSI2_DT_EMBEDDED_8B &&
++			    *num < CAMERA_MAX_STREAMS)
++				streams[(*num)++] = fd.entry[i].stream;
++		if (*num < 2)
++			continue;
++
++		*sink = p;
++		return sd;
++	}
++
++	return NULL;
++}
++
++/* Take the format the sensor has: its own default, or what it kept */
++static int camera_sync_format(struct ipu7_isys_video *av)
++{
++	struct v4l2_subdev_format fmt = {
++		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
++	};
++	const struct ipu7_isys_pixelformat *pfmt;
++	struct camera_path path;
++	int ret;
++
++	ret = camera_find_path(av, &path);
++	if (ret)
++		return ret;
++
++	fmt.pad = path.pad;
++	ret = v4l2_subdev_call_state_active(path.sensor, pad, get_fmt, &fmt);
++	if (ret)
++		return ret;
++	pfmt = camera_code_format(fmt.format.code);
++	if (!pfmt)
++		return -EINVAL;
++	ret = camera_propagate_format(&path, &fmt.format);
++	if (ret)
++		return ret;
++
++	av->pix_fmt.pixelformat = pfmt->pixelformat;
++	av->pix_fmt.width = fmt.format.width;
++	av->pix_fmt.height = fmt.format.height;
++	av->camera_fmt = true;
++	ipu7_isys_video_fill_fmt(av, true, &av->pix_fmt);
++
++	return 0;
++}
++
++/*
++ * Route the streams of the cameras behind one CSI-2 receiver to its video
++ * nodes, in order: node n captures stream n. The deserializer can carry
++ * CAMERA_MAX_STREAMS of them.
++ */
++static void camera_setup_port(struct ipu7_isys *isys,
++			      struct ipu7_isys_csi2 *csi2)
++{
++	struct device *dev = &isys->adev->auxdev.dev;
++	struct v4l2_subdev_route des_routes[CAMERA_MAX_STREAMS] = { };
++	struct v4l2_subdev_route csi2_routes[CAMERA_MAX_STREAMS] = { };
++	struct v4l2_subdev *cameras[CAMERA_MAX_STREAMS];
++	struct media_pad *des_src =
++		media_pad_remote_pad_first(&csi2->asd.pad[IPU7_CSI2_PAD_SINK]);
++	struct v4l2_subdev *des = camera_streams_subdev(des_src);
++	unsigned int i, l, n = 0;
++	int ret;
++
++	if (!des)
++		return;
++
++	for (l = 0; l < des->entity.num_pads; l++) {
++		struct v4l2_subdev_route ser_routes[CAMERA_MAX_STREAMS] = { };
++		u32 streams[CAMERA_MAX_STREAMS];
++		struct v4l2_subdev *ser, *camera;
++		struct media_pad *ser_src;
++		unsigned int num;
++		u32 sink;
++
++		if (!(des->entity.pads[l].flags & MEDIA_PAD_FL_SINK))
++			continue;
++
++		ser_src = media_pad_remote_pad_first(&des->entity.pads[l]);
++		ser = camera_streams_subdev(ser_src);
++		if (!ser)
++			continue;
++		camera = camera_behind(ser, &sink, streams, &num);
++		if (!camera)
++			continue;
++		if (n + num > CAMERA_MAX_STREAMS) {
++			dev_warn(dev, "%s: no pipes left for %s\n", des->name,
++				 camera->name);
++			continue;
++		}
++
++		for (i = 0; i < num; i++) {
++			ser_routes[i] = (struct v4l2_subdev_route) {
++				.sink_pad = sink,
++				.sink_stream = streams[i],
++				.source_pad = ser_src->index,
++				.source_stream = streams[i],
++				.flags = V4L2_SUBDEV_ROUTE_FL_ACTIVE,
++			};
++		}
++		ret = camera_set_routes(ser, ser_routes, num);
++		if (ret) {
++			dev_warn(dev, "%s: routing failed: %d\n", ser->name,
++				 ret);
++			continue;
++		}
++
++		for (i = 0; i < num; i++, n++) {
++			cameras[n] = camera;
++			des_routes[n] = (struct v4l2_subdev_route) {
++				.sink_pad = l,
++				.sink_stream = streams[i],
++				.source_pad = des_src->index,
++				.source_stream = n,
++				.flags = V4L2_SUBDEV_ROUTE_FL_ACTIVE,
++			};
++			csi2_routes[n] = (struct v4l2_subdev_route) {
++				.sink_pad = IPU7_CSI2_PAD_SINK,
++				.sink_stream = n,
++				.source_pad = IPU7_CSI2_PAD_SRC + n,
++				.flags = V4L2_SUBDEV_ROUTE_FL_ACTIVE,
++			};
++		}
++	}
++
++	if (!n)
++		return;
++
++	ret = camera_set_routes(des, des_routes, n);
++	if (!ret)
++		ret = camera_set_routes(&csi2->asd.sd, csi2_routes, n);
++	if (ret) {
++		dev_warn(dev, "%s: routing failed: %d\n", des->name, ret);
++		return;
++	}
++
++	for (i = 0; i < n; i++) {
++		struct ipu7_isys_video *av = &csi2->av[i];
++		struct media_link *link =
++			media_entity_find_link(&csi2->asd.pad[IPU7_CSI2_PAD_SRC + i],
++					       &av->pad);
++
++		ret = link ? __media_entity_setup_link(link,
++						       MEDIA_LNK_FL_ENABLED) :
++			     -ENOLINK;
++		/* The formats of a camera node are the camera's own */
++		av->camera = cameras[i];
++		/* Buffers it already holds are sized for the format it has */
++		if (!ret && !vb2_is_busy(&av->aq.vbq))
++			ret = camera_sync_format(av);
++		if (ret) {
++			dev_warn(dev, "%s: no path to %s: %d\n", av->vdev.name,
++				 cameras[i]->name, ret);
++			av->camera = NULL;
++		}
++	}
++
++	dev_info(dev, "%s: %u camera streams on video nodes\n",
++		 csi2->asd.sd.name, n);
++}
++
++/* A metadata node for each camera node whose stream brings embedded data. It
++ * registers a media entity, so this is not under the graph mutex.
++ */
++static void camera_add_meta(struct ipu7_isys *isys, unsigned int port)
++{
++	struct ipu7_isys_csi2 *csi2 = &isys->csi2[port];
++	unsigned int i;
++
++	for (i = 0; i < CAMERA_MAX_STREAMS; i++) {
++		struct ipu7_isys_video *av = &csi2->av[i];
++		struct v4l2_mbus_frame_desc_entry entry = { };
++		struct media_pad *src =
++			media_pad_remote_pad_first(&csi2->asd.pad[IPU7_CSI2_PAD_SINK]);
++		char name[32];
++		int num = 0, ret;
++
++		if (!av->camera || !src)
++			continue;
++		/* camera_setup_port() put node i on stream i */
++		ret = ipu7_isys_csi2_get_remote_desc(i, csi2, src->entity,
++						     &entry, &num);
++		if (ret || !(entry.flags & V4L2_MBUS_FRAME_DESC_FL_EMBEDDED))
++			continue;
++
++		snprintf(name, sizeof(name), IPU_ISYS_ENTITY_PREFIX
++			 " ISYS Meta %u", port * IPU7_NR_OF_CSI2_SRC_PADS + i);
++		ret = ipu7_isys_meta_register(av, name);
++		if (ret)
++			dev_warn(&isys->adev->auxdev.dev,
++				 "%s: no metadata node: %d\n", av->vdev.name,
++				 ret);
++	}
++}
++
++void ipu7_isys_camera_setup(struct ipu7_isys *isys)
++{
++	const struct ipu7_isys_internal_csi2_pdata *csi2_pdata =
++		&isys->pdata->ipdata->csi2;
++	struct media_device *mdev = &isys->media_dev;
++	unsigned int i;
++
++	mutex_lock(&mdev->graph_mutex);
++	isys->leaving_camera = NULL;
++	for (i = 0; i < csi2_pdata->nports; i++)
++		camera_setup_port(isys, &isys->csi2[i]);
++	mutex_unlock(&mdev->graph_mutex);
++
++	for (i = 0; i < csi2_pdata->nports; i++)
++		camera_add_meta(isys, i);
++}
+--- /dev/null
++++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-camera.h
+@@ -0,0 +1,47 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef IPU7_ISYS_CAMERA_H
++#define IPU7_ISYS_CAMERA_H
++
++#include <linux/types.h>
++
++struct file;
++struct ipu7_isys;
++struct ipu7_isys_pixelformat;
++struct ipu7_isys_video;
++struct v4l2_fmtdesc;
++struct v4l2_format;
++struct v4l2_frmivalenum;
++struct v4l2_frmsizeenum;
++struct v4l2_streamparm;
++struct v4l2_subdev;
++
++/*
++ * A camera node is a video node that captures one stream of a camera sending
++ * several over GMSL. The driver sets up its path when the camera binds, and its
++ * format, frame rate and controls are those of the camera's stream.
++ *
++ * The ioctl helpers return -ENOTTY for a node that now captures something else.
++ */
++void ipu7_isys_camera_setup(struct ipu7_isys *isys);
++void ipu7_isys_camera_leaving(struct ipu7_isys *isys, struct v4l2_subdev *sd);
++
++const struct ipu7_isys_pixelformat *ipu7_isys_camera_format(u32 pixelformat);
++int ipu7_isys_camera_try_fmt(struct ipu7_isys_video *av, struct v4l2_format *f);
++int ipu7_isys_camera_set_fmt(struct ipu7_isys_video *av, struct v4l2_format *f);
++int ipu7_isys_camera_enum_fmt(struct ipu7_isys_video *av,
++			      struct v4l2_fmtdesc *f);
++int ipu7_isys_camera_enum_framesizes(struct ipu7_isys_video *av,
++				     struct v4l2_frmsizeenum *fsize);
++
++int ipu7_isys_vidioc_enum_frameintervals(struct file *file, void *fh,
++					 struct v4l2_frmivalenum *fival);
++int ipu7_isys_vidioc_g_parm(struct file *file, void *fh,
++			    struct v4l2_streamparm *a);
++int ipu7_isys_vidioc_s_parm(struct file *file, void *fh,
++			    struct v4l2_streamparm *a);
++
++int ipu7_isys_video_open(struct file *file);
++int ipu7_isys_video_release(struct file *file,
++			    int (*release)(struct file *file));
++
++#endif /* IPU7_ISYS_CAMERA_H */
+--- a/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-csi2.c
++++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-csi2.c
+@@ -15,6 +15,7 @@
+ #include <linux/version.h>
+ 
+ #include <media/media-entity.h>
++#include <media/rs-formats.h>
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-event.h>
+@@ -46,6 +47,9 @@ static const u32 csi2_supported_codes[]
+ 	MEDIA_BUS_FMT_SGBRG8_1X8,
+ 	MEDIA_BUS_FMT_SGRBG8_1X8,
+ 	MEDIA_BUS_FMT_SRGGB8_1X8,
++	MEDIA_BUS_FMT_Y8_1X8,
++	MEDIA_BUS_FMT_RS_YUYV8_1X16,
++	MEDIA_BUS_FMT_RS_Y8I_1X16,
+ 	0,
+ };
+ 
+--- /dev/null
++++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-meta.c
+@@ -0,0 +1,414 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Metadata nodes: the embedded data a camera sends with an image */
++
++#include <linux/align.h>
++#include <linux/list.h>
++#include <linux/mutex.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++
++#include <asm/cacheflush.h>
++
++#include <media/media-entity.h>
++#include <media/mipi-csi2.h>
++#include <media/v4l2-dev.h>
++#include <media/v4l2-fh.h>
++#include <media/v4l2-ioctl.h>
++#include <media/videobuf2-v4l2.h>
++#include <media/videobuf2-vmalloc.h>
++
++#include "abi/ipu7_fw_isys_abi.h"
++
++#include "ipu7.h"
++#include "ipu7-bus.h"
++#include "ipu7-dma.h"
++#include "ipu7-fw-isys.h"
++#include "ipu7-isys.h"
++#include "ipu7-isys-meta.h"
++#include "ipu7-isys-queue.h"
++#include "ipu7-isys-video.h"
++
++/* What a D4xx metadata buffer holds on every platform: librealsense keeps the
++ * size in a u8
++ */
++#define META_BYTES		255U
++/* The line a D4xx sends. The IPU overwrites a line with 0xff unless the
++ * stride is the length of the line that arrived, rounded up to 64.
++ */
++#define META_LINE		68U
++#define META_STRIDE		ALIGN(META_LINE, 64U)
++/* More than the captures the firmware can hold: vb2 allows 32 image buffers */
++#define META_SLOTS		64U
++
++struct ipu7_isys_meta {
++	struct video_device vdev;
++	struct vb2_queue vbq;
++	struct mutex mutex;	/* The node's ioctls and queue */
++	struct ipu7_isys *isys;
++	struct ipu7_isys_video *av;
++	spinlock_t lock;	/* buffers */
++	struct list_head buffers;
++
++	/* Where the firmware writes: a slot for each capture in turn */
++	void *ring;
++	dma_addr_t ring_dma;
++	size_t slot_size;
++	unsigned int pin;
++};
++
++struct meta_buffer {
++	struct vb2_v4l2_buffer vb;
++	struct list_head list;
++};
++
++#define to_meta_buffer(__vb) \
++	container_of(to_vb2_v4l2_buffer(__vb), struct meta_buffer, vb)
++
++/* -----------------------------------------------------------------------------
++ * The firmware stream's side
++ */
++
++static struct meta_buffer *meta_next_buffer(struct ipu7_isys_meta *meta)
++{
++	struct meta_buffer *buf;
++	unsigned long flags;
++
++	spin_lock_irqsave(&meta->lock, flags);
++	buf = list_first_entry_or_null(&meta->buffers, struct meta_buffer,
++				       list);
++	if (buf)
++		list_del(&buf->list);
++	spin_unlock_irqrestore(&meta->lock, flags);
++
++	return buf;
++}
++
++static void meta_buffer_done(struct meta_buffer *buf, unsigned int bytes,
++			     u64 ns, u32 sequence, bool ok)
++{
++	vb2_set_plane_payload(&buf->vb.vb2_buf, 0, bytes);
++	buf->vb.vb2_buf.timestamp = ns;
++	buf->vb.sequence = sequence;
++	buf->vb.field = V4L2_FIELD_NONE;
++	vb2_buffer_done(&buf->vb.vb2_buf,
++			ok ? VB2_BUF_STATE_DONE : VB2_BUF_STATE_ERROR);
++}
++
++static void meta_ready(struct ipu7_isys_stream *stream,
++		       struct ipu7_insys_resp *info)
++{
++	struct ipu7_isys_meta *meta = stream->meta;
++	struct meta_buffer *buf;
++	void *slot, *data;
++	u32 offset, sequence;
++	u64 ns;
++
++	/* A late answer to a stream that has since been given to another node */
++	if (!meta)
++		return;
++
++	offset = info->pin.addr - lower_32_bits(meta->ring_dma);
++	if (offset >= META_SLOTS * meta->slot_size)
++		return;
++
++	slot = meta->ring + offset;
++	/* The IPU does not snoop the CPU's caches */
++	clflush_cache_range(slot, META_STRIDE);
++
++	buf = meta_next_buffer(meta);
++	if (buf) {
++		/* The image of this frame gets the same two */
++		ipu7_isys_sof_stamp(meta->av, stream,
++				    (u64)info->timestamp[1] << 32 |
++				    info->timestamp[0], &ns, &sequence);
++		data = vb2_plane_vaddr(&buf->vb.vb2_buf, 0);
++		memcpy(data, slot, META_LINE);
++		memset(data + META_LINE, 0, META_BYTES - META_LINE);
++		meta_buffer_done(buf, META_BYTES, ns, sequence,
++				 IA_GOFO_MSG_ERR_IS_OK(info->error_info));
++	}
++
++	/* A frame that brings no metadata must not repeat this one's */
++	memset(slot, 0, META_STRIDE);
++	clflush_cache_range(slot, META_STRIDE);
++}
++
++/* An image of @av is done. If its format brings no metadata, the metadata node
++ * still gets an empty buffer for it, as on Jetson: librealsense waits for one.
++ */
++void ipu7_isys_meta_image_done(struct ipu7_isys_video *av,
++			       struct ipu7_isys_stream *stream, u64 ns,
++			       u32 sequence, bool ok)
++{
++	struct ipu7_isys_meta *meta = av->meta;
++	struct meta_buffer *buf;
++
++	if (!meta || stream->meta == meta)
++		return;
++
++	buf = meta_next_buffer(meta);
++	if (buf)
++		meta_buffer_done(buf, 0, ns, sequence, ok);
++}
++
++/* Add the metadata pin to the stream of @av, whose own pin is already there */
++void ipu7_isys_meta_fw_pin_cfg(struct ipu7_isys_video *av,
++			       struct ipu7_insys_stream_cfg *cfg)
++{
++	struct ipu7_isys_stream *stream = av->stream;
++	struct ipu7_isys_meta *meta = av->meta;
++	struct ipu7_insys_input_pin *in;
++	struct ipu7_insys_output_pin *out;
++
++	if (!meta || !av->embedded ||
++	    cfg->nof_input_pins >= ARRAY_SIZE(cfg->input_pins) ||
++	    cfg->nof_output_pins >= ARRAY_SIZE(cfg->output_pins))
++		return;
++
++	/* As the image's pin, but for what it carries */
++	in = &cfg->input_pins[cfg->nof_input_pins];
++	*in = cfg->input_pins[cfg->nof_input_pins - 1];
++	in->input_res.width = META_LINE;
++	in->input_res.height = 1;
++	in->dt = MIPI_CSI2_DT_EMBEDDED_8B;
++	in->disable_mipi_unpacking = 0;
++	in->sync_msg_map = 0;
++
++	meta->pin = cfg->nof_output_pins;
++	out = &cfg->output_pins[meta->pin];
++	*out = cfg->output_pins[meta->pin - 1];
++	out->ft = IPU_INSYS_FRAME_FORMAT_RAW8;
++	out->stride = META_STRIDE;
++	out->input_pin_id = cfg->nof_input_pins;
++
++	cfg->nof_input_pins++;
++	cfg->nof_output_pins++;
++
++	stream->meta = meta;
++	stream->output_pins[meta->pin].aq = NULL;
++	stream->output_pins[meta->pin].pin_ready = meta_ready;
++}
++
++void ipu7_isys_meta_fw_frame_pin(struct ipu7_isys_stream *stream,
++				 struct ipu7_insys_buffset *set, u32 buf_id)
++{
++	struct ipu7_isys_meta *meta = stream->meta;
++
++	if (!meta)
++		return;
++
++	set->output_pins[meta->pin].pin_payload.addr =
++		meta->ring_dma + (buf_id % META_SLOTS) * meta->slot_size;
++	set->output_pins[meta->pin].pin_payload.user_token = (uintptr_t)set;
++	set->output_pins[meta->pin].upipe_capture_cfg = 0;
++}
++
++/* -----------------------------------------------------------------------------
++ * The application's side
++ */
++
++static int meta_queue_setup(struct vb2_queue *q, unsigned int *num_buffers,
++			    unsigned int *num_planes, unsigned int sizes[],
++			    struct device *alloc_devs[])
++{
++	if (*num_planes)
++		return sizes[0] < META_BYTES ? -EINVAL : 0;
++
++	*num_planes = 1;
++	sizes[0] = META_BYTES;
++
++	return 0;
++}
++
++static int meta_buf_prepare(struct vb2_buffer *vb)
++{
++	return vb2_plane_size(vb, 0) < META_BYTES ? -EINVAL : 0;
++}
++
++static void meta_buf_queue(struct vb2_buffer *vb)
++{
++	struct ipu7_isys_meta *meta = vb2_get_drv_priv(vb->vb2_queue);
++	unsigned long flags;
++
++	spin_lock_irqsave(&meta->lock, flags);
++	list_add_tail(&to_meta_buffer(vb)->list, &meta->buffers);
++	spin_unlock_irqrestore(&meta->lock, flags);
++}
++
++static void meta_stop_streaming(struct vb2_queue *q)
++{
++	struct ipu7_isys_meta *meta = vb2_get_drv_priv(q);
++	struct meta_buffer *buf, *next;
++	unsigned long flags;
++	LIST_HEAD(buffers);
++
++	spin_lock_irqsave(&meta->lock, flags);
++	list_splice_init(&meta->buffers, &buffers);
++	spin_unlock_irqrestore(&meta->lock, flags);
++
++	list_for_each_entry_safe(buf, next, &buffers, list)
++		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
++
++	/* One that meta_ready() took before is on its way back */
++	vb2_wait_for_all_buffers(q);
++}
++
++static const struct vb2_ops meta_queue_ops = {
++	.queue_setup = meta_queue_setup,
++	.buf_prepare = meta_buf_prepare,
++	.buf_queue = meta_buf_queue,
++	.stop_streaming = meta_stop_streaming,
++};
++
++static int meta_querycap(struct file *file, void *fh,
++			 struct v4l2_capability *cap)
++{
++	struct ipu7_isys_meta *meta = video_drvdata(file);
++
++	strscpy(cap->driver, IPU_ISYS_NAME, sizeof(cap->driver));
++	strscpy(cap->card, meta->isys->media_dev.model, sizeof(cap->card));
++
++	return 0;
++}
++
++static int meta_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
++{
++	if (f->index)
++		return -EINVAL;
++
++	f->pixelformat = V4L2_META_FMT_D4XX;
++
++	return 0;
++}
++
++/* The one format there is, also when asked for another */
++static int meta_fmt(struct file *file, void *fh, struct v4l2_format *f)
++{
++	memset(&f->fmt.meta, 0, sizeof(f->fmt.meta));
++	f->fmt.meta.dataformat = V4L2_META_FMT_D4XX;
++	f->fmt.meta.buffersize = META_BYTES;
++
++	return 0;
++}
++
++static const struct v4l2_ioctl_ops meta_ioctl_ops = {
++	.vidioc_querycap = meta_querycap,
++	.vidioc_enum_fmt_meta_cap = meta_enum_fmt,
++	.vidioc_g_fmt_meta_cap = meta_fmt,
++	.vidioc_s_fmt_meta_cap = meta_fmt,
++	.vidioc_try_fmt_meta_cap = meta_fmt,
++	.vidioc_reqbufs = vb2_ioctl_reqbufs,
++	.vidioc_create_bufs = vb2_ioctl_create_bufs,
++	.vidioc_prepare_buf = vb2_ioctl_prepare_buf,
++	.vidioc_querybuf = vb2_ioctl_querybuf,
++	.vidioc_qbuf = vb2_ioctl_qbuf,
++	.vidioc_dqbuf = vb2_ioctl_dqbuf,
++	.vidioc_streamon = vb2_ioctl_streamon,
++	.vidioc_streamoff = vb2_ioctl_streamoff,
++	.vidioc_expbuf = vb2_ioctl_expbuf,
++};
++
++static const struct v4l2_file_operations meta_fops = {
++	.owner = THIS_MODULE,
++	.open = v4l2_fh_open,
++	.release = vb2_fop_release,
++	.poll = vb2_fop_poll,
++	.mmap = vb2_fop_mmap,
++	.unlocked_ioctl = video_ioctl2,
++};
++
++static void meta_release(struct video_device *vdev)
++{
++	kfree(container_of(vdev, struct ipu7_isys_meta, vdev));
++}
++
++int ipu7_isys_meta_register(struct ipu7_isys_video *av, const char *name)
++{
++	struct ipu7_isys *isys = av->isys;
++	struct ipu7_isys_meta *meta;
++	int ret;
++
++	/* It stays when its camera leaves, as the video nodes do */
++	if (av->meta)
++		return 0;
++
++	meta = kzalloc(sizeof(*meta), GFP_KERNEL);
++	if (!meta)
++		return -ENOMEM;
++
++	/* The IPU may write past a line as it does past an image */
++	meta->slot_size = META_STRIDE + max(META_STRIDE,
++					    isys->pdata->ipdata->isys_dma_overshoot);
++	meta->slot_size = ALIGN(meta->slot_size, 64);
++	meta->ring = ipu7_dma_alloc(isys->adev, META_SLOTS * meta->slot_size,
++				    &meta->ring_dma, GFP_KERNEL, 0);
++	if (!meta->ring) {
++		ret = -ENOMEM;
++		goto err_free;
++	}
++	memset(meta->ring, 0, META_SLOTS * meta->slot_size);
++	clflush_cache_range(meta->ring, META_SLOTS * meta->slot_size);
++
++	meta->isys = isys;
++	meta->av = av;
++	mutex_init(&meta->mutex);
++	spin_lock_init(&meta->lock);
++	INIT_LIST_HEAD(&meta->buffers);
++
++	meta->vbq.type = V4L2_BUF_TYPE_META_CAPTURE;
++	meta->vbq.io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF;
++	meta->vbq.drv_priv = meta;
++	meta->vbq.ops = &meta_queue_ops;
++	meta->vbq.mem_ops = &vb2_vmalloc_memops;
++	meta->vbq.buf_struct_size = sizeof(struct meta_buffer);
++	meta->vbq.timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
++	meta->vbq.lock = &meta->mutex;
++	ret = vb2_queue_init(&meta->vbq);
++	if (ret)
++		goto err_ring;
++
++	strscpy(meta->vdev.name, name, sizeof(meta->vdev.name));
++	meta->vdev.device_caps = V4L2_CAP_META_CAPTURE | V4L2_CAP_STREAMING;
++	meta->vdev.vfl_dir = VFL_DIR_RX;
++	meta->vdev.fops = &meta_fops;
++	meta->vdev.ioctl_ops = &meta_ioctl_ops;
++	meta->vdev.release = meta_release;
++	meta->vdev.v4l2_dev = &isys->v4l2_dev;
++	meta->vdev.dev_parent = &isys->adev->isp->pdev->dev;
++	meta->vdev.queue = &meta->vbq;
++	meta->vdev.lock = &meta->mutex;
++	video_set_drvdata(&meta->vdev, meta);
++
++	ret = video_register_device(&meta->vdev, VFL_TYPE_VIDEO, -1);
++	if (ret)
++		goto err_ring;
++
++	/* A stream that starts from here on has the pin */
++	av->meta = meta;
++
++	return 0;
++
++err_ring:
++	ipu7_dma_free(isys->adev, META_SLOTS * meta->slot_size, meta->ring,
++		      meta->ring_dma, 0);
++err_free:
++	kfree(meta);
++
++	return ret;
++}
++
++/* Called once the image's own node, and so its stream, is gone */
++void ipu7_isys_meta_unregister(struct ipu7_isys_video *av)
++{
++	struct ipu7_isys_meta *meta = av->meta;
++
++	if (!meta)
++		return;
++
++	av->meta = NULL;
++	ipu7_dma_free(av->isys->adev, META_SLOTS * meta->slot_size, meta->ring,
++		      meta->ring_dma, 0);
++	/* An open handle keeps it allocated: see meta_release() */
++	vb2_video_unregister_device(&meta->vdev);
++}
+--- /dev/null
++++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-meta.h
+@@ -0,0 +1,30 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef IPU7_ISYS_META_H
++#define IPU7_ISYS_META_H
++
++#include <linux/types.h>
++
++struct ipu7_insys_buffset;
++struct ipu7_insys_stream_cfg;
++struct ipu7_isys_stream;
++struct ipu7_isys_video;
++
++/*
++ * A metadata node carries the embedded data a camera sends with the image of
++ * another node. It hangs off that image's firmware stream as one more pin, whose
++ * data goes to a ring of the driver's own and is copied to the application. So
++ * the image never waits for the metadata node, and nothing the application does
++ * with it reaches the stream.
++ */
++int ipu7_isys_meta_register(struct ipu7_isys_video *av, const char *name);
++void ipu7_isys_meta_unregister(struct ipu7_isys_video *av);
++
++void ipu7_isys_meta_fw_pin_cfg(struct ipu7_isys_video *av,
++			       struct ipu7_insys_stream_cfg *cfg);
++void ipu7_isys_meta_fw_frame_pin(struct ipu7_isys_stream *stream,
++				 struct ipu7_insys_buffset *set, u32 buf_id);
++void ipu7_isys_meta_image_done(struct ipu7_isys_video *av,
++			       struct ipu7_isys_stream *stream, u64 ns,
++			       u32 sequence, bool ok);
++
++#endif /* IPU7_ISYS_META_H */
+--- a/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-queue.h
++++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-queue.h
+@@ -18,6 +18,8 @@ struct ipu7_isys_stream;
+ struct ipu7_insys_resp;
+ struct ipu7_insys_buffset;
+ 
++struct ipu7_isys_video;
++
+ struct ipu7_isys_queue {
+ 	struct vb2_queue vbq;
+ 	struct list_head node;
+@@ -69,6 +71,9 @@ void ipu7_isys_buffer_list_queue(struct
+ void ipu7_isys_buffer_to_fw_frame_buff(struct ipu7_insys_buffset *set,
+ 				       struct ipu7_isys_stream *stream,
+ 				       struct ipu7_isys_buffer_list *bl);
++void ipu7_isys_sof_stamp(struct ipu7_isys_video *av,
++			 struct ipu7_isys_stream *stream, u64 time, u64 *ns,
++			 u32 *sequence);
+ void ipu7_isys_queue_buf_ready(struct ipu7_isys_stream *stream,
+ 			       struct ipu7_insys_resp *info);
+ int ipu7_isys_queue_init(struct ipu7_isys_queue *aq);
+--- a/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-queue.c
++++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-queue.c
+@@ -28,6 +28,7 @@
+ #include "ipu7-fw-isys.h"
+ #include "ipu7-isys.h"
+ #include "ipu7-isys-csi2-regs.h"
++#include "ipu7-isys-meta.h"
+ #include "ipu7-isys-video.h"
+ #include "ipu7-platform-regs.h"
+ #ifdef CONFIG_VIDEO_INTEL_IPU7_ISYS_RESET
+@@ -301,6 +302,7 @@ void ipu7_isys_buffer_to_fw_frame_buff(s
+ 
+ 		ipu7_isys_buf_to_fw_frame_buf_pin(vb, set);
+ 	}
++	ipu7_isys_meta_fw_frame_pin(stream, set, buf_id);
+ }
+ 
+ /* Start streaming for real. The buffer list must be available. */
+@@ -503,7 +505,8 @@ static int ipu7_isys_link_fmt_validate(s
+ 		return -EINVAL;
+ 	}
+ 
+-	code = ipu7_isys_get_isys_format(av->pix_fmt.pixelformat)->code;
++	code = ipu7_isys_get_isys_format(av->camera_fmt,
++					 av->pix_fmt.pixelformat)->code;
+ 	if (format.code != code) {
+ 		dev_dbg(dev, "wrong mbus code 0x%8.8x (0x%8.8x expected)\n",
+ 			code, format.code);
+@@ -567,7 +570,7 @@ static int start_streaming(struct vb2_qu
+ 	struct ipu7_isys_video *av = ipu7_isys_queue_to_video(aq);
+ 	struct device *dev = &av->isys->adev->auxdev.dev;
+ 	const struct ipu7_isys_pixelformat *pfmt =
+-		ipu7_isys_get_isys_format(av->pix_fmt.pixelformat);
++		ipu7_isys_get_isys_format(av->camera_fmt, av->pix_fmt.pixelformat);
+ 	struct ipu7_isys_buffer_list __bl, *bl = NULL;
+ 	struct ipu7_isys_stream *stream;
+ 	struct media_entity *source_entity = NULL;
+@@ -1038,6 +1041,15 @@ static u64 get_sof_ns_delta(struct ipu7_
+ 	return ipu_buttress_tsc_ticks_to_ns(delta, isp);
+ }
+ 
++/* When the frame that started at @time did, and its number in the stream */
++void ipu7_isys_sof_stamp(struct ipu7_isys_video *av,
++			 struct ipu7_isys_stream *stream, u64 time, u64 *ns,
++			 u32 *sequence)
++{
++	*ns = ktime_get_ns() - get_sof_ns_delta(av, time);
++	*sequence = get_sof_sequence_by_timestamp(stream, time);
++}
++
+ static void ipu7_isys_buf_calc_sequence_time(struct ipu7_isys_buffer *ib,
+ 					     u64 time)
+ {
+@@ -1046,12 +1058,10 @@ static void ipu7_isys_buf_calc_sequence_
+ 	struct ipu7_isys_queue *aq = vb2_queue_to_isys_queue(vb->vb2_queue);
+ 	struct ipu7_isys_video *av = ipu7_isys_queue_to_video(aq);
+ 	struct device *dev = &av->isys->adev->auxdev.dev;
+-	struct ipu7_isys_stream *stream = av->stream;
+ 	u64 ns;
+ 	u32 sequence;
+ 
+-	ns = ktime_get_ns() - get_sof_ns_delta(av, time);
+-	sequence = get_sof_sequence_by_timestamp(stream, time);
++	ipu7_isys_sof_stamp(av, av->stream, time, &ns, &sequence);
+ 
+ 	vbuf->vb2_buf.timestamp = ns;
+ 	vbuf->sequence = sequence;
+@@ -1138,6 +1148,9 @@ void ipu7_isys_queue_buf_ready(struct ip
+ 		spin_unlock_irqrestore(&aq->lock, flags);
+ 
+ 		ipu7_isys_buf_calc_sequence_time(ib, time);
++		ipu7_isys_meta_image_done(ipu7_isys_queue_to_video(aq),
++					  stream, vb->timestamp, buf->sequence,
++					  IA_GOFO_MSG_ERR_IS_OK(info->error_info));
+ 
+ #ifdef CONFIG_VIDEO_INTEL_IPU7_ISYS_RESET
+ 		if (!IA_GOFO_MSG_ERR_IS_OK(info->error_info)){
+--- a/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-subdev.c
++++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-subdev.c
+@@ -10,6 +10,7 @@
+ 
+ #include <media/media-entity.h>
+ #include <media/mipi-csi2.h>
++#include <media/rs-formats.h>
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-subdev.h>
+ 
+@@ -30,6 +31,8 @@ unsigned int ipu7_isys_mbus_code_to_mipi
+ 		return MIPI_CSI2_DT_YUV422_10B;
+ 	case MEDIA_BUS_FMT_UYVY8_1X16:
+ 	case MEDIA_BUS_FMT_YUYV8_1X16:
++	case MEDIA_BUS_FMT_RS_YUYV8_1X16:
++	case MEDIA_BUS_FMT_RS_Y8I_1X16:
+ 		return MIPI_CSI2_DT_YUV422_8B;
+ 	case MEDIA_BUS_FMT_SBGGR12_1X12:
+ 	case MEDIA_BUS_FMT_SGBRG12_1X12:
+@@ -46,6 +49,7 @@ unsigned int ipu7_isys_mbus_code_to_mipi
+ 	case MEDIA_BUS_FMT_SGBRG8_1X8:
+ 	case MEDIA_BUS_FMT_SGRBG8_1X8:
+ 	case MEDIA_BUS_FMT_SRGGB8_1X8:
++	case MEDIA_BUS_FMT_Y8_1X8:
+ 		return MIPI_CSI2_DT_RAW8;
+ 	default:
+ 		WARN_ON(1);
+--- a/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-video.c
++++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-video.c
+@@ -23,7 +23,10 @@
+ #endif
+ 
+ #include <media/media-entity.h>
++#include <media/rs-ipu.h>
++#include <media/v4l2-ctrls.h>
+ #include <media/v4l2-dev.h>
++#include <media/v4l2-event.h>
+ #include <media/v4l2-fh.h>
+ #include <media/v4l2-ioctl.h>
+ #include <media/v4l2-mc.h>
+@@ -37,6 +40,8 @@
+ #include "ipu7-buttress-regs.h"
+ #include "ipu7-fw-isys.h"
+ #include "ipu7-isys.h"
++#include "ipu7-isys-camera.h"
++#include "ipu7-isys-meta.h"
+ #include "ipu7-isys-video.h"
+ #include "ipu7-platform-regs.h"
+ 
+@@ -56,7 +61,12 @@ static int video_release(struct file *fi
+ 		mutex_lock(&av->isys->reset_mutex);
+ 	}
+ 	mutex_unlock(&av->isys->reset_mutex);
+-	return vb2_fop_release(file);
++	return ipu7_isys_video_release(file, vb2_fop_release);
++}
++#else
++static int video_release(struct file *file)
++{
++	return ipu7_isys_video_release(file, vb2_fop_release);
+ }
+ #endif
+ 
+@@ -111,10 +121,16 @@ const struct ipu7_isys_pixelformat ipu7_
+ 	 IPU_INSYS_FRAME_FORMAT_RGBA888},
+ };
+ 
+-const struct ipu7_isys_pixelformat *ipu7_isys_get_isys_format(u32 pixelformat)
++const struct ipu7_isys_pixelformat *
++ipu7_isys_get_isys_format(bool camera, u32 pixelformat)
+ {
++	const struct ipu7_isys_pixelformat *camera_pfmt =
++		camera ? ipu7_isys_camera_format(pixelformat) : NULL;
+ 	unsigned int i;
+ 
++	if (camera_pfmt)
++		return camera_pfmt;
++
+ 	for (i = 0; i < ARRAY_SIZE(ipu7_isys_pfmts); i++) {
+ 		const struct ipu7_isys_pixelformat *pfmt = &ipu7_isys_pfmts[i];
+ 
+@@ -139,7 +155,15 @@ static int ipu7_isys_vidioc_querycap(str
+ static int ipu7_isys_vidioc_enum_fmt(struct file *file, void *fh,
+ 				     struct v4l2_fmtdesc *f)
+ {
++	struct ipu7_isys_video *av = video_drvdata(file);
+ 	unsigned int i, num_found;
++	int ret;
++
++	if (av->camera && !f->mbus_code) {
++		ret = ipu7_isys_camera_enum_fmt(av, f);
++		if (ret != -ENOTTY)
++			return ret;
++	}
+ 
+ 	for (i = 0, num_found = 0; i < ARRAY_SIZE(ipu7_isys_pfmts); i++) {
+ 		if (f->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+@@ -165,7 +189,15 @@ static int ipu7_isys_vidioc_enum_fmt(str
+ static int ipu7_isys_vidioc_enum_framesizes(struct file *file, void *fh,
+ 					    struct v4l2_frmsizeenum *fsize)
+ {
++	struct ipu7_isys_video *av = video_drvdata(file);
+ 	unsigned int i;
++	int ret;
++
++	if (av->camera) {
++		ret = ipu7_isys_camera_enum_framesizes(av, fsize);
++		if (ret != -ENOTTY)
++			return ret;
++	}
+ 
+ 	if (fsize->index > 0)
+ 		return -EINVAL;
+@@ -198,12 +230,12 @@ static int ipu7_isys_vidioc_g_fmt_vid_ca
+ 	return 0;
+ }
+ 
+-static void ipu7_isys_try_fmt_cap(struct ipu7_isys_video *av, u32 type,
++static void ipu7_isys_try_fmt_cap(struct ipu7_isys_video *av, bool camera,
+ 				  u32 *format, u32 *width, u32 *height,
+ 				  u32 *bytesperline, u32 *sizeimage)
+ {
+ 	const struct ipu7_isys_pixelformat *pfmt =
+-		ipu7_isys_get_isys_format(*format);
++		ipu7_isys_get_isys_format(camera, *format);
+ 
+ 	*format = pfmt->pixelformat;
+ 	*width = clamp(*width, IPU_ISYS_MIN_WIDTH, IPU_ISYS_MAX_WIDTH);
+@@ -230,28 +262,34 @@ static void ipu7_isys_try_fmt_cap(struct
+ 		    av->isys->pdata->ipdata->isys_dma_overshoot);
+ }
+ 
+-static void __ipu_isys_vidioc_try_fmt_vid_cap(struct ipu7_isys_video *av,
+-					      struct v4l2_format *f)
++void ipu7_isys_video_fill_fmt(struct ipu7_isys_video *av, bool camera,
++			      struct v4l2_pix_format *pix)
+ {
+-	ipu7_isys_try_fmt_cap(av, f->type, &f->fmt.pix.pixelformat,
+-			      &f->fmt.pix.width, &f->fmt.pix.height,
+-			      &f->fmt.pix.bytesperline, &f->fmt.pix.sizeimage);
+-
+-	f->fmt.pix.field = V4L2_FIELD_NONE;
+-	f->fmt.pix.ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+-	f->fmt.pix.quantization = V4L2_QUANTIZATION_DEFAULT;
+-	f->fmt.pix.xfer_func = V4L2_XFER_FUNC_DEFAULT;
++	ipu7_isys_try_fmt_cap(av, camera, &pix->pixelformat, &pix->width,
++			      &pix->height, &pix->bytesperline, &pix->sizeimage);
++
++	pix->field = V4L2_FIELD_NONE;
++	pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
++	pix->quantization = V4L2_QUANTIZATION_DEFAULT;
++	pix->xfer_func = V4L2_XFER_FUNC_DEFAULT;
+ }
+ 
+ static int ipu7_isys_vidioc_try_fmt_vid_cap(struct file *file, void *fh,
+ 					    struct v4l2_format *f)
+ {
+ 	struct ipu7_isys_video *av = video_drvdata(file);
++	bool camera;
++	int ret;
+ 
+-	if (vb2_is_busy(&av->aq.vbq))
++	ret = av->camera ? ipu7_isys_camera_try_fmt(av, f) : -ENOTTY;
++	if (ret && ret != -ENOTTY)
++		return ret;
++	camera = !ret;
++
++	if (!camera && vb2_is_busy(&av->aq.vbq))
+ 		return -EBUSY;
+ 
+-	__ipu_isys_vidioc_try_fmt_vid_cap(av, f);
++	ipu7_isys_video_fill_fmt(av, camera, &f->fmt.pix);
+ 
+ 	return 0;
+ }
+@@ -262,10 +300,17 @@ static int ipu7_isys_vidioc_s_fmt_vid_ca
+ 	struct ipu7_isys_video *av = video_drvdata(file);
+ 	int ret;
+ 
+-	ret = ipu7_isys_vidioc_try_fmt_vid_cap(file, fh, f);
+-	if (ret)
++	if (vb2_is_busy(&av->aq.vbq))
++		return -EBUSY;
++
++	/* A node that captures another sensor is set up as any other */
++	ret = av->camera ? ipu7_isys_camera_set_fmt(av, f) : -ENOTTY;
++	if (ret && ret != -ENOTTY)
+ 		return ret;
+ 
++	av->camera_fmt = !ret;
++	ipu7_isys_video_fill_fmt(av, av->camera_fmt, &f->fmt.pix);
++
+ 	av->pix_fmt = f->fmt.pix;
+ 
+ 	return 0;
+@@ -337,7 +382,8 @@ static int link_validate(struct media_li
+ 		goto unlock;
+ 	}
+ 
+-	code = ipu7_isys_get_isys_format(av->pix_fmt.pixelformat)->code;
++	code = ipu7_isys_get_isys_format(av->camera_fmt,
++					 av->pix_fmt.pixelformat)->code;
+ 
+ 	if (s_fmt->width != av->pix_fmt.width ||
+ 	    s_fmt->height != av->pix_fmt.height || s_fmt->code != code) {
+@@ -381,7 +427,7 @@ static int ipu7_isys_fw_pin_cfg(struct i
+ 	struct v4l2_subdev *sd = media_entity_to_v4l2_subdev(src_pad->entity);
+ 	struct ipu7_isys_stream *stream = av->stream;
+ 	const struct ipu7_isys_pixelformat *pfmt =
+-		ipu7_isys_get_isys_format(av->pix_fmt.pixelformat);
++		ipu7_isys_get_isys_format(av->camera_fmt, av->pix_fmt.pixelformat);
+ 	struct ipu7_insys_output_pin *output_pin;
+ 	struct ipu7_insys_input_pin *input_pin;
+ 	int input_pins = cfg->nof_input_pins++;
+@@ -405,7 +451,8 @@ static int ipu7_isys_fw_pin_cfg(struct i
+ 	input_pin->input_res.height = fmt.height;
+ 	input_pin->dt = av->dt;
+ 	input_pin->disable_mipi_unpacking = 0;
+-	pfmt = ipu7_isys_get_isys_format(av->pix_fmt.pixelformat);
++	pfmt = ipu7_isys_get_isys_format(av->camera_fmt,
++					 av->pix_fmt.pixelformat);
+ 	if (pfmt->bpp == pfmt->bpp_packed && pfmt->bpp % BITS_PER_BYTE)
+ 		input_pin->disable_mipi_unpacking = 1;
+ 	input_pin->mapped_dt = N_IPU_INSYS_MIPI_DATA_TYPE;
+@@ -457,7 +504,8 @@ static int ipu7_isys_fw_pin_cfg(struct i
+ 	output_pin->cfa_dim = IPU_INSYS_CFA_DIM_2x2;
+ 
+ 	/* frame format type */
+-	pfmt = ipu7_isys_get_isys_format(av->pix_fmt.pixelformat);
++	pfmt = ipu7_isys_get_isys_format(av->camera_fmt,
++					 av->pix_fmt.pixelformat);
+ 	output_pin->ft = (u16)pfmt->css_pixelformat;
+ 
+ 	/* stride in bytes */
+@@ -498,6 +546,7 @@ static int start_stream_firmware(struct
+ 	stream_cfg->stream_msg_map = IPU_INSYS_STREAM_ENABLE_MSG_SEND_RESP |
+ 				     IPU_INSYS_STREAM_ENABLE_MSG_SEND_IRQ;
+ 
++	stream->meta = NULL;
+ 	list_for_each_entry(aq, &stream->queues, node) {
+ 		struct ipu7_isys_video *__av = ipu7_isys_queue_to_video(aq);
+ 
+@@ -506,6 +555,7 @@ static int start_stream_firmware(struct
+ 			ipu7_put_fw_msg_buf(av->isys, (uintptr_t)stream_cfg);
+ 			return ret;
+ 		}
++		ipu7_isys_meta_fw_pin_cfg(__av, stream_cfg);
+ 	}
+ 
+ 	ipu7_fw_isys_dump_stream_cfg(dev, stream_cfg);
+@@ -911,6 +961,9 @@ static const struct v4l2_ioctl_ops ipu7_
+ 	.vidioc_g_fmt_vid_cap = ipu7_isys_vidioc_g_fmt_vid_cap,
+ 	.vidioc_s_fmt_vid_cap = ipu7_isys_vidioc_s_fmt_vid_cap,
+ 	.vidioc_try_fmt_vid_cap = ipu7_isys_vidioc_try_fmt_vid_cap,
++	.vidioc_enum_frameintervals = ipu7_isys_vidioc_enum_frameintervals,
++	.vidioc_g_parm = ipu7_isys_vidioc_g_parm,
++	.vidioc_s_parm = ipu7_isys_vidioc_s_parm,
+ 	.vidioc_reqbufs = ipu7_isys_vidioc_reqbufs,
+ 	.vidioc_create_bufs = ipu7_isys_vidioc_create_bufs,
+ 	.vidioc_prepare_buf = vb2_ioctl_prepare_buf,
+@@ -920,6 +973,8 @@ static const struct v4l2_ioctl_ops ipu7_
+ 	.vidioc_streamon = vb2_ioctl_streamon,
+ 	.vidioc_streamoff = vb2_ioctl_streamoff,
+ 	.vidioc_expbuf = vb2_ioctl_expbuf,
++	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
++	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
+ };
+ 
+ static const struct media_entity_operations entity_ops = {
+@@ -931,12 +986,8 @@ static const struct v4l2_file_operations
+ 	.poll = vb2_fop_poll,
+ 	.unlocked_ioctl = video_ioctl2,
+ 	.mmap = vb2_fop_mmap,
+-	.open = v4l2_fh_open,
+-#ifdef CONFIG_VIDEO_INTEL_IPU7_ISYS_RESET
++	.open = ipu7_isys_video_open,
+ 	.release = video_release,
+-#else
+-	.release = vb2_fop_release,
+-#endif
+ };
+ 
+ int ipu7_isys_fw_open(struct ipu7_isys *isys)
+@@ -1015,7 +1066,7 @@ int ipu7_isys_setup_video(struct ipu7_is
+ 			  struct media_entity **source_entity, int *nr_queues)
+ {
+ 	const struct ipu7_isys_pixelformat *pfmt =
+-		ipu7_isys_get_isys_format(av->pix_fmt.pixelformat);
++		ipu7_isys_get_isys_format(av->camera_fmt, av->pix_fmt.pixelformat);
+ 	struct device *dev = &av->isys->adev->auxdev.dev;
+ 	struct media_pad *source_pad, *remote_pad;
+ 	struct v4l2_mbus_frame_desc_entry entry;
+@@ -1064,6 +1115,7 @@ int ipu7_isys_setup_video(struct ipu7_is
+ 					     to_ipu7_isys_csi2(asd),
+ 					     *source_entity, &entry,
+ 					     nr_queues);
++	av->embedded = false;
+ 	if (ret == -ENOIOCTLCMD) {
+ 		av->vc = 0;
+ 		av->dt = ipu7_isys_mbus_code_to_mipi(pfmt->code);
+@@ -1077,6 +1129,8 @@ int ipu7_isys_setup_video(struct ipu7_is
+ 
+ 		av->vc = entry.bus.csi2.vc;
+ 		av->dt = entry.bus.csi2.dt;
++		av->embedded = av->camera_fmt &&
++			       (entry.flags & V4L2_MBUS_FRAME_DESC_FL_EMBEDDED);
+ 	} else {
+ 		dev_err(dev, "failed to get remote frame desc\n");
+ 		return ret;
+@@ -1120,6 +1174,9 @@ int ipu7_isys_video_init(struct ipu7_isy
+ 	int ret;
+ 
+ 	mutex_init(&av->mutex);
++	mutex_init(&av->ctrl_lock);
++	v4l2_ctrl_handler_init(&av->ctrl_handler, 0);
++	av->vdev.ctrl_handler = &av->ctrl_handler;
+ 	av->vdev.device_caps = V4L2_CAP_STREAMING | V4L2_CAP_IO_MC |
+ 		V4L2_CAP_VIDEO_CAPTURE;
+ 	av->vdev.vfl_dir = VFL_DIR_RX;
+@@ -1142,7 +1199,7 @@ int ipu7_isys_video_init(struct ipu7_isy
+ 	av->vdev.queue = &av->aq.vbq;
+ 	av->vdev.lock = &av->mutex;
+ 
+-	__ipu_isys_vidioc_try_fmt_vid_cap(av, &format);
++	ipu7_isys_video_fill_fmt(av, false, &format.fmt.pix);
+ 	av->pix_fmt = format.fmt.pix;
+ 
+ #ifdef CONFIG_VIDEO_INTEL_IPU7_ISYS_RESET
+@@ -1167,6 +1224,8 @@ out_vb2_queue_cleanup:
+ 	vb2_queue_release(&av->aq.vbq);
+ 
+ out_mutex_destroy:
++	v4l2_ctrl_handler_free(&av->ctrl_handler);
++	mutex_destroy(&av->ctrl_lock);
+ 	mutex_destroy(&av->mutex);
+ 
+ 	return ret;
+@@ -1175,6 +1234,9 @@ out_mutex_destroy:
+ void ipu7_isys_video_cleanup(struct ipu7_isys_video *av)
+ {
+ 	vb2_video_unregister_device(&av->vdev);
++	ipu7_isys_meta_unregister(av);
+ 	media_entity_cleanup(&av->vdev.entity);
++	v4l2_ctrl_handler_free(&av->ctrl_handler);
++	mutex_destroy(&av->ctrl_lock);
+ 	mutex_destroy(&av->mutex);
+ }
+--- a/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-video.h
++++ b/ipu7-drivers/drivers/media/pci/intel/ipu7/ipu7-isys-video.h
+@@ -13,6 +13,7 @@
+ #include <linux/mutex.h>
+ 
+ #include <media/media-entity.h>
++#include <media/v4l2-ctrls.h>
+ #include <media/v4l2-dev.h>
+ 
+ #include "ipu7-isys-queue.h"
+@@ -23,6 +24,7 @@
+ struct file;
+ struct ipu7_isys;
+ struct ipu7_isys_csi2;
++struct ipu7_isys_meta;
+ struct ipu7_insys_stream_cfg;
+ struct ipu7_isys_subdev;
+ 
+@@ -75,6 +77,7 @@ struct ipu7_isys_stream {
+ 	struct ipu7_isys *isys;
+ 
+ 	struct output_pin_data output_pins[IPU_INSYS_OUTPUT_PINS];
++	struct ipu7_isys_meta *meta;	/* NULL when it has no metadata pin */
+ 	int error;
+ 	u8 vc;
+ };
+@@ -89,6 +92,13 @@ struct ipu7_isys_video {
+ 	struct ipu7_isys *isys;
+ 	struct ipu7_isys_csi2 *csi2;
+ 	struct ipu7_isys_stream *stream;
++	/* The camera whose stream was routed here when it bound */
++	struct v4l2_subdev *camera;
++	bool camera_fmt;	/* pix_fmt is one of the camera's formats */
++	struct v4l2_ctrl_handler ctrl_handler;
++	struct mutex ctrl_lock;	/* The camera's controls in ctrl_handler */
++	struct ipu7_isys_meta *meta;	/* The image's metadata node */
++	bool embedded;	/* The stream brings embedded data */
+ 	unsigned int streaming;
+ 	u8 vc;
+ 	u8 dt;
+@@ -104,7 +114,10 @@ struct ipu7_isys_video {
+ 
+ extern const struct ipu7_isys_pixelformat ipu7_isys_pfmts[];
+ 
+-const struct ipu7_isys_pixelformat *ipu7_isys_get_isys_format(u32 pixelformat);
++const struct ipu7_isys_pixelformat *
++ipu7_isys_get_isys_format(bool camera, u32 pixelformat);
++void ipu7_isys_video_fill_fmt(struct ipu7_isys_video *av, bool camera,
++			      struct v4l2_pix_format *pix);
+ int ipu7_isys_video_prepare_stream(struct ipu7_isys_video *av,
+ 				   struct media_entity *source_entity,
+ 				   int nr_queues);

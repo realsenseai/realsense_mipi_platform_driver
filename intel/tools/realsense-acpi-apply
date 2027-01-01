@@ -1,0 +1,106 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Choose the camera table (ACPI SSDT) that describes how the cameras are wired to this board.
+#
+#   realsense-acpi-apply --list      tables that come with the package
+#   realsense-acpi-apply --status    the table set up, and whether the kernel runs with it
+#   realsense-acpi-apply <table>     set it up (a name from --list, or an .img file) - reboot after
+#   realsense-acpi-apply --remove    set none - reboot after
+#
+# GRUB hands the table to the kernel as an early initrd.
+set -euo pipefail
+
+TABLES=/usr/share/realsense/acpi
+IMG=/boot/realsense-ssdt.img
+CFG=/etc/default/grub.d/zz-realsense-ssdt.cfg
+
+fail() { echo "realsense-acpi-apply: $*" >&2; exit 1; }
+root() { [ "$(id -u)" = 0 ] || fail "run it with sudo"; }
+
+# The kernel ignores these tables when it is locked down, as it is under Secure Boot
+unlocked() {
+	[ ! -f /sys/kernel/security/lockdown ] || grep -q '\[none\]' /sys/kernel/security/lockdown
+}
+
+grub() {
+	command -v update-grub > /dev/null || fail "update-grub not found: this board does not boot with GRUB"
+	update-grub > /dev/null 2>&1 || fail "update-grub failed: run it by hand to see why"
+}
+
+# Early images other files give GRUB, which load beside ours
+others() {
+	local f
+	(
+		set +eu
+		GRUB_EARLY_INITRD_LINUX_CUSTOM=
+		for f in /etc/default/grub /etc/default/grub.d/*.cfg; do
+			[ "$f" = "$CFG" ] || [ ! -f "$f" ] || . "$f"
+		done > /dev/null 2>&1
+		echo "$GRUB_EARLY_INITRD_LINUX_CUSTOM"
+	)
+}
+
+loaded() {
+	local aml t rc=1
+	aml="$(mktemp)"
+	cpio --quiet -i --to-stdout '*.aml' < "$IMG" > "$aml" 2>/dev/null
+	for t in /sys/firmware/acpi/tables/SSDT*; do
+		cmp -s "$t" "$aml" && rc=0
+	done
+	rm -f "$aml"
+	return $rc
+}
+
+case "${1:-}" in
+--list)
+	for t in "$TABLES"/*.img; do basename "$t" .img; done
+	;;
+--status)
+	root
+	[ -f "$IMG" ] && [ -f "$CFG" ] || { echo "no camera table is set up"; exit 1; }
+	echo "table: $(sed -n 's/^# table: //p' "$CFG")"
+	if loaded; then
+		echo "loaded: yes"
+	elif unlocked; then
+		echo "loaded: no - reboot"
+		exit 1
+	else
+		echo "loaded: no - the kernel is locked down: turn Secure Boot off in the BIOS"
+		exit 1
+	fi
+	;;
+--remove)
+	root
+	rm -f "$IMG" "$CFG"
+	grub
+	echo "Removed. Reboot to run without it."
+	;;
+"" | -*)
+	sed -n '3,10s/^# \{0,1\}//p' "$0"
+	[ "${1:-}" = -h ] || [ "${1:-}" = --help ]
+	;;
+*)
+	root
+	t="$1"
+	[ -f "$t" ] || t="$TABLES/$1.img"
+	[ -f "$t" ] || fail "no table $1: see --list"
+	cpio --quiet -t < "$t" 2>/dev/null | grep -q '^kernel/firmware/acpi/.*\.aml$' ||
+		fail "$t is not a camera table image"
+	unlocked || fail "the kernel is locked down and would ignore the table: turn Secure Boot off in the BIOS"
+	for o in $(others); do
+		if grep -aqs 'kernel/firmware/acpi/' "/boot/$o"; then
+			fail "/boot/$o already loads ACPI tables: remove it from GRUB_EARLY_INITRD_LINUX_CUSTOM in /etc/default/grub*"
+		fi
+	done
+	install -m 644 "$t" "$IMG"
+	mkdir -p "$(dirname "$CFG")"
+	cat > "$CFG" <<END
+# Written by realsense-acpi-apply
+# table: $(basename "$t" .img)
+GRUB_EARLY_INITRD_LINUX_CUSTOM="\$GRUB_EARLY_INITRD_LINUX_CUSTOM $(basename "$IMG")"
+END
+	grub
+	grep -q "$(basename "$IMG")" /boot/grub/grub.cfg || fail "GRUB did not take the table: /boot/grub/grub.cfg"
+	echo "Set up $(basename "$t" .img). Reboot to use it."
+	;;
+esac

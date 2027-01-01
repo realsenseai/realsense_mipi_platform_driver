@@ -1,0 +1,5 @@
+#!/bin/sh
+set -e
+if [ "$1" = remove ] && [ @PKG@ = realsense-ipu ] && command -v update-initramfs > /dev/null; then
+	update-initramfs -u -k all
+fi
