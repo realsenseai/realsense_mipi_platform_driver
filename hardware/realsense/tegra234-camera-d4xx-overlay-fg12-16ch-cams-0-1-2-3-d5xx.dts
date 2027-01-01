@@ -78,6 +78,9 @@
 					regulator-max-microvolt = <12000000>;
 					gpio = <&gpio CAM12V_POC GPIO_ACTIVE_HIGH>;
 					enable-active-high;
+					/* Keep shared PoC available before and between camera probes. */
+					regulator-always-on;
+					regulator-boot-on;
 			};
 		};
 	};
