@@ -1,56 +1,56 @@
 Subject: [PATCH] media: tegra: separate VI buffer queue and control locking
 
-Keep buffer recycling independent of slow sensor controls. Use the vb2
-queue mutex for buffer operations, taking video_lock inside it for
-stream transitions. Serialize format changes and teardown in the same
-order. Layout controls already hold the handler lock and must not wait
-for the queue there.
+Keep buffer recycling independent of slow sensor controls. Take
+queue_lock before video_lock for stream transitions, first open,
+last close and teardown. Additional opens only need queue_lock.
+Check layout changes in the callbacks after V4L2 dispatch. Never hold
+the queue while waiting for the control lock on a format query.
 
 diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/platform/tegra/camera/vi/channel.c
 --- a/drivers/media/platform/tegra/camera/vi/channel.c
 +++ b/drivers/media/platform/tegra/camera/vi/channel.c
-@@ -467,4 +467,26 @@
- 				unsigned long arg)
- {
-+	struct tegra_channel *chan = video_drvdata(filp);
-+	long ret;
-+
-+	switch (_IOC_NR(cmd)) {
-+	/* Match compat formats too. Enumeration can rebuild a stale bitmap.
-+	 * Hold the queue stable across the busy check and format update.
-+	 */
-+	case _IOC_NR(VIDIOC_ENUM_FRAMESIZES):
-+	case _IOC_NR(VIDIOC_ENUM_FRAMEINTERVALS):
-+	case _IOC_NR(VIDIOC_ENUM_FMT):
-+	case _IOC_NR(VIDIOC_G_FMT):
-+	case _IOC_NR(VIDIOC_TRY_FMT):
-+	case _IOC_NR(VIDIOC_S_FMT):
-+	case _IOC_NR(VIDIOC_S_DV_TIMINGS):
-+	case _IOC_NR(VIDIOC_S_PARM):
-+		if (mutex_lock_interruptible(&chan->queue_lock))
-+			return -ERESTARTSYS;
-+		ret = video_ioctl2(filp, cmd, arg);
+@@ -395,4 +395,19 @@
+ }
+ 
++/* Format callbacks hold video_lock and layout controls hold the handler
++ * lock. Never wait for vb2 in that order. Keep the queue locked from
++ * the allocation check through the last change to the buffer layout.
++ */
++static bool tegra_channel_try_lock_layout(struct tegra_channel *chan)
++{
++	if (!mutex_trylock(&chan->queue_lock))
++		return false;
++	if (vb2_is_busy(&chan->queue)) {
 +		mutex_unlock(&chan->queue_lock);
-+		return ret;
++		return false;
 +	}
++	return true;
++}
 +
- 	switch (cmd) {
- 	case VIDIOC_QUERYCTRL:
-@@ -476,5 +498,5 @@
- 	case VIDIOC_S_EXT_CTRLS:
- 	case VIDIOC_TRY_EXT_CTRLS:
--		tegra_channel_refresh_ctrls(video_drvdata(filp));
-+		tegra_channel_refresh_ctrls(chan);
- 		break;
- 	default:
-@@ -1256,5 +1278,5 @@
+ /* Rebuild the bitmap on the ioctl thread, where the v4l2 core already holds
+  * video_lock (a rebuild from the marking context would deadlock the node
+@@ -406,5 +421,6 @@
+ 	if (!chan || !chan->subdev_on_csi || !READ_ONCE(chan->fmts_dirty))
+ 		return;
+-	if (atomic_read(&chan->is_streaming) || vb2_is_busy(&chan->queue))
++	if (atomic_read(&chan->is_streaming) ||
++	    !tegra_channel_try_lock_layout(chan))
+ 		return;
+ 	/* Clear before the rebuild so a mark that races it is not lost. */
+@@ -415,4 +431,5 @@
+ 	chan->format = format;
+ 	chan->fmtinfo = fmtinfo;
++	mutex_unlock(&chan->queue_lock);
+ }
+ 
+@@ -1256,5 +1273,5 @@
  EXPORT_SYMBOL(tegra_channel_set_power);
  
 -static int tegra_channel_start_streaming(struct vb2_queue *vq, u32 count)
 +static int tegra_channel_start_streaming_locked(struct vb2_queue *vq, u32 count)
  {
  	struct tegra_channel *chan = vb2_get_drv_priv(vq);
-@@ -1277,4 +1299,16 @@
+@@ -1277,4 +1294,16 @@
  }
  
 +/* vb2 holds queue_lock, including implicit file I/O starts. */
@@ -67,19 +67,32 @@ diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/pl
 +
  static void tegra_channel_stop_streaming(struct vb2_queue *vq)
  {
-@@ -1282,4 +1316,5 @@
+@@ -1282,4 +1311,5 @@
  	struct tegra_mc_vi *vi = chan->vi;
  
 +	mutex_lock(&chan->video_lock);
  	if (vi->fops) {
  		vi->fops->vi_stop_streaming(vq);
-@@ -1289,4 +1324,5 @@
+@@ -1289,4 +1319,5 @@
  	/* Clean-up recorded videobuf2 queue initial timestamp */
  	queue_init_ts = 0;
 +	mutex_unlock(&chan->video_lock);
  }
  
-@@ -1573,4 +1609,7 @@
+@@ -1496,5 +1527,5 @@
+ 		return 0;
+ 
+-	if (vb2_is_busy(&chan->queue))
++	if (!tegra_channel_try_lock_layout(chan))
+ 		return -EBUSY;
+ 
+@@ -1514,4 +1545,5 @@
+ 		update_gang_mode(chan);
+ 
++	mutex_unlock(&chan->queue_lock);
+ 	return ret;
+ }
+@@ -1573,4 +1605,7 @@
  }
  
 +static int tegra_channel_apply_ctrl(struct tegra_channel *chan,
@@ -87,20 +100,16 @@ diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/pl
 +
  int tegra_channel_s_ctrl(struct v4l2_ctrl *ctrl)
  {
-@@ -1580,4 +1619,28 @@
+@@ -1580,4 +1615,24 @@
  
 +	switch (ctrl->id) {
 +	case TEGRA_CAMERA_CID_VI_BYPASS_MODE:
 +	case TEGRA_CAMERA_CID_VI_HEIGHT_ALIGN:
 +	case TEGRA_CAMERA_CID_VI_SIZE_ALIGN:
 +	case TEGRA_CAMERA_CID_VI_PREFERRED_STRIDE:
-+		/* The handler lock is held. Never wait for the queue in
-+		 * reverse order or change the layout of allocated buffers.
-+		 */
-+		if (!mutex_trylock(&chan->queue_lock))
++		if (!tegra_channel_try_lock_layout(chan))
 +			return -EBUSY;
-+		err = vb2_is_busy(&chan->queue) ? -EBUSY :
-+			tegra_channel_apply_ctrl(chan, ctrl);
++		err = tegra_channel_apply_ctrl(chan, ctrl);
 +		mutex_unlock(&chan->queue_lock);
 +		return err;
 +	default:
@@ -116,30 +125,68 @@ diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/pl
  	switch (ctrl->id) {
  	case TEGRA_CAMERA_CID_GAIN_TPG:
  		{
-@@ -2214,4 +2277,5 @@
+@@ -2214,4 +2269,5 @@
  {
  	/* Drain ioctls before unregister lets the sensor free its callbacks. */
 +	mutex_lock(&chan->queue_lock);
  	mutex_lock(&chan->video_lock);
  	tegra_channel_free_sensor_properties(chan->subdev_on_csi);
-@@ -2221,4 +2285,5 @@
+@@ -2221,4 +2277,5 @@
  	chan->subdev_on_csi = NULL;
  	mutex_unlock(&chan->video_lock);
 +	mutex_unlock(&chan->queue_lock);
  }
  EXPORT_SYMBOL(tegra_channel_remove_subdevices);
-@@ -2723,8 +2788,10 @@
+@@ -2503,8 +2560,10 @@
+ 		return ret;
+ 
+-	if (vb2_is_busy(&chan->queue))
++	if (!tegra_channel_try_lock_layout(chan))
+ 		return -EBUSY;
+ 
+-	return __tegra_channel_set_format(chan, &format->fmt.pix);
++	ret = __tegra_channel_set_format(chan, &format->fmt.pix);
++	mutex_unlock(&chan->queue_lock);
++	return ret;
+ }
+ 
+@@ -2668,9 +2727,12 @@
+ {
+ 	struct tegra_channel *chan = video_drvdata(file);
+-
+-	if (vb2_is_busy(&chan->queue))
+-			return -EBUSY;
+-
+-	return __tegra_channel_set_parm(chan, a);
++	int ret;
++
++	if (!tegra_channel_try_lock_layout(chan))
++		return -EBUSY;
++
++	ret = __tegra_channel_set_parm(chan, a);
++	mutex_unlock(&chan->queue_lock);
++	return ret;
+ }
+ 
+@@ -2723,11 +2785,15 @@
  
  	trace_tegra_channel_open(vdev->name);
+-	mutex_lock(&chan->video_lock);
 +	mutex_lock(&chan->queue_lock);
- 	mutex_lock(&chan->video_lock);
  	ret = v4l2_fh_open(fp);
  	if (ret || !v4l2_fh_is_singular_file(fp)) {
- 		mutex_unlock(&chan->video_lock);
+-		mutex_unlock(&chan->video_lock);
 +		mutex_unlock(&chan->queue_lock);
  		return ret;
  	}
-@@ -2751,9 +2818,11 @@
+ 
++	/* queue_lock serializes first open with last close. Only the
++	 * first handle needs video_lock for subdevice power setup.
++	 */
++	mutex_lock(&chan->video_lock);
+ 	if (chan->subdev[0] == NULL) {
+ 		ret = -ENODEV;
+@@ -2751,9 +2817,12 @@
  
  	mutex_unlock(&chan->video_lock);
 +	mutex_unlock(&chan->queue_lock);
@@ -147,6 +194,7 @@ diff --git a/drivers/media/platform/tegra/camera/vi/channel.c b/drivers/media/pl
  
  fail:
 -	_vb2_fop_release(fp, NULL);
++	/* No buffers belong to a handle that failed to open. */
 +	v4l2_fh_release(fp);
  	mutex_unlock(&chan->video_lock);
 +	mutex_unlock(&chan->queue_lock);
